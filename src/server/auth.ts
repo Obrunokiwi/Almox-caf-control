@@ -33,7 +33,7 @@ export interface UserSession {
 }
 
 export const ALL_SYSTEM_MODULES = [
-  'fornecedores', 'produtos', 'saldo-estoque', 'kardex', 'lista-compras',
+  'dashboard', 'fornecedores', 'produtos', 'saldo-estoque', 'kardex', 'lista-compras',
   'entradas', 'movimentacoes', 'inventario', 'consumo', 'emprestimos',
   'requisicoes', 'aprovacao-requisicoes', 'centros-custo', 'unidades-medida',
   'areas', 'usuarios', 'relatorios', 'relatorios-outras-areas',
@@ -44,7 +44,7 @@ export const MODULOS_PADRAO_SISTEMA: Record<string, string[]> = {
   admin: [...ALL_SYSTEM_MODULES],
   ti_dpo: [...ALL_SYSTEM_MODULES],
   almoxarife: [
-    'fornecedores', 'produtos', 'saldo-estoque', 'kardex', 'lista-compras',
+    'dashboard', 'fornecedores', 'produtos', 'saldo-estoque', 'kardex', 'lista-compras',
     'entradas', 'movimentacoes', 'inventario', 'consumo', 'emprestimos',
     'requisicoes', 'aprovacao-requisicoes', 'centros-custo', 'unidades-medida',
     'areas', 'relatorios', 'relatorios-outras-areas', 'perfil', 'documentacao'
@@ -122,7 +122,7 @@ function attachUserModulesAndAreas(row: any, activeAreaSigla?: string) {
 
     // Regras restritivas de perfil
     if (row.perfil === 'requisitante') {
-      list = list.filter((m) => !['saldo-estoque', 'aprovacao-requisicoes', 'backup', 'importacao-cadastros', 'usuarios', 'areas', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'relatorios-outras-areas'].includes(m));
+      list = list.filter((m) => !['dashboard', 'saldo-estoque', 'aprovacao-requisicoes', 'backup', 'importacao-cadastros', 'usuarios', 'areas', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'relatorios-outras-areas'].includes(m));
       if (!list.includes('relatorios')) {
         list.push('relatorios');
       }
@@ -131,7 +131,7 @@ function attachUserModulesAndAreas(row: any, activeAreaSigla?: string) {
       list = list.filter((m) => !['backup', 'importacao-cadastros', 'usuarios'].includes(m));
     }
     if (row.perfil !== 'admin' && row.perfil !== 'ti_dpo' && row.perfil !== 'almoxarife') {
-      list = list.filter((m) => !['aprovacao-requisicoes', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'areas', 'relatorios-outras-areas'].includes(m));
+      list = list.filter((m) => !['dashboard', 'aprovacao-requisicoes', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'areas', 'relatorios-outras-areas'].includes(m));
     }
 
     row.modulos = list;
@@ -322,7 +322,7 @@ export function hasModulePermission(user: UserSession, modulo: string): boolean 
   const moduloNorm = modulo === 'inventarios' ? 'inventario' : modulo;
 
   if (user.perfil === 'requisitante') {
-    if (['saldo-estoque', 'aprovacao-requisicoes', 'backup', 'importacao-cadastros', 'usuarios', 'areas', 'consumo', 'kardex', 'lista-compras'].includes(moduloNorm)) {
+    if (['dashboard', 'saldo-estoque', 'aprovacao-requisicoes', 'backup', 'importacao-cadastros', 'usuarios', 'areas', 'consumo', 'kardex', 'lista-compras'].includes(moduloNorm)) {
       return false;
     }
   }
@@ -332,7 +332,7 @@ export function hasModulePermission(user: UserSession, modulo: string): boolean 
     }
   }
   if (user.perfil !== 'admin' && user.perfil !== 'ti_dpo' && user.perfil !== 'almoxarife') {
-    if (['aprovacao-requisicoes', 'consumo', 'kardex', 'lista-compras'].includes(moduloNorm)) {
+    if (['dashboard', 'aprovacao-requisicoes', 'consumo', 'kardex', 'lista-compras'].includes(moduloNorm)) {
       return false;
     }
   }

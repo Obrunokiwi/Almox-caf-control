@@ -27,6 +27,7 @@ import { ConsumoView } from './components/ConsumoView.tsx';
 import { UnidadesMedidaView } from './components/UnidadesMedidaView.tsx';
 import { AreasView } from './components/AreasView.tsx';
 import { RelatoriosOutrasAreasView } from './components/RelatoriosOutrasAreasView.tsx';
+import { DashboardBIView } from './components/DashboardBIView.tsx';
 import { useToast } from './context/ToastContext.tsx';
 import { Lock } from 'lucide-react';
 import type { 
@@ -449,14 +450,13 @@ export default function App() {
     // Normaliza abas equivalentes aos módulos
     const moduloChave =
       currentTab === 'inventarios' ? 'inventario' :
-      currentTab === 'dashboard' ? 'relatorios' :
       currentTab;
 
     // Documentação do sistema é livre ou para administradores
     if (moduloChave === 'documentacao') return true;
 
-    // Regra A: Requisitante NUNCA vê saldo em estoque, Kardex ou Lista de Compras
-    if (['saldo-estoque', 'kardex', 'lista-compras'].includes(moduloChave) && currentUser.perfil === 'requisitante') {
+    // Regra A: Requisitante NUNCA vê Dashboard BI, saldo em estoque, Kardex ou Lista de Compras
+    if (['dashboard', 'saldo-estoque', 'kardex', 'lista-compras'].includes(moduloChave) && currentUser.perfil === 'requisitante') {
       return false;
     }
 
@@ -765,7 +765,17 @@ export default function App() {
                 />
               )}
 
-              {(currentTab === 'relatorios' || currentTab === 'dashboard') && (
+              {currentTab === 'dashboard' && (
+                <DashboardBIView
+                  currentUser={currentUser}
+                  activeUnidade={activeUnidade}
+                  centrosCusto={centrosCusto}
+                  onVoltar={handleReturnToGrid}
+                  onNavigate={(tab) => navigateToTab(tab)}
+                />
+              )}
+
+              {currentTab === 'relatorios' && (
                 <RelatoriosView
                   centrosCusto={centrosCusto}
                   produtos={produtos}

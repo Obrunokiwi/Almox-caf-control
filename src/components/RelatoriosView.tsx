@@ -607,6 +607,7 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
   // Produtos disponíveis respeitando Grupos e Subgrupos selecionados
   const produtosDisponiveis = useMemo(() => {
     const todosProdutos: any[] = metadados?.produtos || [];
+    const subgruposArr: any[] = metadados?.subgrupos || [];
     return todosProdutos.filter((p) => {
       if (filtroGrupos.modo === 'nenhum') return false;
       if (filtroGrupos.modo === 'selecionados') {
@@ -614,11 +615,18 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
       }
       if (filtroSubgrupos.modo === 'nenhum') return false;
       if (filtroSubgrupos.modo === 'selecionados') {
-        if (!p.subgrupo_id || !filtroSubgrupos.valores.some((s) => Number(s) === Number(p.subgrupo_id))) return false;
+        const subId = p.subgrupo_id ? Number(p.subgrupo_id) : null;
+        if (subId === null || subId === 0) {
+          const subsDoGrupo = subgruposArr.filter((sg) => Number(sg.grupo_id) === Number(p.grupo_id));
+          const todosDoGrupoSel = subsDoGrupo.length === 0 || subsDoGrupo.every((sg) => filtroSubgrupos.valores.some((s) => Number(s) === Number(sg.id)));
+          if (!todosDoGrupoSel) return false;
+        } else {
+          if (!filtroSubgrupos.valores.some((s) => Number(s) === subId)) return false;
+        }
       }
       return true;
     });
-  }, [metadados?.produtos, filtroGrupos, filtroSubgrupos]);
+  }, [metadados?.produtos, metadados?.subgrupos, filtroGrupos, filtroSubgrupos]);
 
   // Lotes disponíveis respeitando Produtos selecionados
   const lotesDisponiveis = useMemo(() => {

@@ -1739,6 +1739,723 @@ apiRouter.get('/dashboard/stats', (_req, res) => {
   });
 });
 
+apiRouter.get('/dashboard/bi', (req, res) => {
+  const user = authenticateRequest(req);
+  if (!user) {
+    res.status(401).json({ error: 'Não autenticado.' });
+    return;
+  }
+  if (user.perfil === 'requisitante') {
+    res.status(403).json({ error: 'Acesso restrito. Requisitantes não possuem autorização para o Dashboard BI.' });
+    return;
+  }
+
+  try {
+    updateOverdueLoans();
+
+    const { data_inicio, data_fim, grupo_id, centro_custo_id } = req.query;
+    const hoje = new Date();
+    const defaultFim = hoje.toISOString().slice(0, 10);
+    const d90 = new Date(hoje.getTime() - 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+    const dtIniStr = data_inicio && /^\d{4}-\d{2}-\d{2}$/.test(String(data_inicio).trim()) ? String(data_inicio).trim() : d90;
+    const dtFimStr = data_fim && /^\d{4}-\d{2}-\d{2}$/.test(String(data_fim).trim()) ? String(data_fim).trim() : defaultFim;
+
+    const startTs = `${dtIniStr} 00:00:00`;
+    const endTs = `${dtFimStr} 23:59:59`;
+    const grupoFilter = grupo_id && String(grupo_id).trim() ? Number(grupo_id) : null;
+    const ccFilter = centro_custo_id && String(centro_custo_id).trim() ? Number(centro_custo_id) : null;
+    const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+
+    const round2 = (v: number) => Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
+
+    // 1. Posição atual do catálogo e valorização do estoque
+    let prodSql = `
+      SELECT p.id, p.codigo, p.nome, p.unidade_medida, p.quantidade_atual, p.estoque_minimo,
+             COALESCE(p.valor_unitario, p.custo_unitario, 0) as valor_unitario,
+             p.localizacao, p.grupo_id, COALESCE(gp.nome, 'Sem Grupo') as grupo_nome
+      FROM produtos p
+      LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
+      WHERE p.ativo = 1
+    `;
+    const prodParams: any[] = [];
+    if (grupoFilter) {
+      prodSql += ' AND p.grupo_id = ?';
+      prodParams.push(grupoFilter);
+    }
+    const produtosAtivos = db.prepare(prodSql).all(...prodParams) as any[];
+    const prodMap = new Map<number, any>();
+    const grupoAgg = new Map<string, { grupo_id: number | null; grupo_nome: string; qtd_skus: number; quantidade_total: number; valor_estoque: number }>();
+
+    let valorEstoqueAtual = 0;
+    let totalUnidadesEstoque = 0;
+    let itensEstoqueBaixo = 0;
+    let itensZerados = 0;
+    const produtosCriticosRaw: any[] = [];
+
+    for (const p of produtosAtivos) {
+      prodMap.set(Number(p.id), p);
+      const qtd = round4(Number(p.quantidade_atual || 0));
+      const vUnit = Number(p.valor_unitario || 0);
+      const valTotal = round2(qtd * vUnit);
+      const min = round4(Number(p.estoque_minimo || 0));
+
+      valorEstoqueAtual = round2(valorEstoqueAtual + valTotal);
+      totalUnidadesEstoque = round4(totalUnidadesEstoque + qtd);
+
+      if (qtd <= 0) itensZerados++;
+      if (qtd <= min) {
+        itensEstoqueBaixo++;
+        produtosCriticosRaw.push({
+          id: p.id,
+          codigo: p.codigo,
+          nome: p.nome,
+          unidade_medida: p.unidade_medida,
+          quantidade_atual: qtd,
+          estoque_minimo: min,
+          deficit: round4(Math.max(0, min - qtd)),
+          valor_unitario: vUnit,
+          localizacao: p.localizacao || null,
+        });
+      }
+
+      const gKey = `${p.grupo_id || 0}__${p.grupo_nome}`;
+      const gPrev = grupoAgg.get(gKey) || {
+        grupo_id: p.grupo_id || null,
+        grupo_nome: p.grupo_nome || 'Sem Grupo',
+        qtd_skus: 0,
+        quantidade_total: 0,
+        valor_estoque: 0,
+      };
+      gPrev.qtd_skus += 1;
+      gPrev.quantidade_total = round4(gPrev.quantidade_total + qtd);
+      gPrev.valor_estoque = round2(gPrev.valor_estoque + valTotal);
+      grupoAgg.set(gKey, gPrev);
+    }
+
+    produtosCriticosRaw.sort((a, b) => {
+      const ratioA = a.estoque_minimo > 0 ? a.quantidade_atual / a.estoque_minimo : a.quantidade_atual;
+      const ratioB = b.estoque_minimo > 0 ? b.quantidade_atual / b.estoque_minimo : b.quantidade_atual;
+      return ratioA - ratioB || b.deficit - a.deficit;
+    });
+
+    const estoquePorGrupo = Array.from(grupoAgg.values())
+      .map((g) => ({
+        ...g,
+        percentual_valor: valorEstoqueAtual > 0 ? round2((g.valor_estoque / valorEstoqueAtual) * 100) : 0,
+      }))
+      .sort((a, b) => b.valor_estoque - a.valor_estoque || b.quantidade_total - a.quantidade_total);
+
+    // 2. Validade de lotes FEFO
+    let lotesSql = `
+      SELECT le.*, p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida,
+             COALESCE(p.valor_unitario, p.custo_unitario, 0) as valor_unitario
+      FROM lotes_estoque le
+      JOIN produtos p ON le.produto_id = p.id
+      WHERE le.quantidade_atual > 0 AND p.ativo = 1 AND le.data_validade IS NOT NULL AND TRIM(le.data_validade) != ''
+    `;
+    const lotesParams: any[] = [];
+    if (grupoFilter) {
+      lotesSql += ' AND p.grupo_id = ?';
+      lotesParams.push(grupoFilter);
+    }
+    lotesSql += ' ORDER BY le.data_validade ASC';
+    const lotesComValidade = db.prepare(lotesSql).all(...lotesParams) as any[];
+
+    let lotesVencidos = 0;
+    let lotesCritico30d = 0;
+    let lotesAlerta60d = 0;
+    let lotesAtencao90d = 0;
+    let valorEmRisco60d = 0;
+    const lotesRiscoValidade: any[] = [];
+
+    for (const l of lotesComValidade) {
+      const info = classifyLoteValidade(l.data_validade);
+      const q = round4(Number(l.quantidade_atual || 0));
+      const vRisco = round2(q * Number(l.valor_unitario || 0));
+
+      if (info.status_validade === 'vencido') {
+        lotesVencidos++;
+        valorEmRisco60d = round2(valorEmRisco60d + vRisco);
+      } else if (info.status_validade === 'critico_30d') {
+        lotesCritico30d++;
+        valorEmRisco60d = round2(valorEmRisco60d + vRisco);
+      } else if (info.status_validade === 'alerta_60d') {
+        lotesAlerta60d++;
+        valorEmRisco60d = round2(valorEmRisco60d + vRisco);
+      } else if (info.status_validade === 'atencao_90d') {
+        lotesAtencao90d++;
+      }
+
+      if (info.status_validade !== 'regular' && info.status_validade !== 'sem_validade') {
+        lotesRiscoValidade.push({
+          id: l.id,
+          produto_id: l.produto_id,
+          produto_codigo: l.produto_codigo,
+          produto_nome: l.produto_nome,
+          unidade_medida: l.unidade_medida,
+          numero_lote: l.numero_lote,
+          data_validade: l.data_validade,
+          dias_para_vencer: info.dias_para_vencer ?? 0,
+          status_validade: info.status_validade,
+          quantidade_atual: q,
+          valor_em_risco: vRisco,
+        });
+      }
+    }
+
+    // 3. Movimentações no período (Entradas, Saídas Manuais + Requisições, Devoluções/Estornos)
+    let movPeriodSql = `
+      SELECT m.id, m.tipo, m.motivo_diverso, m.produto_id, m.quantidade, m.valor_unitario,
+             m.centro_custo_id, m.fornecedor_id, m.requisicao_id, m.consumo_id,
+             m.documento_referencia, m.nota_fiscal_id, m.data_movimentacao,
+             p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida,
+             COALESCE(p.valor_unitario, p.custo_unitario, 0) as prod_valor_unitario,
+             p.quantidade_atual as prod_saldo_atual,
+             p.grupo_id, COALESCE(gp.nome, 'Sem Grupo') as grupo_nome,
+             cc.codigo as cc_codigo, cc.nome as cc_nome, cc.departamento as cc_departamento,
+             COALESCE(f.nome_fantasia, f.razao_social) as fornecedor_nome
+      FROM movimentacoes m
+      JOIN produtos p ON m.produto_id = p.id
+      LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
+      LEFT JOIN centros_custo cc ON m.centro_custo_id = cc.id
+      LEFT JOIN fornecedores f ON m.fornecedor_id = f.id
+      WHERE datetime(m.data_movimentacao) >= datetime(?)
+        AND datetime(m.data_movimentacao) <= datetime(?)
+    `;
+    const movPeriodParams: any[] = [startTs, endTs];
+    if (grupoFilter) {
+      movPeriodSql += ' AND p.grupo_id = ?';
+      movPeriodParams.push(grupoFilter);
+    }
+    if (ccFilter) {
+      movPeriodSql += ' AND m.centro_custo_id = ?';
+      movPeriodParams.push(ccFilter);
+    }
+    const movsPeriodo = db.prepare(movPeriodSql).all(...movPeriodParams) as any[];
+
+    const isReqMov = (m: any): boolean => {
+      const mot = String(m.motivo_diverso || '').trim();
+      const motLower = mot.toLowerCase();
+      const docUpper = String(m.documento_referencia || '').trim().toUpperCase();
+      return Boolean(
+        m.requisicao_id != null ||
+        mot === 'Atendimento de Requisição' ||
+        mot === 'Saída / Requisição Padrão' ||
+        mot === '' ||
+        docUpper.startsWith('REQ') ||
+        motLower.includes('requisi') ||
+        motLower.includes('atendimento')
+      );
+    };
+
+    const isDevSetor = (m: any): boolean => {
+      const motLower = String(m.motivo_diverso || '').trim().toLowerCase();
+      return m.tipo === 'entrada' && (motLower === 'devolução de setor' || motLower === 'devolucao de setor' || (motLower.includes('devolu') && motLower.includes('de setor')));
+    };
+
+    const classifySaidaOrigem = (m: any): string => {
+      if (isReqMov(m)) return 'Atendimento de Requisição';
+      const mot = String(m.motivo_diverso || '').trim();
+      const motLower = mot.toLowerCase();
+      if (m.consumo_id != null || mot === 'Consumo Direto' || mot === 'Consumo') return 'Consumo Direto';
+      if (motLower.includes('avaria') || motLower.includes('quebra') || motLower.includes('perda') || motLower.includes('extravio')) return 'Avaria / Perda';
+      if (motLower.includes('vencimento') || motLower.includes('descarte')) return 'Descarte / Vencimento';
+      if (motLower.includes('empréstimo') || motLower.includes('emprestimo') || motLower.includes('doação') || motLower.includes('doacao')) return 'Empréstimo / Doação';
+      return mot || 'Outras Saídas';
+    };
+
+    let qtdEntradasBrutas = 0;
+    let valorEntradasBrutas = 0;
+    let qtdEstornosEntrada = 0;
+    let valorEstornosEntrada = 0;
+    let qtdSaidasReq = 0;
+    let valorSaidasReq = 0;
+    let qtdSaidasManuais = 0;
+    let valorSaidasManuais = 0;
+    let qtdDevolucoesEstornos = 0;
+    let valorDevolucoesEstornos = 0;
+
+    const ccAgg = new Map<number, { id: number; codigo: string; nome: string; departamento: string; quantidade: number; valor: number; movimentacoes: number }>();
+    const origemAgg = new Map<string, { origem: string; quantidade: number; valor: number }>();
+    const prodConsumoAgg = new Map<number, {
+      produto_id: number;
+      codigo: string;
+      nome: string;
+      unidade_medida: string;
+      grupo_nome: string;
+      quantidade: number;
+      valor: number;
+      saldo_atual: number;
+    }>();
+    const fornAgg = new Map<number, { fornecedor_id: number; nome: string; entradas_qtd: number; valor_total: number; nfSet: Set<string> }>();
+
+    for (const m of movsPeriodo) {
+      const q = round4(Number(m.quantidade || 0));
+      const vUnit = Number(m.valor_unitario ?? m.prod_valor_unitario ?? 0);
+      const val = round2(q * vUnit);
+
+      if (m.tipo === 'entrada' && !isDevSetor(m)) {
+        qtdEntradasBrutas = round4(qtdEntradasBrutas + q);
+        valorEntradasBrutas = round2(valorEntradasBrutas + val);
+
+        if (m.fornecedor_id && m.fornecedor_nome) {
+          const fid = Number(m.fornecedor_id);
+          const fPrev = fornAgg.get(fid) || {
+            fornecedor_id: fid,
+            nome: m.fornecedor_nome,
+            entradas_qtd: 0,
+            valor_total: 0,
+            nfSet: new Set<string>(),
+          };
+          fPrev.entradas_qtd = round4(fPrev.entradas_qtd + q);
+          fPrev.valor_total = round2(fPrev.valor_total + val);
+          if (m.documento_referencia) fPrev.nfSet.add(String(m.documento_referencia));
+          fornAgg.set(fid, fPrev);
+        }
+      } else if (m.tipo === 'estorno_entrada') {
+        qtdEstornosEntrada = round4(qtdEstornosEntrada + q);
+        valorEstornosEntrada = round2(valorEstornosEntrada + val);
+      } else if (m.tipo === 'saida') {
+        if (isReqMov(m)) {
+          qtdSaidasReq = round4(qtdSaidasReq + q);
+          valorSaidasReq = round2(valorSaidasReq + val);
+        } else {
+          qtdSaidasManuais = round4(qtdSaidasManuais + q);
+          valorSaidasManuais = round2(valorSaidasManuais + val);
+        }
+
+        const origem = classifySaidaOrigem(m);
+        const oPrev = origemAgg.get(origem) || { origem, quantidade: 0, valor: 0 };
+        oPrev.quantidade = round4(oPrev.quantidade + q);
+        oPrev.valor = round2(oPrev.valor + val);
+        origemAgg.set(origem, oPrev);
+
+        if (m.centro_custo_id && m.cc_nome) {
+          const cid = Number(m.centro_custo_id);
+          const cPrev = ccAgg.get(cid) || {
+            id: cid,
+            codigo: m.cc_codigo || '',
+            nome: m.cc_nome,
+            departamento: m.cc_departamento || '',
+            quantidade: 0,
+            valor: 0,
+            movimentacoes: 0,
+          };
+          cPrev.quantidade = round4(cPrev.quantidade + q);
+          cPrev.valor = round2(cPrev.valor + val);
+          cPrev.movimentacoes += 1;
+          ccAgg.set(cid, cPrev);
+        }
+
+        const pid = Number(m.produto_id);
+        const pPrev = prodConsumoAgg.get(pid) || {
+          produto_id: pid,
+          codigo: m.produto_codigo,
+          nome: m.produto_nome,
+          unidade_medida: m.unidade_medida,
+          grupo_nome: m.grupo_nome || 'Sem Grupo',
+          quantidade: 0,
+          valor: 0,
+          saldo_atual: round4(Number(m.prod_saldo_atual || 0)),
+        };
+        pPrev.quantidade = round4(pPrev.quantidade + q);
+        pPrev.valor = round2(pPrev.valor + val);
+        prodConsumoAgg.set(pid, pPrev);
+      } else if (m.tipo === 'estorno_saida' || isDevSetor(m)) {
+        qtdDevolucoesEstornos = round4(qtdDevolucoesEstornos + q);
+        valorDevolucoesEstornos = round2(valorDevolucoesEstornos + val);
+
+        if (m.centro_custo_id && ccAgg.has(Number(m.centro_custo_id))) {
+          const cPrev = ccAgg.get(Number(m.centro_custo_id))!;
+          cPrev.quantidade = Math.max(0, round4(cPrev.quantidade - q));
+          cPrev.valor = Math.max(0, round2(cPrev.valor - val));
+        }
+        const pid = Number(m.produto_id);
+        if (prodConsumoAgg.has(pid)) {
+          const pPrev = prodConsumoAgg.get(pid)!;
+          pPrev.quantidade = Math.max(0, round4(pPrev.quantidade - q));
+          pPrev.valor = Math.max(0, round2(pPrev.valor - val));
+        }
+      }
+    }
+
+    // Fallback de requisições atendidas no período sem lançamento correspondente em movimentacoes
+    let reqFallbackSql = `
+      SELECT r.id as req_id, r.numero_requisicao, r.centro_custo_id,
+             ir.produto_id, ir.quantidade_atendida,
+             p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida,
+             COALESCE(p.valor_unitario, p.custo_unitario, 0) as prod_valor_unitario,
+             p.quantidade_atual as prod_saldo_atual,
+             COALESCE(gp.nome, 'Sem Grupo') as grupo_nome,
+             cc.codigo as cc_codigo, cc.nome as cc_nome, cc.departamento as cc_departamento
+      FROM itens_requisicao ir
+      JOIN requisicoes r ON ir.requisicao_id = r.id
+      JOIN produtos p ON ir.produto_id = p.id
+      LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
+      LEFT JOIN centros_custo cc ON r.centro_custo_id = cc.id
+      WHERE r.status IN ('atendida', 'aprovada_atendida', 'em_separacao')
+        AND ir.quantidade_atendida > 0
+        AND datetime(COALESCE(r.data_atendimento, r.data_solicitacao)) >= datetime(?)
+        AND datetime(COALESCE(r.data_atendimento, r.data_solicitacao)) <= datetime(?)
+        AND NOT EXISTS (
+          SELECT 1 FROM movimentacoes m
+          WHERE m.produto_id = ir.produto_id
+            AND m.tipo = 'saida'
+            AND (
+              m.requisicao_id = r.id
+              OR (
+                r.numero_requisicao IS NOT NULL
+                AND TRIM(r.numero_requisicao) != ''
+                AND UPPER(TRIM(COALESCE(m.documento_referencia, ''))) = UPPER(TRIM(r.numero_requisicao))
+              )
+            )
+        )
+    `;
+    const reqFbParams: any[] = [startTs, endTs];
+    if (grupoFilter) {
+      reqFallbackSql += ' AND p.grupo_id = ?';
+      reqFbParams.push(grupoFilter);
+    }
+    if (ccFilter) {
+      reqFallbackSql += ' AND r.centro_custo_id = ?';
+      reqFbParams.push(ccFilter);
+    }
+    const reqFbRows = db.prepare(reqFallbackSql).all(...reqFbParams) as any[];
+
+    for (const rf of reqFbRows) {
+      const q = round4(Number(rf.quantidade_atendida || 0));
+      const val = round2(q * Number(rf.prod_valor_unitario || 0));
+
+      qtdSaidasReq = round4(qtdSaidasReq + q);
+      valorSaidasReq = round2(valorSaidasReq + val);
+
+      const oPrev = origemAgg.get('Atendimento de Requisição') || { origem: 'Atendimento de Requisição', quantidade: 0, valor: 0 };
+      oPrev.quantidade = round4(oPrev.quantidade + q);
+      oPrev.valor = round2(oPrev.valor + val);
+      origemAgg.set('Atendimento de Requisição', oPrev);
+
+      if (rf.centro_custo_id && rf.cc_nome) {
+        const cid = Number(rf.centro_custo_id);
+        const cPrev = ccAgg.get(cid) || {
+          id: cid,
+          codigo: rf.cc_codigo || '',
+          nome: rf.cc_nome,
+          departamento: rf.cc_departamento || '',
+          quantidade: 0,
+          valor: 0,
+          movimentacoes: 0,
+        };
+        cPrev.quantidade = round4(cPrev.quantidade + q);
+        cPrev.valor = round2(cPrev.valor + val);
+        cPrev.movimentacoes += 1;
+        ccAgg.set(cid, cPrev);
+      }
+
+      const pid = Number(rf.produto_id);
+      const pPrev = prodConsumoAgg.get(pid) || {
+        produto_id: pid,
+        codigo: rf.produto_codigo,
+        nome: rf.produto_nome,
+        unidade_medida: rf.unidade_medida,
+        grupo_nome: rf.grupo_nome || 'Sem Grupo',
+        quantidade: 0,
+        valor: 0,
+        saldo_atual: round4(Number(rf.prod_saldo_atual || 0)),
+      };
+      pPrev.quantidade = round4(pPrev.quantidade + q);
+      pPrev.valor = round2(pPrev.valor + val);
+      prodConsumoAgg.set(pid, pPrev);
+    }
+
+    const qtdEntradasPeriodo = Math.max(0, round4(qtdEntradasBrutas - qtdEstornosEntrada));
+    const valorEntradasPeriodo = Math.max(0, round2(valorEntradasBrutas - valorEstornosEntrada));
+    const qtdSaidasPeriodo = Math.max(0, round4(qtdSaidasReq + qtdSaidasManuais - qtdDevolucoesEstornos));
+    const valorSaidasPeriodo = Math.max(0, round2(valorSaidasReq + valorSaidasManuais - valorDevolucoesEstornos));
+
+    const totalConsumoValorCC = Array.from(ccAgg.values()).reduce((s, c) => s + c.valor, 0);
+    const totalConsumoQtdCC = Array.from(ccAgg.values()).reduce((s, c) => s + c.quantidade, 0);
+    const consumoCentrosCusto = Array.from(ccAgg.values())
+      .filter((c) => c.quantidade > 0 || c.valor > 0)
+      .map((c) => ({
+        ...c,
+        percentual: totalConsumoValorCC > 0
+          ? round2((c.valor / totalConsumoValorCC) * 100)
+          : totalConsumoQtdCC > 0
+          ? round2((c.quantidade / totalConsumoQtdCC) * 100)
+          : 0,
+      }))
+      .sort((a, b) => b.valor - a.valor || b.quantidade - a.quantidade);
+
+    const totalOrigemQtd = Array.from(origemAgg.values()).reduce((s, o) => s + o.quantidade, 0);
+    const totalOrigemValor = Array.from(origemAgg.values()).reduce((s, o) => s + o.valor, 0);
+    const mixSaidas = Array.from(origemAgg.values())
+      .filter((o) => o.quantidade > 0)
+      .map((o) => ({
+        ...o,
+        percentual: totalOrigemValor > 0
+          ? round2((o.valor / totalOrigemValor) * 100)
+          : totalOrigemQtd > 0
+          ? round2((o.quantidade / totalOrigemQtd) * 100)
+          : 0,
+      }))
+      .sort((a, b) => b.valor - a.valor || b.quantidade - a.quantidade);
+
+    // 4. Curva ABC (Pareto por valor, com fallback para quantidade se valor total for zero)
+    const consumoList = Array.from(prodConsumoAgg.values()).filter((p) => p.quantidade > 0 || p.valor > 0);
+    const totalAbcValor = consumoList.reduce((s, p) => s + p.valor, 0);
+    const abcCriterio: 'valor' | 'quantidade' = totalAbcValor > 0 ? 'valor' : 'quantidade';
+    const totalAbcBase = abcCriterio === 'valor' ? totalAbcValor : consumoList.reduce((s, p) => s + p.quantidade, 0);
+
+    consumoList.sort((a, b) => (abcCriterio === 'valor' ? b.valor - a.valor || b.quantidade - a.quantidade : b.quantidade - a.quantidade));
+
+    let acumuladoPct = 0;
+    let classeASkus = 0, classeBSkus = 0, classeCSkus = 0;
+    let classeAValor = 0, classeBValor = 0, classeCValor = 0;
+
+    const abcItens = consumoList.map((item) => {
+      const baseVal = abcCriterio === 'valor' ? item.valor : item.quantidade;
+      const pct = totalAbcBase > 0 ? round2((baseVal / totalAbcBase) * 100) : 0;
+      acumuladoPct = Math.min(100, round2(acumuladoPct + pct));
+
+      let classe: 'A' | 'B' | 'C' = 'C';
+      if (acumuladoPct <= 80 || classeASkus === 0) {
+        classe = 'A';
+        classeASkus++;
+        classeAValor = round2(classeAValor + item.valor);
+      } else if (acumuladoPct <= 95) {
+        classe = 'B';
+        classeBSkus++;
+        classeBValor = round2(classeBValor + item.valor);
+      } else {
+        classe = 'C';
+        classeCSkus++;
+        classeCValor = round2(classeCValor + item.valor);
+      }
+
+      return {
+        ...item,
+        percentual: pct,
+        acumulado_pct: acumuladoPct,
+        classe,
+      };
+    });
+
+    // 5. Evolução Mensal (cobrindo os meses da janela selecionada, mínimo 6 meses)
+    const startDtObj = new Date(`${dtIniStr}T00:00:00Z`);
+    const endDtObj = new Date(`${dtFimStr}T00:00:00Z`);
+    const diffMonths =
+      (endDtObj.getUTCFullYear() - startDtObj.getUTCFullYear()) * 12 +
+      (endDtObj.getUTCMonth() - startDtObj.getUTCMonth()) + 1;
+    const monthsSpan = Math.min(Math.max(diffMonths, 6), 12);
+    const monthNames = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+    const monthsList: Array<{ ano_mes: string; mes_label: string }> = [];
+
+    for (let i = monthsSpan - 1; i >= 0; i--) {
+      const d = new Date(Date.UTC(endDtObj.getUTCFullYear(), endDtObj.getUTCMonth() - i, 1));
+      const yyyy = d.getUTCFullYear();
+      const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+      monthsList.push({
+        ano_mes: `${yyyy}-${mm}`,
+        mes_label: `${monthNames[d.getUTCMonth()]}/${String(yyyy).slice(-2)}`,
+      });
+    }
+
+    const firstMonthStart = `${monthsList[0].ano_mes}-01 00:00:00`;
+    let movSeriesSql = `
+      SELECT m.tipo, m.motivo_diverso, m.quantidade, m.valor_unitario,
+             m.requisicao_id, m.documento_referencia, m.data_movimentacao,
+             COALESCE(p.valor_unitario, p.custo_unitario, 0) as prod_valor_unitario
+      FROM movimentacoes m
+      JOIN produtos p ON m.produto_id = p.id
+      WHERE datetime(m.data_movimentacao) >= datetime(?)
+        AND datetime(m.data_movimentacao) <= datetime(?)
+    `;
+    const movSeriesParams: any[] = [firstMonthStart, endTs];
+    if (grupoFilter) {
+      movSeriesSql += ' AND p.grupo_id = ?';
+      movSeriesParams.push(grupoFilter);
+    }
+    if (ccFilter) {
+      movSeriesSql += ' AND m.centro_custo_id = ?';
+      movSeriesParams.push(ccFilter);
+    }
+    const movSeriesRows = db.prepare(movSeriesSql).all(...movSeriesParams) as any[];
+
+    const monthMap = new Map<string, {
+      entradas_qtd: number;
+      entradas_valor: number;
+      saidas_req_qtd: number;
+      saidas_manuais_qtd: number;
+      saidas_valor: number;
+      devolucoes_qtd: number;
+      devolucoes_valor: number;
+    }>();
+
+    for (const ml of monthsList) {
+      monthMap.set(ml.ano_mes, {
+        entradas_qtd: 0,
+        entradas_valor: 0,
+        saidas_req_qtd: 0,
+        saidas_manuais_qtd: 0,
+        saidas_valor: 0,
+        devolucoes_qtd: 0,
+        devolucoes_valor: 0,
+      });
+    }
+
+    for (const m of movSeriesRows) {
+      const ym = String(m.data_movimentacao || '').slice(0, 7);
+      const bucket = monthMap.get(ym);
+      if (!bucket) continue;
+
+      const q = round4(Number(m.quantidade || 0));
+      const val = round2(q * Number(m.valor_unitario ?? m.prod_valor_unitario ?? 0));
+
+      if (m.tipo === 'entrada' && !isDevSetor(m)) {
+        bucket.entradas_qtd = round4(bucket.entradas_qtd + q);
+        bucket.entradas_valor = round2(bucket.entradas_valor + val);
+      } else if (m.tipo === 'estorno_entrada') {
+        bucket.entradas_qtd = Math.max(0, round4(bucket.entradas_qtd - q));
+        bucket.entradas_valor = Math.max(0, round2(bucket.entradas_valor - val));
+      } else if (m.tipo === 'saida') {
+        if (isReqMov(m)) {
+          bucket.saidas_req_qtd = round4(bucket.saidas_req_qtd + q);
+        } else {
+          bucket.saidas_manuais_qtd = round4(bucket.saidas_manuais_qtd + q);
+        }
+        bucket.saidas_valor = round2(bucket.saidas_valor + val);
+      } else if (m.tipo === 'estorno_saida' || isDevSetor(m)) {
+        bucket.devolucoes_qtd = round4(bucket.devolucoes_qtd + q);
+        bucket.devolucoes_valor = round2(bucket.devolucoes_valor + val);
+      }
+    }
+
+    const evolucaoMensal = monthsList.map((ml) => {
+      const b = monthMap.get(ml.ano_mes)!;
+      const saidasQtd = Math.max(0, round4(b.saidas_req_qtd + b.saidas_manuais_qtd - b.devolucoes_qtd));
+      const saidasValor = Math.max(0, round2(b.saidas_valor - b.devolucoes_valor));
+      return {
+        ano_mes: ml.ano_mes,
+        mes_label: ml.mes_label,
+        entradas_qtd: b.entradas_qtd,
+        entradas_valor: b.entradas_valor,
+        saidas_qtd: saidasQtd,
+        saidas_valor: saidasValor,
+        saidas_req_qtd: b.saidas_req_qtd,
+        saidas_manuais_qtd: b.saidas_manuais_qtd,
+        saldo_liquido_valor: round2(b.entradas_valor - saidasValor),
+      };
+    });
+
+    // 6. Indicadores de Requisições no Período
+    let reqStatsSql = `
+      SELECT status, data_solicitacao, data_atendimento
+      FROM requisicoes
+      WHERE datetime(data_solicitacao) >= datetime(?)
+        AND datetime(data_solicitacao) <= datetime(?)
+    `;
+    const reqStatsParams: any[] = [startTs, endTs];
+    if (ccFilter) {
+      reqStatsSql += ' AND centro_custo_id = ?';
+      reqStatsParams.push(ccFilter);
+    }
+    const reqRows = db.prepare(reqStatsSql).all(...reqStatsParams) as any[];
+
+    let reqAtendidas = 0;
+    let reqPendentes = 0;
+    let reqNaoAtendidas = 0;
+    let somaHorasAtend = 0;
+    let countHorasAtend = 0;
+
+    for (const r of reqRows) {
+      const st = String(r.status || '').toLowerCase();
+      if (st === 'atendida' || st === 'aprovada_atendida' || st === 'em_separacao') {
+        reqAtendidas++;
+        if (r.data_atendimento && r.data_solicitacao) {
+          const t1 = new Date(String(r.data_solicitacao).replace(' ', 'T') + (String(r.data_solicitacao).includes('Z') ? '' : 'Z')).getTime();
+          const t2 = new Date(String(r.data_atendimento).replace(' ', 'T') + (String(r.data_atendimento).includes('Z') ? '' : 'Z')).getTime();
+          if (!Number.isNaN(t1) && !Number.isNaN(t2) && t2 >= t1) {
+            somaHorasAtend += (t2 - t1) / (1000 * 60 * 60);
+            countHorasAtend++;
+          }
+        }
+      } else if (st === 'pendente' || st === 'aguardando_atendimento') {
+        reqPendentes++;
+      } else if (st === 'nao_atendida' || st === 'rejeitada' || st === 'cancelada') {
+        reqNaoAtendidas++;
+      }
+    }
+
+    const reqTotal = reqRows.length;
+    const reqAnalisadas = reqAtendidas + reqNaoAtendidas;
+    const taxaAtendimentoPct = reqAnalisadas > 0 ? round2((reqAtendidas / reqAnalisadas) * 100) : (reqTotal > 0 ? 0 : 100);
+    const tempoMedioAtendimentoHoras = countHorasAtend > 0 ? round2(somaHorasAtend / countHorasAtend) : 0;
+
+    const topFornecedores = Array.from(fornAgg.values())
+      .map((f) => ({
+        fornecedor_id: f.fornecedor_id,
+        nome: f.nome,
+        entradas_qtd: f.entradas_qtd,
+        valor_total: f.valor_total,
+        notas_count: f.nfSet.size,
+      }))
+      .sort((a, b) => b.valor_total - a.valor_total || b.entradas_qtd - a.entradas_qtd)
+      .slice(0, 8);
+
+    res.json({
+      area_sigla: areaSigla,
+      periodo: { data_inicio: dtIniStr, data_fim: dtFimStr },
+      kpis: {
+        valor_estoque_atual: valorEstoqueAtual,
+        total_produtos_ativos: produtosAtivos.length,
+        total_unidades_estoque: totalUnidadesEstoque,
+        itens_estoque_baixo: itensEstoqueBaixo,
+        itens_zerados: itensZerados,
+        valor_entradas_periodo: valorEntradasPeriodo,
+        qtd_entradas_periodo: qtdEntradasPeriodo,
+        valor_saidas_periodo: valorSaidasPeriodo,
+        qtd_saidas_periodo: qtdSaidasPeriodo,
+        qtd_saidas_requisicoes: qtdSaidasReq,
+        qtd_saidas_manuais: qtdSaidasManuais,
+        devolucoes_estornos_qtd: qtdDevolucoesEstornos,
+        requisicoes_total: reqTotal,
+        requisicoes_atendidas: reqAtendidas,
+        requisicoes_pendentes: reqPendentes,
+        requisicoes_nao_atendidas: reqNaoAtendidas,
+        taxa_atendimento_pct: taxaAtendimentoPct,
+        tempo_medio_atendimento_horas: tempoMedioAtendimentoHoras,
+        lotes_vencidos: lotesVencidos,
+        lotes_critico_30d: lotesCritico30d,
+        lotes_alerta_60d: lotesAlerta60d,
+        lotes_atencao_90d: lotesAtencao90d,
+        valor_em_risco_60d: valorEmRisco60d,
+      },
+      evolucao_mensal: evolucaoMensal,
+      consumo_centros_custo: consumoCentrosCusto.slice(0, 10),
+      estoque_por_grupo: estoquePorGrupo.slice(0, 10),
+      mix_saidas: mixSaidas,
+      curva_abc: {
+        criterio: abcCriterio,
+        resumo: {
+          classe_a_skus: classeASkus,
+          classe_b_skus: classeBSkus,
+          classe_c_skus: classeCSkus,
+          classe_a_valor: classeAValor,
+          classe_b_valor: classeBValor,
+          classe_c_valor: classeCValor,
+        },
+        itens: abcItens.slice(0, 30),
+      },
+      top_fornecedores: topFornecedores,
+      produtos_criticos: produtosCriticosRaw.slice(0, 10),
+      lotes_risco_validade: lotesRiscoValidade.slice(0, 10),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Erro ao gerar indicadores do Dashboard BI: ' + err.message });
+  }
+});
+
 // ============================================================================
 // 3.9 GESTÃO DE UNIDADES DE MEDIDA
 // ============================================================================
@@ -2113,13 +2830,13 @@ apiRouter.get('/usuarios', (req, res) => {
       mods = [...ALL_SYSTEM_MODULES];
     }
     if (userRole === 'requisitante') {
-      mods = mods.filter((m) => !['saldo-estoque', 'aprovacao-requisicoes', 'backup', 'importacao-cadastros', 'usuarios', 'areas', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'relatorios-outras-areas'].includes(m));
+      mods = mods.filter((m) => !['dashboard', 'saldo-estoque', 'aprovacao-requisicoes', 'backup', 'importacao-cadastros', 'usuarios', 'areas', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'relatorios-outras-areas'].includes(m));
     }
     if (userRole !== 'admin' && userRole !== 'ti_dpo') {
       mods = mods.filter((m) => !['backup', 'importacao-cadastros', 'usuarios'].includes(m));
     }
     if (userRole !== 'admin' && userRole !== 'ti_dpo' && userRole !== 'almoxarife') {
-      mods = mods.filter((m) => !['aprovacao-requisicoes', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'areas', 'relatorios-outras-areas'].includes(m));
+      mods = mods.filter((m) => !['dashboard', 'aprovacao-requisicoes', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'areas', 'relatorios-outras-areas'].includes(m));
     }
 
     const areasUser = (userAreaStmt.all(u.id) as any[]) || [];
@@ -2208,13 +2925,13 @@ apiRouter.post('/usuarios', (req, res) => {
       const novoId = Number(resStmt.lastInsertRowid);
       let modsToSave: string[] = Array.isArray(modulos) ? modulos : [...(MODULOS_PADRAO_SISTEMA[perfil] || ['requisicoes', 'perfil'])];
       if (perfil === 'requisitante') {
-        modsToSave = modsToSave.filter((m) => !['saldo-estoque', 'aprovacao-requisicoes', 'backup', 'importacao-cadastros', 'usuarios', 'areas', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'relatorios-outras-areas'].includes(m));
+        modsToSave = modsToSave.filter((m) => !['dashboard', 'saldo-estoque', 'aprovacao-requisicoes', 'backup', 'importacao-cadastros', 'usuarios', 'areas', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'relatorios-outras-areas'].includes(m));
       }
       if (perfil !== 'admin' && perfil !== 'ti_dpo') {
         modsToSave = modsToSave.filter((m) => !['backup', 'importacao-cadastros', 'usuarios'].includes(m));
       }
       if (perfil !== 'admin' && perfil !== 'ti_dpo' && perfil !== 'almoxarife') {
-        modsToSave = modsToSave.filter((m) => !['aprovacao-requisicoes', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'areas', 'relatorios-outras-areas'].includes(m));
+        modsToSave = modsToSave.filter((m) => !['dashboard', 'aprovacao-requisicoes', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'areas', 'relatorios-outras-areas'].includes(m));
       }
 
       const insertModStmt = central.prepare('INSERT OR IGNORE INTO usuario_modulos (usuario_id, modulo_chave) VALUES (?, ?)');
@@ -2333,13 +3050,13 @@ apiRouter.put('/usuarios/:id', (req, res) => {
         let modsToSave = [...modulos];
         const effectivePerfil = cargoNome || dbPerfil;
         if (effectivePerfil === 'requisitante') {
-          modsToSave = modsToSave.filter((m) => !['saldo-estoque', 'aprovacao-requisicoes', 'backup', 'importacao-cadastros', 'usuarios', 'areas', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'relatorios-outras-areas'].includes(m));
+          modsToSave = modsToSave.filter((m) => !['dashboard', 'saldo-estoque', 'aprovacao-requisicoes', 'backup', 'importacao-cadastros', 'usuarios', 'areas', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'relatorios-outras-areas'].includes(m));
         }
         if (effectivePerfil !== 'admin' && effectivePerfil !== 'ti_dpo') {
           modsToSave = modsToSave.filter((m) => !['backup', 'importacao-cadastros', 'usuarios'].includes(m));
         }
         if (effectivePerfil !== 'admin' && effectivePerfil !== 'ti_dpo' && effectivePerfil !== 'almoxarife') {
-          modsToSave = modsToSave.filter((m) => !['aprovacao-requisicoes', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'areas', 'relatorios-outras-areas'].includes(m));
+          modsToSave = modsToSave.filter((m) => !['dashboard', 'aprovacao-requisicoes', 'consumo', 'kardex', 'lista-compras', 'unidades-medida', 'areas', 'relatorios-outras-areas'].includes(m));
         }
 
         central.prepare('DELETE FROM usuario_modulos WHERE usuario_id = ?').run(id);
@@ -10393,9 +11110,12 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
         m.data_validade,
         m.quantidade,
         m.valor_unitario,
-        m.centro_custo_id,
-        cc.nome as centro_custo_nome,
-        cc.codigo as centro_custo_sigla,
+        CASE 
+          WHEN m.requisicao_id IS NOT NULL AND r.centro_custo_id IS NOT NULL AND r.centro_custo_id > 0 THEN r.centro_custo_id
+          ELSE COALESCE(NULLIF(m.centro_custo_id, 0), r.centro_custo_id)
+        END as centro_custo_id,
+        COALESCE(cc_req.nome, cc.nome, 'Sem Centro de Custo') as centro_custo_nome,
+        COALESCE(cc_req.codigo, cc.codigo, '') as centro_custo_sigla,
         m.documento_referencia,
         m.requisicao_id,
         r.numero_requisicao,
@@ -10405,9 +11125,9 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
         m.observacao,
         m.data_movimentacao
       FROM movimentacoes m
-      LEFT JOIN centros_custo cc ON m.centro_custo_id = cc.id
       LEFT JOIN requisicoes r ON m.requisicao_id = r.id
-      LEFT JOIN notas_fiscais nf ON m.nota_fiscal_id = nf.id
+      LEFT JOIN centros_custo cc ON m.centro_custo_id = cc.id
+      LEFT JOIN centros_custo cc_req ON r.centro_custo_id = cc_req.id
       ORDER BY datetime(m.data_movimentacao) ASC, m.id ASC
     `).all() as any[];
 
@@ -10447,12 +11167,27 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
       return 0;
     };
 
+    const subgruposDb = db.prepare('SELECT id, grupo_id FROM subgrupos_produtos').all() as any[];
+
     // Filtros de produto/catálogo comuns
     const passaFiltrosCatalogo = (prod: any): boolean => {
       if (!prod) return false;
       if (!matchMultiFilter(filtros.grupos, prod.grupo_id, (v) => Number(v))) return false;
-      // Subgrupos respeitam estritamente o ID do subgrupo vinculado ao grupo escolhido
-      if (!matchMultiFilter(filtros.subgrupos, prod.subgrupo_id, (v) => Number(v))) return false;
+      
+      const subId = prod.subgrupo_id ? Number(prod.subgrupo_id) : null;
+      if (filtros.subgrupos && filtros.subgrupos.modo === 'selecionados') {
+        const selSubVals = Array.isArray(filtros.subgrupos.valores) ? filtros.subgrupos.valores.map((v: any) => Number(v)) : [];
+        if (subId === null || subId === 0) {
+          const subsDoGrupo = subgruposDb.filter((sg: any) => Number(sg.grupo_id) === Number(prod.grupo_id));
+          const todosDoGrupoSel = subsDoGrupo.length === 0 || subsDoGrupo.every((sg: any) => selSubVals.includes(Number(sg.id)));
+          if (!todosDoGrupoSel) return false;
+        } else {
+          if (!selSubVals.includes(subId)) return false;
+        }
+      } else if (filtros.subgrupos && filtros.subgrupos.modo === 'nenhum') {
+        return false;
+      }
+
       if (!matchMultiFilter(filtros.produtos, prod.id, (v) => Number(v))) return false;
       if (!matchMultiFilter(filtros.unidades_medida, prod.unidade_medida, (v) => String(v).trim().toUpperCase())) return false;
       return true;

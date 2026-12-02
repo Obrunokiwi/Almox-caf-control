@@ -26,7 +26,8 @@ import {
   ShoppingBag,
   ChevronLeft,
   ChevronRight,
-  Ruler
+  Ruler,
+  BarChart3
 } from 'lucide-react';
 import type { Usuario, EmpresaUnidade, Produto, Requisicao } from '../types/index.ts';
 import { NotificationsDropdown } from './NotificationsDropdown.tsx';
@@ -74,6 +75,15 @@ export const ModuleGridView: React.FC<ModuleGridViewProps> = ({
 
   // Lista de módulos com regras de visibilidade por perfil e separação estrutural de cadastros
   const allModules = [
+    {
+      id: 'dashboard',
+      label: 'Dashboard BI',
+      descricao: 'Inteligência de dados, KPIs, Curva ABC, evolução mensal e validades FEFO',
+      icon: BarChart3,
+      badge: 'BI',
+      badgeColor: 'bg-[#00237D] text-white',
+      allowedRoles: ['admin', 'ti_dpo', 'almoxarife'],
+    },
     {
       id: 'fornecedores',
       label: 'Fornecedores / Entidades',
@@ -278,8 +288,8 @@ export const ModuleGridView: React.FC<ModuleGridViewProps> = ({
       .filter((mod) => {
         // Regra 1: Administrador principal possui acesso irrestrito
         if (isMainAdmin) return true;
-        // Regra 2: Saldo de estoque nunca é liberado ao requisitante
-        if (currentUser.perfil === 'requisitante' && mod.id === 'saldo-estoque') return false;
+        // Regra 2: Saldo de estoque e Dashboard BI nunca são liberados ao requisitante
+        if (currentUser.perfil === 'requisitante' && (mod.id === 'saldo-estoque' || mod.id === 'dashboard')) return false;
         // Regra 3: Checagem de perfil base
         if (!mod.allowedRoles.includes(currentUser.perfil)) return false;
         // Regra 4: Checagem da matriz de módulos liberados configurada no cadastro do usuário

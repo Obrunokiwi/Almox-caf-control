@@ -25,7 +25,8 @@ import {
   PanelLeftClose,
   Boxes,
   Layers,
-  ArrowRight
+  ArrowRight,
+  BarChart3
 } from 'lucide-react';
 import type { Usuario, EmpresaUnidade, Produto, Requisicao, Area } from '../types/index.ts';
 import { NotificationsDropdown } from './NotificationsDropdown.tsx';
@@ -127,6 +128,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const getTabTitle = (tab: string) => {
     switch (tab) {
+      case 'dashboard': return 'Dashboard BI';
       case 'consumo': return 'Consumo Direto';
       case 'kardex': return 'Kardex do Produto';
       case 'lista-compras': return 'Lista de Compras / Reposição';
@@ -209,6 +211,18 @@ export const TopBar: React.FC<TopBarProps> = ({
         setIsCommandOpen(false);
       },
       allowed: true,
+    },
+    {
+      id: 'nav-dashboard',
+      group: 'Navegação',
+      label: 'Dashboard BI (Inteligência de Dados)',
+      hint: 'KPIs, Curva ABC, consumo por setor e validades FEFO',
+      icon: BarChart3,
+      action: () => {
+        onSelectTab?.('dashboard');
+        setIsCommandOpen(false);
+      },
+      allowed: isAlmoxarifeOrAdmin || currentUser?.perfil === 'ti_dpo',
     },
     {
       id: 'nav-fornecedores',

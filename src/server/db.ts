@@ -470,6 +470,18 @@ function migrateCentralDb(db: DatabaseSync, dbFilePath: string) {
         INSERT OR IGNORE INTO usuario_areas (usuario_id, area_id)
         SELECT u.id, a.id FROM usuarios u CROSS JOIN areas a WHERE a.ativa = 1;
       `);
+
+      // Backfill único do módulo Dashboard BI para perfis autorizados já existentes
+      const hasDashboardGrant = db.prepare("SELECT 1 as ok FROM usuario_modulos WHERE modulo_chave = 'dashboard' LIMIT 1").get();
+      if (!hasDashboardGrant) {
+        db.exec(`
+          INSERT OR IGNORE INTO usuario_modulos (usuario_id, modulo_chave)
+          SELECT u.id, 'dashboard'
+          FROM usuarios u
+          WHERE COALESCE(u.cargo_nome, u.perfil) IN ('admin', 'ti_dpo', 'almoxarife')
+            AND EXISTS (SELECT 1 FROM usuario_modulos um WHERE um.usuario_id = u.id);
+        `);
+      }
     } catch (err: any) {
       console.warn('[DB Central] Aviso ao sincronizar usuários para sistema.db:', err.message);
     }

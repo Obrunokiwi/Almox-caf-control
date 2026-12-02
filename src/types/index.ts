@@ -164,6 +164,7 @@ export type ModuloChave =
   | 'usuarios'
   | 'relatorios'
   | 'relatorios-outras-areas'
+  | 'dashboard'
   | 'perfil'
   | 'importacao-cadastros'
   | 'backup'
@@ -178,6 +179,7 @@ export interface ModuloInfo {
 }
 
 export const MODULOS_SISTEMA: ModuloInfo[] = [
+  { chave: 'dashboard', nome: 'Dashboard BI', descricao: 'Painel analítico de indicadores, evolução mensal, Curva ABC e validade FEFO', categoria: 'gestao' },
   { chave: 'fornecedores', nome: 'Fornecedores / Entidades', descricao: 'Cadastro de fornecedores comerciais e hospitais parceiros da área', categoria: 'operacional' },
   { chave: 'produtos', nome: 'Produtos / Catálogo', descricao: 'Catálogo de materiais, insumos, medicamentos, código único e lotes', categoria: 'operacional' },
   { chave: 'saldo-estoque', nome: 'Consulta de Saldo em Estoque', descricao: 'Conferência de saldos físicos, valores e lotes FEFO da área ativa', categoria: 'operacional' },
@@ -206,7 +208,7 @@ export const MODULOS_PADRAO_PERFIL: Record<PerfilUsuario, ModuloChave[]> = {
   admin: MODULOS_SISTEMA.map((m) => m.chave),
   ti_dpo: MODULOS_SISTEMA.map((m) => m.chave),
   almoxarife: [
-    'fornecedores', 'produtos', 'saldo-estoque', 'kardex', 'lista-compras', 'entradas', 'movimentacoes',
+    'dashboard', 'fornecedores', 'produtos', 'saldo-estoque', 'kardex', 'lista-compras', 'entradas', 'movimentacoes',
     'inventario', 'consumo', 'emprestimos', 'requisicoes', 'aprovacao-requisicoes',
     'centros-custo', 'unidades-medida', 'areas', 'relatorios', 'relatorios-outras-areas', 'perfil', 'documentacao'
   ],
@@ -690,3 +692,125 @@ export interface NotaFiscal {
   historico?: HistoricoNotaFiscal[];
 }
 
+export interface DashboardBIData {
+  area_sigla: string;
+  periodo: {
+    data_inicio: string;
+    data_fim: string;
+  };
+  kpis: {
+    valor_estoque_atual: number;
+    total_produtos_ativos: number;
+    total_unidades_estoque: number;
+    itens_estoque_baixo: number;
+    itens_zerados: number;
+    valor_entradas_periodo: number;
+    qtd_entradas_periodo: number;
+    valor_saidas_periodo: number;
+    qtd_saidas_periodo: number;
+    qtd_saidas_requisicoes: number;
+    qtd_saidas_manuais: number;
+    devolucoes_estornos_qtd: number;
+    requisicoes_total: number;
+    requisicoes_atendidas: number;
+    requisicoes_pendentes: number;
+    requisicoes_nao_atendidas: number;
+    taxa_atendimento_pct: number;
+    tempo_medio_atendimento_horas: number;
+    lotes_vencidos: number;
+    lotes_critico_30d: number;
+    lotes_alerta_60d: number;
+    lotes_atencao_90d: number;
+    valor_em_risco_60d: number;
+  };
+  evolucao_mensal: Array<{
+    ano_mes: string;
+    mes_label: string;
+    entradas_qtd: number;
+    entradas_valor: number;
+    saidas_qtd: number;
+    saidas_valor: number;
+    saidas_req_qtd: number;
+    saidas_manuais_qtd: number;
+    saldo_liquido_valor: number;
+  }>;
+  consumo_centros_custo: Array<{
+    id: number;
+    codigo: string;
+    nome: string;
+    departamento: string;
+    quantidade: number;
+    valor: number;
+    percentual: number;
+    movimentacoes: number;
+  }>;
+  estoque_por_grupo: Array<{
+    grupo_id: number | null;
+    grupo_nome: string;
+    qtd_skus: number;
+    quantidade_total: number;
+    valor_estoque: number;
+    percentual_valor: number;
+  }>;
+  mix_saidas: Array<{
+    origem: string;
+    quantidade: number;
+    valor: number;
+    percentual: number;
+  }>;
+  curva_abc: {
+    criterio: 'valor' | 'quantidade';
+    resumo: {
+      classe_a_skus: number;
+      classe_b_skus: number;
+      classe_c_skus: number;
+      classe_a_valor: number;
+      classe_b_valor: number;
+      classe_c_valor: number;
+    };
+    itens: Array<{
+      produto_id: number;
+      codigo: string;
+      nome: string;
+      unidade_medida: string;
+      grupo_nome: string;
+      quantidade: number;
+      valor: number;
+      percentual: number;
+      acumulado_pct: number;
+      classe: 'A' | 'B' | 'C';
+      saldo_atual: number;
+    }>;
+  };
+  top_fornecedores: Array<{
+    fornecedor_id: number;
+    nome: string;
+    entradas_qtd: number;
+    valor_total: number;
+    notas_count: number;
+  }>;
+  produtos_criticos: Array<{
+    id: number;
+    codigo: string;
+    nome: string;
+    unidade_medida: string;
+    quantidade_atual: number;
+    estoque_minimo: number;
+    deficit: number;
+    valor_unitario: number;
+    localizacao?: string | null;
+  }>;
+  lotes_risco_validade: Array<{
+    id: number;
+    produto_id: number;
+    produto_codigo: string;
+    produto_nome: string;
+    unidade_medida: string;
+    numero_lote: string;
+    data_validade: string;
+    dias_para_vencer: number;
+    status_validade: 'vencido' | 'critico_30d' | 'alerta_60d' | 'atencao_90d' | 'regular' | 'sem_validade';
+    quantidade_atual: number;
+    valor_em_risco: number;
+  }>;
+}

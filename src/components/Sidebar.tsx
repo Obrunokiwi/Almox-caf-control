@@ -22,7 +22,8 @@ import {
   FileSpreadsheet,
   Layers,
   ShoppingBag,
-  Ruler
+  Ruler,
+  BarChart3
 } from 'lucide-react';
 import type { Usuario, EmpresaUnidade } from '../types/index.ts';
 
@@ -54,6 +55,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pendingUsersCount = 0,
 }) => {
   const navItems = [
+    {
+      id: 'dashboard',
+      label: 'Dashboard BI',
+      icon: BarChart3,
+      badge: 'BI',
+      badgeType: 'teal',
+      roles: ['admin', 'ti_dpo', 'almoxarife'],
+    },
     {
       id: 'fornecedores',
       label: 'Fornecedores / Entidades',
@@ -214,7 +223,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const visibleNavItems = navItems.filter((item) => {
     if (isMainAdmin) return true;
-    if (userRole === 'requisitante' && item.id === 'saldo-estoque') return false;
+    if (userRole === 'requisitante' && (item.id === 'saldo-estoque' || item.id === 'dashboard')) return false;
     if (!item.roles.includes(userRole)) return false;
     if (userModulos.length > 0) {
       const modKeyNorm = item.id === 'inventarios' ? 'inventario' : item.id;
