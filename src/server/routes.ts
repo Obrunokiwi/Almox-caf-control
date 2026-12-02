@@ -11126,6 +11126,7 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
         m.data_movimentacao
       FROM movimentacoes m
       LEFT JOIN requisicoes r ON m.requisicao_id = r.id
+      LEFT JOIN notas_fiscais nf ON m.nota_fiscal_id = nf.id
       LEFT JOIN centros_custo cc ON m.centro_custo_id = cc.id
       LEFT JOIN centros_custo cc_req ON r.centro_custo_id = cc_req.id
       ORDER BY datetime(m.data_movimentacao) ASC, m.id ASC
