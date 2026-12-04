@@ -57,6 +57,21 @@ import {
   generateInventarioRelatorioPDF,
   INVENTARIO_PDF_COLUNAS_DEFAULT,
 } from '../utils/pdfGenerator.ts';
+import {
+  normalizeLoteStr,
+  normalizeValidadeStr,
+  getCanonicalItemKey,
+  getAllCandidateKeys,
+  headerEquals,
+  makeItemBaseline,
+  reconcileWithServer,
+  resolveServerItemCounted,
+  type InvItemBaseline,
+  type DirtyItemEntry,
+  type RemovedItemEntry,
+  type InvHeaderSnapshot,
+  type InvSyncConflictItem,
+} from '../utils/inventarioSync.ts';
 
 interface InventarioViewProps {
   currentUser: Usuario;
@@ -98,61 +113,6 @@ const INV_COLUNAS_CATALOGO: Array<{ id: string; label: string }> = [
   { id: 'diferenca', label: 'Diferença (Ajuste)' },
   { id: 'situacao_contagem', label: 'Status Conferência' },
 ];
-
-function normalizeLoteStr(raw: unknown): string {
-  const s = String(raw ?? '').trim();
-  if (!s) return 'S/ LOTE';
-  const up = s.toUpperCase();
-  if (up === 'SEM LOTE' || up === 'S/ LOTE' || up === 'S/L' || up === 'N/A' || up === 'LOTE-PADRAO') {
-    return 'S/ LOTE';
-  }
-  return up;
-}
-
-function normalizeValidadeStr(raw: unknown): string {
-  const s = String(raw ?? '').trim();
-  if (!s) return '';
-  return s.slice(0, 10);
-}
-
-function getCanonicalItemKey(it: {
-  produto_id: number;
-  lote_id?: number | null;
-  numero_lote?: string | null;
-  data_validade?: string | null;
-}): string {
-  const pid = Number(it.produto_id);
-  if (it.lote_id && Number(it.lote_id) > 0) {
-    return `${pid}::L:${Number(it.lote_id)}`;
-  }
-  const lotNorm = normalizeLoteStr(it.numero_lote);
-  const valNorm = normalizeValidadeStr(it.data_validade);
-  if (valNorm) {
-    return `${pid}::N:${lotNorm}::V:${valNorm}`;
-  }
-  return `${pid}::N:${lotNorm}`;
-}
-
-function getAllCandidateKeys(it: {
-  produto_id: number;
-  lote_id?: number | null;
-  numero_lote?: string | null;
-  data_validade?: string | null;
-}): string[] {
-  const pid = Number(it.produto_id);
-  const lotNorm = normalizeLoteStr(it.numero_lote);
-  const valNorm = normalizeValidadeStr(it.data_validade);
-  const keys: string[] = [];
-  if (it.lote_id && Number(it.lote_id) > 0) {
-    keys.push(`${pid}::L:${Number(it.lote_id)}`);
-  }
-  if (valNorm) {
-    keys.push(`${pid}::N:${lotNorm}::V:${valNorm}`);
-  } else {
-    keys.push(`${pid}::N:${lotNorm}`);
-  }
-  return keys;
-}
 
 export const InventarioView: React.FC<InventarioViewProps> = ({
   currentUser,
@@ -234,6 +194,19 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const [historicoIncompleto, setHistoricoIncompleto] = useState<boolean>(false);
   const [conflitosDuplicidade, setConflitosDuplicidade] = useState<any[]>([]);
   const [localRecoveryOffer, setLocalRecoveryOffer] = useState<any | null>(null);
+  const [syncConflictModal, setSyncConflictModal] = useState<{
+    invId: number;
+    serverSeq: number;
+    lastSavedBy: string | null;
+    lastSavedAt: string | null;
+    items: InvSyncConflictItem[];
+    headerConflict: {
+      baseHeader: InvHeaderSnapshot | null;
+      localHeader: InvHeaderSnapshot;
+      serverHeader: InvHeaderSnapshot;
+    } | null;
+    headerResolution: 'local' | 'server';
+  } | null>(null);
 
   // Cabeçalho
   const [formCodigo, setFormCodigo] = useState('');
@@ -295,11 +268,15 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const [confirmarLegadoSemRastreioCheck, setConfirmarLegadoSemRastreioCheck] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
-  // Refs críticos para salvamento incremental serializado e proteção contra corrida/hidratação
+  // Refs críticos para salvamento incremental serializado, idempotência e reconciliação 3 vias
   const isHydratingRef = useRef<boolean>(false);
-  const dirtyItemsMapRef = useRef<Map<string, ItemInventario>>(new Map());
-  const removedItemsRef = useRef<Array<{ id?: number; produto_id: number; lote_id?: number | null; numero_lote?: string | null; data_validade?: string | null }>>([]);
+  const sessionEpochRef = useRef<number>(0);
+  const dirtyItemsMapRef = useRef<Map<string, DirtyItemEntry>>(new Map());
+  const serverBaselineMapRef = useRef<Map<string, InvItemBaseline>>(new Map());
+  const removedItemsRef = useRef<RemovedItemEntry[]>([]);
   const dirtyHeaderRef = useRef<boolean>(false);
+  const headerVersionRef = useRef<number>(0);
+  const headerBaselineRef = useRef<InvHeaderSnapshot | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeFlushPromiseRef = useRef<Promise<boolean> | null>(null);
   const lastFlushErrorRef = useRef<string | null>(null);
@@ -309,19 +286,58 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const countedKeysRef = useRef<Set<string>>(new Set());
   const formItensRef = useRef<ItemInventario[]>([]);
   const editingInvIdRef = useRef<number | null>(null);
-  const headerSnapshotRef = useRef<any>({});
+  const headerSnapshotRef = useRef<InvHeaderSnapshot>({
+    codigo: '',
+    data: '',
+    hora: '',
+    empresa_id: 1,
+    centro_custo_id: '',
+    zera_por_lote: 0,
+    zera_nao_listados: 0,
+    observacao: '',
+  });
+  const syncConflictsActiveRef = useRef<boolean>(false);
+  const localRecoveryOfferRef = useRef<any | null>(null);
+  const createRequestIdRef = useRef<string | null>(null);
+  const clientSessionIdRef = useRef<string>(`cli-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`);
+  const inFlightOpRef = useRef<{
+    invId: number;
+    payloadSignature: string;
+    clientOpId: string;
+    baseServerSeq: number;
+  } | null>(null);
   const prevAreaSiglaRef = useRef<string>(areaSigla);
+
+  useEffect(() => {
+    syncConflictsActiveRef.current = Boolean(syncConflictModal);
+  }, [syncConflictModal]);
+
+  useEffect(() => {
+    localRecoveryOfferRef.current = localRecoveryOffer;
+  }, [localRecoveryOffer]);
 
   useEffect(() => {
     if (prevAreaSiglaRef.current !== areaSigla) {
       prevAreaSiglaRef.current = areaSigla;
+      sessionEpochRef.current += 1;
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
       dirtyItemsMapRef.current.clear();
+      serverBaselineMapRef.current.clear();
       removedItemsRef.current = [];
       dirtyHeaderRef.current = false;
+      headerVersionRef.current = 0;
+      headerBaselineRef.current = null;
+      inFlightOpRef.current = null;
+      createRequestIdRef.current = null;
+      serverSeqRef.current = 0;
+      setServerSeq(0);
       setPendingDirtyCount(0);
       setEditingInvId(null);
       editingInvIdRef.current = null;
+      setSyncConflictModal(null);
+      syncConflictsActiveRef.current = false;
+      setLocalRecoveryOffer(null);
+      localRecoveryOfferRef.current = null;
       setViewMode('consulta');
       setIsConfirmFecharModalOpen(false);
       setAuditoriaData(null);
@@ -355,6 +371,11 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     };
   }, [formCodigo, formData, formHora, formEmpresaId, formCentroCustoId, formZeraPorLote, formZeraNaoListados, formObservacao]);
 
+  const markHeaderDirty = useCallback(() => {
+    dirtyHeaderRef.current = true;
+    headerVersionRef.current += 1;
+  }, []);
+
   const getDraftStorageKey = useCallback(
     (invId: number | null) =>
       `inv_draft_v2:${currentUser?.id || '0'}:${areaSigla}:${activeUnidade?.id || currentUser?.empresa_id || 1}:${invId ?? 'new'}`,
@@ -366,8 +387,42 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       if (formFinalizado === 1) return;
       try {
         const key = getDraftStorageKey(invId);
-        const dirtyArr = Array.from(dirtyItemsMapRef.current.values());
-        if (dirtyArr.length === 0 && removedItemsRef.current.length === 0 && !dirtyHeaderRef.current) {
+        // Preserva itens de recuperação ainda não aplicados caso o usuário digite antes de clicar no banner
+        const unappliedOffer = localRecoveryOfferRef.current;
+        const mergedEntriesMap = new Map<string, DirtyItemEntry>();
+        if (unappliedOffer) {
+          if (Array.isArray(unappliedOffer.dirtyEntries)) {
+            for (const de of unappliedOffer.dirtyEntries) {
+              if (de?.item) mergedEntriesMap.set(getCanonicalItemKey(de.item), de);
+            }
+          } else if (Array.isArray(unappliedOffer.dirtyItems)) {
+            for (const it of unappliedOffer.dirtyItems) {
+              if (it) {
+                mergedEntriesMap.set(getCanonicalItemKey(it), {
+                  item: it,
+                  base: { ...makeItemBaseline(it, Boolean(it.id || invId), null), desconhecida: true },
+                });
+              }
+            }
+          }
+        }
+        for (const [k, entry] of dirtyItemsMapRef.current.entries()) {
+          mergedEntriesMap.set(k, entry);
+        }
+
+        const mergedEntries = Array.from(mergedEntriesMap.entries()).map(([k, entry]) => ({
+          key: k,
+          item: entry.item,
+          base: entry.base,
+          editedAt: entry.editedAt,
+        }));
+        const dirtyArr = mergedEntries.map((e) => e.item);
+        const removedMerged = [
+          ...(Array.isArray(unappliedOffer?.removedItems) ? unappliedOffer.removedItems : []),
+          ...removedItemsRef.current,
+        ];
+
+        if (dirtyArr.length === 0 && removedMerged.length === 0 && !dirtyHeaderRef.current) {
           localStorage.removeItem(key);
           return;
         }
@@ -378,7 +433,8 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
             serverSeq: serverSeqRef.current,
             cabecalho: headerSnapshotRef.current,
             dirtyItems: dirtyArr,
-            removedItems: removedItemsRef.current,
+            dirtyEntries: mergedEntries,
+            removedItems: removedMerged,
             countedKeys: Array.from(countedKeysRef.current),
           })
         );
@@ -413,20 +469,200 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     [countedKeys, rastreioContagemDisponivel]
   );
 
-  // Worker serializado de salvamento incremental (garante ordem estrita, await real da fila em andamento e zero perda em 5.000+ itens)
+  // Reconcilia estado local pendente com a versão atual do servidor após HTTP 409 STALE_SERVER_SEQ
+  const reconcileAfterVersionConflict = useCallback(
+    async (
+      invId: number,
+      myEpoch: number
+    ): Promise<'resolved_clean' | 'requeued' | 'conflicts' | 'finalized' | 'failed'> => {
+      try {
+        const getRes = await fetch(`/api/inventarios/${invId}`, { headers: getAuthHeaders() });
+        if (sessionEpochRef.current !== myEpoch) return 'failed';
+        const serverData = await getRes.json().catch(() => ({}));
+        if (!getRes.ok) {
+          const msg = serverData.error || 'Não foi possível recarregar o inventário atual do servidor para reconciliar.';
+          setSaveErrorDetail(msg);
+          lastFlushErrorRef.current = msg;
+          return 'failed';
+        }
+
+        const serverItens: ItemInventario[] = Array.isArray(serverData.itens) ? serverData.itens : [];
+        const newSeq = Number(serverData.server_seq || 0);
+        const serverCountedSet = new Set<string>();
+        if (Array.isArray(serverData.counted_keys)) {
+          serverData.counted_keys.forEach((k: string) => serverCountedSet.add(String(k)));
+        }
+        serverItens.forEach((it: any) => {
+          if (it.contado === true) {
+            getAllCandidateKeys(it).forEach((ck) => serverCountedSet.add(ck));
+          }
+        });
+
+        const serverHeader: InvHeaderSnapshot = {
+          codigo: serverData.codigo || formCodigo,
+          data: serverData.data || headerSnapshotRef.current.data,
+          hora: serverData.hora || headerSnapshotRef.current.hora,
+          empresa_id: serverData.empresa_id || headerSnapshotRef.current.empresa_id,
+          centro_custo_id: serverData.centro_custo_id || headerSnapshotRef.current.centro_custo_id,
+          zera_por_lote: Number(serverData.zera_por_lote || 0),
+          zera_nao_listados: Number(serverData.zera_nao_listados || 0),
+          observacao: serverData.observacao || '',
+        };
+
+        // Se o inventário foi finalizado por outra sessão, preserva rascunho local e trava tela em somente leitura
+        if (serverData.finalizado === 1) {
+          persistLocalDraft(invId);
+          setFormFinalizado(1);
+          setFormMode('view');
+          setFormItens(serverItens);
+          formItensRef.current = serverItens;
+          setCountedKeys(serverCountedSet);
+          countedKeysRef.current = serverCountedSet;
+          serverSeqRef.current = newSeq;
+          setServerSeq(newSeq);
+          setRastreioContagemDisponivel(Boolean(serverData.rastreio_contagem_disponivel));
+          const msg = 'Este inventário foi finalizado em outra sessão enquanto havia contagens pendentes nesta tela (backup local preservado).';
+          setSaveStatus('erro');
+          setSaveErrorDetail(msg);
+          lastFlushErrorRef.current = msg;
+          toast.warning('Inventário Finalizado em Outra Sessão', msg);
+          return 'finalized';
+        }
+
+        // Captura as entradas dirty MAIS ATUAIS (incluindo o que foi digitado durante o roundtrip do 409)
+        const latestDirtyList = Array.from(dirtyItemsMapRef.current.entries()).map(([k, entry]) => ({
+          key: k,
+          entry,
+        }));
+        const latestRemovedList = [...removedItemsRef.current];
+
+        const rec = reconcileWithServer({
+          serverItens,
+          serverCountedKeys: serverCountedSet,
+          serverRastreioDisponivel: Boolean(serverData.rastreio_contagem_disponivel),
+          dirtyEntries: latestDirtyList,
+          removedItems: latestRemovedList,
+          currentServerSeq: newSeq,
+          headerState: {
+            localHeader: headerSnapshotRef.current,
+            baseHeader: headerBaselineRef.current,
+            serverHeader,
+            dirtyHeader: dirtyHeaderRef.current,
+          },
+        });
+
+        serverSeqRef.current = newSeq;
+        setServerSeq(newSeq);
+        serverBaselineMapRef.current = rec.newServerBaselineMap;
+        headerBaselineRef.current = serverHeader;
+        setRastreioContagemDisponivel(Boolean(serverData.rastreio_contagem_disponivel));
+        setHistoricoIncompleto(Boolean(serverData.historico_incompleto));
+        if (Array.isArray(serverData.conflitos_duplicidade)) {
+          setConflitosDuplicidade(serverData.conflitos_duplicidade);
+        }
+
+        // Atualiza cabeçalho com mudanças não-conflitantes do servidor se não houver pendência local
+        if (!rec.nextDirtyHeader && !rec.headerConflict) {
+          setFormData(serverHeader.data);
+          setFormHora(serverHeader.hora);
+          setFormCentroCustoId(serverHeader.centro_custo_id);
+          setFormZeraPorLote(serverHeader.zera_por_lote === 1);
+          setFormZeraNaoListados(serverHeader.zera_nao_listados === 1);
+          setFormObservacao(serverHeader.observacao);
+          dirtyHeaderRef.current = false;
+        } else {
+          dirtyHeaderRef.current = rec.nextDirtyHeader;
+        }
+
+        dirtyItemsMapRef.current = rec.nextDirtyMap;
+        removedItemsRef.current = rec.nextRemovedItems;
+        formItensRef.current = rec.mergedItens;
+        setFormItens(rec.mergedItens);
+        countedKeysRef.current = rec.mergedCountedKeys;
+        setCountedKeys(rec.mergedCountedKeys);
+        setLastSavedTime(serverData.last_saved_at ? new Date(serverData.last_saved_at).toLocaleTimeString('pt-BR') : '');
+
+        // Sincroniza strings digitadas apenas para itens que não estão mais dirty no mapa
+        setRawContagens((prev) => {
+          const next = { ...prev };
+          for (const k of Object.keys(next)) {
+            if (!rec.nextDirtyMap.has(k)) {
+              delete next[k];
+            }
+          }
+          return next;
+        });
+
+        const remaining = rec.nextDirtyMap.size + rec.nextRemovedItems.length;
+        setPendingDirtyCount(remaining);
+
+        if (rec.conflicts.length > 0 || rec.headerConflict) {
+          syncConflictsActiveRef.current = true;
+          setSyncConflictModal({
+            invId,
+            serverSeq: newSeq,
+            lastSavedBy: serverData.last_saved_by_nome || null,
+            lastSavedAt: serverData.last_saved_at || null,
+            items: rec.conflicts,
+            headerConflict: rec.headerConflict,
+            headerResolution: 'server',
+          });
+          const msg = `${rec.conflicts.length || 1} conflito(s) de contagem detectado(s) com a versão #${newSeq}. Resolva no painel de conferência antes de gravar.`;
+          setSaveStatus('pendente');
+          setSaveErrorDetail(msg);
+          lastFlushErrorRef.current = msg;
+          persistLocalDraft(invId);
+          return 'conflicts';
+        }
+
+        if (remaining === 0 && !dirtyHeaderRef.current) {
+          setSaveStatus('salvo');
+          setSaveErrorDetail(null);
+          lastFlushErrorRef.current = null;
+          if (!localRecoveryOfferRef.current) {
+            clearLocalDraft(invId);
+          }
+          toast.info(
+            'Sincronização Reconciliada',
+            `Tela atualizada para a versão #${newSeq}. Todas as suas contagens já estavam gravadas no servidor.`
+          );
+          return 'resolved_clean';
+        }
+
+        persistLocalDraft(invId);
+        return 'requeued';
+      } catch (err: any) {
+        const msg = err?.message || 'Falha ao buscar versão atual do servidor para reconciliar.';
+        setSaveErrorDetail(msg);
+        lastFlushErrorRef.current = msg;
+        return 'failed';
+      }
+    },
+    [clearLocalDraft, formCodigo, getAuthHeaders, persistLocalDraft, toast]
+  );
+
+  // Worker serializado estrito (mutex real via while loop — nunca dispara dois PATCHes concorrentes)
   const flushPendingChanges = useCallback(
     async (source: 'auto_incremental' | 'blur' | 'manual' | 'fechar' = 'auto_incremental'): Promise<boolean> => {
       if (formFinalizado === 1 || viewMode !== 'cadastro') return true;
       if (isHydratingRef.current) return true;
+      if (syncConflictsActiveRef.current) {
+        lastFlushErrorRef.current = 'Existem conflitos de contagem aguardando resolução no modal de conferência.';
+        return false;
+      }
 
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
 
-      if (activeFlushPromiseRef.current) {
+      const myEpoch = sessionEpochRef.current;
+
+      while (activeFlushPromiseRef.current) {
         pendingResyncRef.current = true;
         const prevOk = await activeFlushPromiseRef.current;
+        if (sessionEpochRef.current !== myEpoch) return false;
+        if (syncConflictsActiveRef.current) return false;
         if (
           dirtyItemsMapRef.current.size === 0 &&
           removedItemsRef.current.length === 0 &&
@@ -439,18 +675,25 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         }
       }
 
-      const executeCycle = async (): Promise<boolean> => {
+      const executeCycle = async (autoMergeAttempt = 0): Promise<boolean> => {
+        if (sessionEpochRef.current !== myEpoch || syncConflictsActiveRef.current) {
+          return false;
+        }
+
         const dirtyEntries = Array.from(dirtyItemsMapRef.current.entries());
         const removedList = [...removedItemsRef.current];
         const headerDirty = dirtyHeaderRef.current;
+        const sentHeaderVer = headerVersionRef.current;
 
         if (dirtyEntries.length === 0 && removedList.length === 0 && !headerDirty) {
           setPendingDirtyCount(0);
+          setSaveStatus('salvo');
+          setSaveErrorDetail(null);
           lastFlushErrorRef.current = null;
           return true;
         }
 
-        const hdr = headerSnapshotRef.current;
+        const hdr: InvHeaderSnapshot = { ...headerSnapshotRef.current };
         if (!hdr.centro_custo_id) {
           const msg = 'Selecione o Centro de Custo para sincronizar no servidor (backup local ativo).';
           setSaveStatus('pendente');
@@ -476,18 +719,38 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
         try {
           let currentInvId = editingInvIdRef.current;
-          const currentCountedArr = Array.from(countedKeysRef.current);
           clientSeqRef.current += 1;
           const thisClientSeq = clientSeqRef.current;
 
           if (!currentInvId) {
-            // Primeira gravação no servidor: cria rascunho completo via POST e limpa fila inicial
+            // Primeira gravação no servidor: combina formItensRef + dirtyItemsMapRef para não perder nenhum caractere rápido
+            const dirtyOverlayMap = new Map<string, DirtyItemEntry>(dirtyEntries);
+            const mergedSnapshotItens: ItemInventario[] = [];
+            const seenKeys = new Set<string>();
+
+            for (const baseIt of formItensRef.current) {
+              const k = getCanonicalItemKey(baseIt);
+              seenKeys.add(k);
+              const dEntry = dirtyOverlayMap.get(k);
+              mergedSnapshotItens.push(dEntry ? dEntry.item : baseIt);
+            }
+            for (const [k, dEntry] of dirtyOverlayMap.entries()) {
+              if (!seenKeys.has(k)) {
+                mergedSnapshotItens.unshift(dEntry.item);
+              }
+            }
+
+            if (!createRequestIdRef.current) {
+              createRequestIdRef.current = `cre-${clientSessionIdRef.current}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+            }
+
             const fullPayload = {
               ...hdr,
               centro_custo_id: Number(hdr.centro_custo_id),
               finalizar: false,
-              contados_keys: currentCountedArr,
-              itens: formItensRef.current.map((it) => ({
+              client_request_id: createRequestIdRef.current,
+              contados_keys: Array.from(countedKeysRef.current),
+              itens: mergedSnapshotItens.map((it) => ({
                 produto_id: it.produto_id,
                 lote_id: it.lote_id || null,
                 numero_lote: it.numero_lote || null,
@@ -495,17 +758,32 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                 quantidade_sistema: it.quantidade_sistema,
                 quantidade_fisica: it.quantidade_fisica,
                 diferenca: round4(it.quantidade_fisica - it.quantidade_sistema),
-                contado: (it as any).contado === true || getAllCandidateKeys(it).some((ck) => countedKeysRef.current.has(ck)),
+                contado:
+                  (it as any).contado === true ||
+                  getAllCandidateKeys(it).some((ck) => countedKeysRef.current.has(ck)),
               })),
             };
 
-            const res = await fetch('/api/inventarios', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-              body: JSON.stringify(fullPayload),
-            });
+            let res: Response;
+            try {
+              res = await fetch('/api/inventarios', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+                body: JSON.stringify(fullPayload),
+              });
+            } catch (netErr: any) {
+              // Mantém createRequestIdRef para retry idempotente caso servidor tenha efetivado o INSERT antes da queda
+              const msg = netErr?.message || 'Falha de comunicação ao criar rascunho no servidor.';
+              setSaveStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'erro');
+              setSaveErrorDetail(msg);
+              lastFlushErrorRef.current = msg;
+              persistLocalDraft(null);
+              return false;
+            }
 
+            if (sessionEpochRef.current !== myEpoch) return false;
             const data = await res.json().catch(() => ({}));
+
             if (res.status === 401) {
               const msg = 'Sessão expirada (401). Seu rascunho permanece seguro no armazenamento local.';
               setSaveStatus('erro');
@@ -532,43 +810,82 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               return false;
             }
 
+            createRequestIdRef.current = null;
             clearLocalDraft(null);
             currentInvId = Number(data.id);
             editingInvIdRef.current = currentInvId;
             setEditingInvId(currentInvId);
             setFormMode('edit');
 
-            for (const [k, sentItem] of dirtyEntries) {
-              const currentRefItem = dirtyItemsMapRef.current.get(k);
-              if (
-                currentRefItem &&
-                currentRefItem.quantidade_fisica === sentItem.quantidade_fisica &&
-                (currentRefItem as any).contado === (sentItem as any).contado
-              ) {
+            const idByKey = new Map<string, number>();
+            if (Array.isArray(data.created_item_ids)) {
+              for (const row of data.created_item_ids) {
+                if (row?.item_key && row?.id) idByKey.set(String(row.item_key), Number(row.id));
+              }
+            }
+
+            // Reconstrói serverBaselineMapRef com os itens efetivamente persistidos no POST
+            const nextServerBase = new Map<string, InvItemBaseline>();
+            for (const sentIt of mergedSnapshotItens) {
+              const k = getCanonicalItemKey(sentIt);
+              const persistedId = idByKey.get(k) ?? sentIt.id ?? null;
+              const isC =
+                (sentIt as any).contado === true ||
+                getAllCandidateKeys(sentIt).some((ck) => countedKeysRef.current.has(ck));
+              nextServerBase.set(
+                k,
+                makeItemBaseline({ ...sentIt, id: persistedId ?? undefined }, true, isC)
+              );
+            }
+            serverBaselineMapRef.current = nextServerBase;
+            headerBaselineRef.current = hdr;
+
+            // Hidrata ids recém-criados em formItens preservando digitações mais novas em andamento
+            const sentEntryMap = new Map(dirtyEntries);
+            const hydrateIds = (list: ItemInventario[]) =>
+              list.map((it) => {
+                const k = getCanonicalItemKey(it);
+                const newId = idByKey.get(k);
+                return newId && !it.id ? { ...it, id: newId } : it;
+              });
+            const hydrated = hydrateIds(formItensRef.current);
+            formItensRef.current = hydrated;
+            setFormItens(hydrated);
+
+            for (const [k, sentEntry] of sentEntryMap.entries()) {
+              const newId = idByKey.get(k);
+              const currentEntry = dirtyItemsMapRef.current.get(k);
+              if (!currentEntry) continue;
+              const stillSame =
+                currentEntry.item.quantidade_fisica === sentEntry.item.quantidade_fisica &&
+                normalizeLoteStr(currentEntry.item.numero_lote) === normalizeLoteStr(sentEntry.item.numero_lote) &&
+                normalizeValidadeStr(currentEntry.item.data_validade) === normalizeValidadeStr(sentEntry.item.data_validade) &&
+                (currentEntry.item as any).contado === (sentEntry.item as any).contado;
+              if (stillSame) {
                 dirtyItemsMapRef.current.delete(k);
+              } else {
+                const updatedBase = nextServerBase.get(k) || makeItemBaseline({ ...sentEntry.item, id: newId }, true, (sentEntry.item as any).contado ?? null);
+                dirtyItemsMapRef.current.set(k, {
+                  ...currentEntry,
+                  item: newId && !currentEntry.item.id ? { ...currentEntry.item, id: newId } : currentEntry.item,
+                  base: updatedBase,
+                });
               }
             }
             removedItemsRef.current = removedItemsRef.current.slice(removedList.length);
-            if (headerDirty) dirtyHeaderRef.current = false;
+            if (headerDirty && headerVersionRef.current === sentHeaderVer) {
+              dirtyHeaderRef.current = false;
+            }
 
             const newSeq = Number(data.server_seq || 1);
             serverSeqRef.current = newSeq;
             setServerSeq(newSeq);
             setLastSavedTime(new Date().toLocaleTimeString('pt-BR'));
           } else {
-            // Salvamento incremental ultra-rápido: envia SOMENTE itens modificados e removidos
-            const patchPayload = {
-              cabecalho: headerDirty
-                ? {
-                    data: hdr.data,
-                    hora: hdr.hora,
-                    centro_custo_id: Number(hdr.centro_custo_id),
-                    zera_por_lote: hdr.zera_por_lote,
-                    zera_nao_listados: hdr.zera_nao_listados,
-                    observacao: hdr.observacao,
-                  }
-                : undefined,
-              itens_atualizados: dirtyEntries.map(([k, it]) => ({
+            // Salvamento incremental: envia somente itens modificados, removidos e delta de contados
+            const itensAtualizadosPayload = dirtyEntries.map(([k, entry]) => {
+              const it = entry.item;
+              return {
                 id: it.id || undefined,
                 produto_id: it.produto_id,
                 lote_id: it.lote_id || null,
@@ -580,22 +897,96 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                   (it as any).contado === false
                     ? false
                     : countedKeysRef.current.has(k) || getAllCandidateKeys(it).some((ck) => countedKeysRef.current.has(ck)),
+              };
+            });
+
+            const deltaCountedKeys = Array.from(
+              new Set(
+                dirtyEntries
+                  .filter(([, entry]) => (entry.item as any).contado !== false)
+                  .flatMap(([k, entry]) => {
+                    const ks = getAllCandidateKeys(entry.item);
+                    if (countedKeysRef.current.has(k) && !ks.includes(k)) ks.push(k);
+                    return ks;
+                  })
+              )
+            );
+
+            const baseSeqToSend = serverSeqRef.current;
+            const cabecalhoPayload = headerDirty
+              ? {
+                  data: hdr.data,
+                  hora: hdr.hora,
+                  centro_custo_id: Number(hdr.centro_custo_id),
+                  zera_por_lote: hdr.zera_por_lote,
+                  zera_nao_listados: hdr.zera_nao_listados,
+                  observacao: hdr.observacao,
+                }
+              : undefined;
+
+            const payloadSignature = JSON.stringify({
+              cabecalho: cabecalhoPayload || null,
+              itens_atualizados: itensAtualizadosPayload,
+              itens_removidos: removedList.map((r) => ({
+                id: r.id || null,
+                produto_id: r.produto_id,
+                lote_id: r.lote_id || null,
+                numero_lote: r.numero_lote || null,
+                data_validade: r.data_validade || null,
               })),
+            });
+
+            let clientOpId: string;
+            if (
+              inFlightOpRef.current &&
+              inFlightOpRef.current.invId === currentInvId &&
+              inFlightOpRef.current.baseServerSeq === baseSeqToSend &&
+              inFlightOpRef.current.payloadSignature === payloadSignature
+            ) {
+              clientOpId = inFlightOpRef.current.clientOpId;
+            } else {
+              clientOpId = `op-${clientSessionIdRef.current}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+              inFlightOpRef.current = {
+                invId: currentInvId,
+                baseServerSeq: baseSeqToSend,
+                payloadSignature,
+                clientOpId,
+              };
+            }
+
+            const patchPayload = {
+              cabecalho: cabecalhoPayload,
+              itens_atualizados: itensAtualizadosPayload,
               itens_removidos: removedList,
-              contados_keys: currentCountedArr,
+              contados_keys: deltaCountedKeys,
               client_seq: thisClientSeq,
-              base_server_seq: serverSeqRef.current,
+              client_op_id: clientOpId,
+              base_server_seq: baseSeqToSend,
               source,
             };
 
-            const res = await fetch(`/api/inventarios/${currentInvId}/itens`, {
-              method: 'PATCH',
-              headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-              body: JSON.stringify(patchPayload),
-            });
+            let res: Response;
+            try {
+              res = await fetch(`/api/inventarios/${currentInvId}/itens`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+                body: JSON.stringify(patchPayload),
+              });
+            } catch (netErr: any) {
+              // Preserva inFlightOpRef.current intacto para que a retentativa seja idempotente se o servidor já tiver gravado
+              const msg = netErr?.message || 'Falha de comunicação ao salvar alterações.';
+              setSaveStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'erro');
+              setSaveErrorDetail(msg);
+              lastFlushErrorRef.current = msg;
+              persistLocalDraft(currentInvId);
+              return false;
+            }
 
+            if (sessionEpochRef.current !== myEpoch) return false;
             const data = await res.json().catch(() => ({}));
+
             if (res.status === 401) {
+              inFlightOpRef.current = null;
               const msg = 'Sessão expirada (401). Seu rascunho permanece seguro no armazenamento local.';
               setSaveStatus('erro');
               setSaveErrorDetail(msg);
@@ -603,15 +994,25 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               persistLocalDraft(currentInvId);
               return false;
             }
+
             if (res.status === 409) {
+              inFlightOpRef.current = null;
               if (data.code === 'STALE_SERVER_SEQ') {
-                const msg =
-                  data.error ||
-                  `Versão desatualizada (#${data.server_seq ?? '?'} no servidor). Recarregue os dados antes de prosseguir (backup local preservado).`;
-                setSaveStatus('erro');
-                setSaveErrorDetail(msg);
-                lastFlushErrorRef.current = msg;
                 persistLocalDraft(currentInvId);
+                const outcome = await reconcileAfterVersionConflict(currentInvId, myEpoch);
+                if (outcome === 'resolved_clean') return true;
+                if (outcome === 'requeued') {
+                  if (autoMergeAttempt < 2) {
+                    return await executeCycle(autoMergeAttempt + 1);
+                  }
+                  setSaveStatus('pendente');
+                  setSaveErrorDetail('Alterações não conflitantes preparadas na versão atual. Clique em Sincronizar Agora para concluir.');
+                  return false;
+                }
+                return false;
+              }
+              if (data.code === 'INVENTARIO_JA_FINALIZADO') {
+                await reconcileAfterVersionConflict(currentInvId, myEpoch);
                 return false;
               }
               if (data.code === 'CONFLITO_DUPLICIDADE') {
@@ -632,7 +1033,9 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               persistLocalDraft(currentInvId);
               return false;
             }
+
             if (!res.ok) {
+              inFlightOpRef.current = null;
               const msg = data.error || 'Erro ao sincronizar itens com o servidor.';
               setSaveStatus('erro');
               setSaveErrorDetail(msg);
@@ -641,25 +1044,73 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               return false;
             }
 
-            for (const [k, sentItem] of dirtyEntries) {
-              const latestItem = dirtyItemsMapRef.current.get(k);
-              if (
-                latestItem &&
-                latestItem.quantidade_fisica === sentItem.quantidade_fisica &&
-                latestItem.numero_lote === sentItem.numero_lote &&
-                normalizeValidadeStr(latestItem.data_validade) === normalizeValidadeStr(sentItem.data_validade) &&
-                (latestItem as any).contado === (sentItem as any).contado
-              ) {
-                dirtyItemsMapRef.current.delete(k);
+            // PATCH confirmado pelo servidor
+            inFlightOpRef.current = null;
+            const newSeq = Number(data.server_seq || serverSeqRef.current + 1);
+            serverSeqRef.current = Math.max(serverSeqRef.current, newSeq);
+            setServerSeq(serverSeqRef.current);
+            setLastSavedTime(new Date().toLocaleTimeString('pt-BR'));
+
+            const upsertedIdByKey = new Map<string, number>();
+            if (Array.isArray(data.upserted_ids)) {
+              for (const u of data.upserted_ids) {
+                if (u?.item_key && u?.id) upsertedIdByKey.set(String(u.item_key), Number(u.id));
               }
             }
-            removedItemsRef.current = removedItemsRef.current.slice(removedList.length);
-            if (headerDirty) dirtyHeaderRef.current = false;
 
-            const newSeq = Number(data.server_seq || serverSeqRef.current + 1);
-            serverSeqRef.current = newSeq;
-            setServerSeq(newSeq);
-            setLastSavedTime(new Date().toLocaleTimeString('pt-BR'));
+            if (upsertedIdByKey.size > 0) {
+              const updatedGrid = formItensRef.current.map((it) => {
+                const k = getCanonicalItemKey(it);
+                const srvId = upsertedIdByKey.get(k);
+                return srvId && !it.id ? { ...it, id: srvId } : it;
+              });
+              formItensRef.current = updatedGrid;
+              setFormItens(updatedGrid);
+            }
+
+            for (const rem of removedList) {
+              serverBaselineMapRef.current.delete(getCanonicalItemKey(rem));
+            }
+
+            for (const [k, sentEntry] of dirtyEntries) {
+              const sentId = upsertedIdByKey.get(k) ?? sentEntry.item.id ?? null;
+              const committedBase = makeItemBaseline(
+                { ...sentEntry.item, id: sentId ?? undefined },
+                true,
+                (sentEntry.item as any).contado === false
+                  ? false
+                  : (sentEntry.item as any).contado === true ||
+                    countedKeysRef.current.has(k) ||
+                    getAllCandidateKeys(sentEntry.item).some((ck) => countedKeysRef.current.has(ck))
+              );
+              serverBaselineMapRef.current.set(k, committedBase);
+
+              const latestEntry = dirtyItemsMapRef.current.get(k);
+              if (!latestEntry) continue;
+              const sameAsSent =
+                latestEntry.item.quantidade_fisica === sentEntry.item.quantidade_fisica &&
+                normalizeLoteStr(latestEntry.item.numero_lote) === normalizeLoteStr(sentEntry.item.numero_lote) &&
+                normalizeValidadeStr(latestEntry.item.data_validade) === normalizeValidadeStr(sentEntry.item.data_validade) &&
+                (latestEntry.item as any).contado === (sentEntry.item as any).contado;
+
+              if (sameAsSent) {
+                dirtyItemsMapRef.current.delete(k);
+              } else {
+                dirtyItemsMapRef.current.set(k, {
+                  ...latestEntry,
+                  item: sentId && !latestEntry.item.id ? { ...latestEntry.item, id: sentId } : latestEntry.item,
+                  base: committedBase,
+                });
+              }
+            }
+
+            removedItemsRef.current = removedItemsRef.current.slice(removedList.length);
+            if (headerDirty) {
+              headerBaselineRef.current = hdr;
+              if (headerVersionRef.current === sentHeaderVer) {
+                dirtyHeaderRef.current = false;
+              }
+            }
           }
 
           const remaining = dirtyItemsMapRef.current.size + removedItemsRef.current.length;
@@ -667,8 +1118,11 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
           if (remaining === 0 && !dirtyHeaderRef.current) {
             setSaveStatus('salvo');
+            setSaveErrorDetail(null);
             lastFlushErrorRef.current = null;
-            clearLocalDraft(currentInvId);
+            if (!localRecoveryOfferRef.current) {
+              clearLocalDraft(currentInvId);
+            }
           } else {
             setSaveStatus('pendente');
             persistLocalDraft(currentInvId);
@@ -686,16 +1140,18 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       };
 
       const runPromise = (async (): Promise<boolean> => {
-        let ok = await executeCycle();
+        let ok = await executeCycle(0);
         while (
           ok &&
+          sessionEpochRef.current === myEpoch &&
+          !syncConflictsActiveRef.current &&
           (pendingResyncRef.current ||
             dirtyItemsMapRef.current.size > 0 ||
             removedItemsRef.current.length > 0 ||
             dirtyHeaderRef.current)
         ) {
           pendingResyncRef.current = false;
-          ok = await executeCycle();
+          ok = await executeCycle(0);
         }
         pendingResyncRef.current = false;
         return ok;
@@ -710,7 +1166,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         }
       }
     },
-    [formFinalizado, viewMode, getAuthHeaders, persistLocalDraft, clearLocalDraft]
+    [formFinalizado, viewMode, getAuthHeaders, persistLocalDraft, clearLocalDraft, reconcileAfterVersionConflict]
   );
 
   const scheduleIncrementalSave = useCallback(
@@ -718,6 +1174,10 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       if (isHydratingRef.current || formFinalizado === 1) return;
       const pendingTotal = dirtyItemsMapRef.current.size + removedItemsRef.current.length;
       setPendingDirtyCount(pendingTotal);
+      if (syncConflictsActiveRef.current) {
+        persistLocalDraft(editingInvIdRef.current);
+        return;
+      }
       setSaveStatus(isOnline ? 'pendente' : 'offline');
       persistLocalDraft(editingInvIdRef.current);
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
@@ -822,14 +1282,25 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   };
 
   const resetFormBuffers = () => {
+    sessionEpochRef.current += 1;
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     dirtyItemsMapRef.current.clear();
+    serverBaselineMapRef.current.clear();
     removedItemsRef.current = [];
     dirtyHeaderRef.current = false;
+    headerVersionRef.current = 0;
+    headerBaselineRef.current = null;
+    inFlightOpRef.current = null;
+    createRequestIdRef.current = null;
+    serverSeqRef.current = 0;
+    setServerSeq(0);
     lastFlushErrorRef.current = null;
     setPendingDirtyCount(0);
     setSaveErrorDetail(null);
     setLocalRecoveryOffer(null);
+    localRecoveryOfferRef.current = null;
+    setSyncConflictModal(null);
+    syncConflictsActiveRef.current = false;
     setConflitosDuplicidade([]);
     setHistoricoIncompleto(false);
     setConfirmarZeramentoCheck(false);
@@ -849,6 +1320,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const handleNovoInventario = async () => {
     isHydratingRef.current = true;
     resetFormBuffers();
+    const myEpoch = sessionEpochRef.current;
 
     setViewMode('cadastro');
     setFormMode('create');
@@ -857,9 +1329,14 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     setActiveTab('dados_principais');
 
     const hoje = new Date();
-    setFormData(hoje.toISOString().slice(0, 10));
-    setFormHora(hoje.toTimeString().slice(0, 8));
-    setFormEmpresaId(activeUnidade?.id || currentUser.empresa_id || 1);
+    const dataInit = hoje.toISOString().slice(0, 10);
+    const horaInit = hoje.toTimeString().slice(0, 8);
+    const empInit = activeUnidade?.id || currentUser.empresa_id || 1;
+    let codInit = `INV-${hoje.getFullYear()}-0001`;
+
+    setFormData(dataInit);
+    setFormHora(horaInit);
+    setFormEmpresaId(empInit);
     setFormEmpresaNome(activeUnidade ? `${activeUnidade.codigo} - ${activeUnidade.nome}` : '001 - Almoxarifado Central');
     setFormCentroCustoId('');
     setFormZeraPorLote(false);
@@ -879,27 +1356,51 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
     try {
       const codRes = await fetch('/api/inventarios/sugestao-codigo', { headers: getAuthHeaders() });
+      if (sessionEpochRef.current !== myEpoch) return;
       if (codRes.ok) {
         const codData = await codRes.json();
+        codInit = codData.codigo;
         setFormCodigo(codData.codigo);
       } else {
-        setFormCodigo(`INV-${hoje.getFullYear()}-0001`);
+        setFormCodigo(codInit);
       }
     } catch {
-      setFormCodigo(`INV-${hoje.getFullYear()}-0001`);
+      if (sessionEpochRef.current !== myEpoch) return;
+      setFormCodigo(codInit);
     }
+
+    headerBaselineRef.current = {
+      codigo: codInit,
+      data: dataInit,
+      hora: horaInit,
+      empresa_id: empInit,
+      centro_custo_id: '',
+      zera_por_lote: 0,
+      zera_nao_listados: 0,
+      observacao: '',
+    };
 
     try {
       const itemsRes = await fetch('/api/inventarios/itens-base?incluir_zerados_vencidos=0', {
         headers: getAuthHeaders(),
       });
+      if (sessionEpochRef.current !== myEpoch) return;
       if (itemsRes.ok) {
-        const itemsData = await itemsRes.json();
+        const itemsData: ItemInventario[] = await itemsRes.json();
+        formItensRef.current = itemsData;
         setFormItens(itemsData);
+        const baseMap = new Map<string, InvItemBaseline>();
+        for (const it of itemsData) {
+          baseMap.set(getCanonicalItemKey(it), makeItemBaseline(it, false, false));
+        }
+        serverBaselineMapRef.current = baseMap;
       } else {
+        formItensRef.current = [];
         setFormItens([]);
       }
     } catch {
+      if (sessionEpochRef.current !== myEpoch) return;
+      formItensRef.current = [];
       setFormItens([]);
     }
 
@@ -907,14 +1408,21 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       const rawLocal = localStorage.getItem(getDraftStorageKey(null));
       if (rawLocal) {
         const parsed = JSON.parse(rawLocal);
-        if (parsed && Array.isArray(parsed.dirtyItems) && parsed.dirtyItems.length > 0) {
+        const hasPending =
+          (Array.isArray(parsed?.dirtyEntries) && parsed.dirtyEntries.length > 0) ||
+          (Array.isArray(parsed?.dirtyItems) && parsed.dirtyItems.length > 0) ||
+          (Array.isArray(parsed?.removedItems) && parsed.removedItems.length > 0);
+        if (hasPending) {
           setLocalRecoveryOffer(parsed);
+          localRecoveryOfferRef.current = parsed;
         }
       }
     } catch {}
 
     requestAnimationFrame(() => {
-      isHydratingRef.current = false;
+      if (sessionEpochRef.current === myEpoch) {
+        isHydratingRef.current = false;
+      }
     });
   };
 
@@ -935,8 +1443,14 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         }
         const merged = baseList.map((b) => {
           const prev = currentByKey.get(getCanonicalItemKey(b));
-          return prev ? prev : b;
+          if (prev) return prev;
+          const k = getCanonicalItemKey(b);
+          if (!serverBaselineMapRef.current.has(k)) {
+            serverBaselineMapRef.current.set(k, makeItemBaseline(b, Boolean(editingInvIdRef.current), false));
+          }
+          return b;
         });
+        formItensRef.current = merged;
         setFormItens(merged);
         toast.info(
           'Filtro do Inventário',
@@ -988,6 +1502,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const handleAbrirInventario = async (inv: InventarioEstoque) => {
     isHydratingRef.current = true;
     resetFormBuffers();
+    const myEpoch = sessionEpochRef.current;
     setAuditoriaData(null);
     setConciliacaoData(null);
 
@@ -1010,17 +1525,21 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
     try {
       const res = await fetch(`/api/inventarios/${inv.id}`, { headers: getAuthHeaders() });
+      if (sessionEpochRef.current !== myEpoch) return;
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error('Erro ao Abrir Inventário', data.error || 'Não foi possível carregar este inventário.');
+        formItensRef.current = [];
         setFormItens([]);
         setViewMode('consulta');
         return;
       }
 
       const items: ItemInventario[] = Array.isArray(data.itens) ? data.itens : [];
+      formItensRef.current = items;
       setFormItens(items);
-      setRastreioContagemDisponivel(Boolean(data.rastreio_contagem_disponivel));
+      const rastreioAtivo = Boolean(data.rastreio_contagem_disponivel);
+      setRastreioContagemDisponivel(rastreioAtivo);
       setHistoricoIncompleto(Boolean(data.historico_incompleto));
       const conflitosList = Array.isArray(data.conflitos_duplicidade) ? data.conflitos_duplicidade : [];
       setConflitosDuplicidade(conflitosList);
@@ -1049,87 +1568,300 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       setCountedKeys(cSet);
       countedKeysRef.current = cSet;
 
-      // Verifica rascunho local pendente apenas se o inventário ainda estiver em aberto
-      if (inv.finalizado === 0) {
+      // Baseline oficial desta sessão a partir dos dados carregados do servidor
+      const baseMap = new Map<string, InvItemBaseline>();
+      for (const it of items) {
+        const cState = resolveServerItemCounted(it, cSet, rastreioAtivo);
+        baseMap.set(getCanonicalItemKey(it), makeItemBaseline(it, true, cState));
+      }
+      serverBaselineMapRef.current = baseMap;
+      headerBaselineRef.current = {
+        codigo: data.codigo || inv.codigo,
+        data: data.data || inv.data,
+        hora: data.hora || inv.hora,
+        empresa_id: data.empresa_id || inv.empresa_id || 1,
+        centro_custo_id: data.centro_custo_id || inv.centro_custo_id,
+        zera_por_lote: Number(data.zera_por_lote ?? inv.zera_por_lote ?? 0),
+        zera_nao_listados: Number(data.zera_nao_listados ?? inv.zera_nao_listados ?? 0),
+        observacao: data.observacao ?? inv.observacao ?? '',
+      };
+
+      // Verifica rascunho local pendente apenas se houver itens/remoções efetivamente pendentes
+      if (data.finalizado === 0) {
         try {
           const rawLocal = localStorage.getItem(getDraftStorageKey(inv.id));
           if (rawLocal) {
             const parsed = JSON.parse(rawLocal);
-            const serverTs = data.last_saved_at ? new Date(data.last_saved_at).getTime() : 0;
-            const localTs = parsed?.updatedAt ? new Date(parsed.updatedAt).getTime() : 0;
-            const hasChanges = (Array.isArray(parsed?.dirtyItems) && parsed.dirtyItems.length > 0) ||
-              (Array.isArray(parsed?.removedItems) && parsed.removedItems.length > 0) ||
-              localTs > serverTs;
+            const hasChanges =
+              (Array.isArray(parsed?.dirtyEntries) && parsed.dirtyEntries.length > 0) ||
+              (Array.isArray(parsed?.dirtyItems) && parsed.dirtyItems.length > 0) ||
+              (Array.isArray(parsed?.removedItems) && parsed.removedItems.length > 0);
             if (hasChanges) {
               setLocalRecoveryOffer(parsed);
+              localRecoveryOfferRef.current = parsed;
+            } else {
+              localStorage.removeItem(getDraftStorageKey(inv.id));
             }
           }
         } catch {}
       }
     } catch {
-      toast.error('Erro', 'Não foi possível carregar os itens deste inventário.');
+      if (sessionEpochRef.current === myEpoch) {
+        toast.error('Erro', 'Não foi possível carregar os itens deste inventário.');
+      }
     } finally {
       requestAnimationFrame(() => {
-        isHydratingRef.current = false;
+        if (sessionEpochRef.current === myEpoch) {
+          isHydratingRef.current = false;
+        }
       });
     }
   };
 
-  // Recuperar ou descartar rascunho local oferecido
+  // Recuperar ou descartar rascunho local oferecido com reconciliação 3 vias (evita sobrescrita cega de v1 -> v5)
   const handleAplicarRascunhoLocal = () => {
     if (!localRecoveryOffer || formFinalizado === 1) return;
     isHydratingRef.current = true;
     const rec = localRecoveryOffer;
-    const dirtyArr: ItemInventario[] = Array.isArray(rec.dirtyItems) ? rec.dirtyItems : [];
-    const dirtyMap = new Map<string, ItemInventario>();
-    dirtyArr.forEach((d) => {
-      dirtyMap.set(getCanonicalItemKey(d), d);
-      dirtyItemsMapRef.current.set(getCanonicalItemKey(d), d);
-    });
+    const draftSeq = rec?.serverSeq !== undefined && rec?.serverSeq !== null ? Number(rec.serverSeq) : null;
 
-    if (Array.isArray(rec.removedItems)) {
-      removedItemsRef.current = [...rec.removedItems];
-    }
-
-    const removedIdSet = new Set((rec.removedItems || []).filter((r: any) => r?.id).map((r: any) => Number(r.id)));
-    const removedKeySet = new Set((rec.removedItems || []).filter((r: any) => !r?.id).map((r: any) => getCanonicalItemKey(r)));
-    setFormItens((prev) => {
-      const updated = prev
-        .filter((it) => {
-          if (it.id && removedIdSet.has(Number(it.id))) return false;
-          if (!it.id && removedKeySet.has(getCanonicalItemKey(it))) return false;
-          return true;
-        })
-        .map((it) => {
-          const k = getCanonicalItemKey(it);
-          return dirtyMap.get(k) ? { ...it, ...dirtyMap.get(k)! } : it;
+    const draftDirtyList: Array<{ key: string; entry: DirtyItemEntry }> = [];
+    if (Array.isArray(rec.dirtyEntries) && rec.dirtyEntries.length > 0) {
+      for (const de of rec.dirtyEntries) {
+        if (!de?.item) continue;
+        const k = String(de.key || getCanonicalItemKey(de.item));
+        const base: InvItemBaseline = de.base
+          ? de.base
+          : {
+              ...makeItemBaseline(de.item, Boolean(editingInvIdRef.current), null),
+              desconhecida: draftSeq === null || draftSeq < serverSeqRef.current,
+            };
+        draftDirtyList.push({
+          key: k,
+          entry: { item: de.item, base, editedAt: de.editedAt },
         });
-      const existingKeys = new Set(updated.map((it) => getCanonicalItemKey(it)));
-      for (const [k, d] of dirtyMap.entries()) {
-        if (!existingKeys.has(k)) updated.unshift(d);
       }
-      return updated;
+    } else if (Array.isArray(rec.dirtyItems)) {
+      for (const d of rec.dirtyItems) {
+        if (!d) continue;
+        const k = getCanonicalItemKey(d);
+        draftDirtyList.push({
+          key: k,
+          entry: {
+            item: d,
+            base: {
+              ...makeItemBaseline(d, Boolean(d.id || editingInvIdRef.current), null),
+              desconhecida: draftSeq === null || draftSeq < serverSeqRef.current,
+            },
+          },
+        });
+      }
+    }
+
+    const draftRemovedList: RemovedItemEntry[] = Array.isArray(rec.removedItems) ? rec.removedItems : [];
+
+    // Combina com alterações já feitas nesta sessão antes de clicar em Recuperar
+    const combinedMap = new Map<string, DirtyItemEntry>();
+    for (const { key, entry } of draftDirtyList) {
+      combinedMap.set(key, entry);
+    }
+    for (const [k, curEntry] of dirtyItemsMapRef.current.entries()) {
+      combinedMap.set(k, curEntry);
+    }
+
+    const reconciled = reconcileWithServer({
+      serverItens: formItensRef.current,
+      serverCountedKeys: countedKeysRef.current,
+      serverRastreioDisponivel: rastreioContagemDisponivel,
+      dirtyEntries: Array.from(combinedMap.entries()).map(([k, entry]) => ({ key: k, entry })),
+      removedItems: [...draftRemovedList, ...removedItemsRef.current],
+      draftServerSeq: draftSeq,
+      currentServerSeq: serverSeqRef.current,
     });
 
-    if (Array.isArray(rec.countedKeys)) {
-      const cSet = new Set<string>([...countedKeysRef.current, ...rec.countedKeys.map(String)]);
-      setCountedKeys(cSet);
-      countedKeysRef.current = cSet;
-    }
+    formItensRef.current = reconciled.mergedItens;
+    setFormItens(reconciled.mergedItens);
+    countedKeysRef.current = reconciled.mergedCountedKeys;
+    setCountedKeys(reconciled.mergedCountedKeys);
+    dirtyItemsMapRef.current = reconciled.nextDirtyMap;
+    removedItemsRef.current = reconciled.nextRemovedItems;
+    serverBaselineMapRef.current = reconciled.newServerBaselineMap;
 
     setLocalRecoveryOffer(null);
-    setPendingDirtyCount(dirtyItemsMapRef.current.size + removedItemsRef.current.length);
+    localRecoveryOfferRef.current = null;
+    const pendingTotal = reconciled.nextDirtyMap.size + reconciled.nextRemovedItems.length;
+    setPendingDirtyCount(pendingTotal);
+
+    if (reconciled.conflicts.length > 0) {
+      syncConflictsActiveRef.current = true;
+      setSyncConflictModal({
+        invId: editingInvIdRef.current || 0,
+        serverSeq: serverSeqRef.current,
+        lastSavedBy: null,
+        lastSavedAt: null,
+        items: reconciled.conflicts,
+        headerConflict: null,
+        headerResolution: 'server',
+      });
+      setSaveStatus('pendente');
+      setSaveErrorDetail(`${reconciled.conflicts.length} conflito(s) no rascunho local aguardando conferência.`);
+      requestAnimationFrame(() => {
+        isHydratingRef.current = false;
+        persistLocalDraft(editingInvIdRef.current);
+      });
+      toast.warning(
+        'Conflitos Detectados no Backup',
+        `${reconciled.conflicts.length} item(ns) já possuem alteração mais recente no servidor. Confira no painel antes de sincronizar.`
+      );
+      return;
+    }
+
+    if (pendingTotal === 0) {
+      clearLocalDraft(editingInvIdRef.current);
+      setSaveStatus('salvo');
+      setSaveErrorDetail(null);
+      requestAnimationFrame(() => {
+        isHydratingRef.current = false;
+      });
+      toast.info(
+        'Backup Já Sincronizado',
+        reconciled.alreadySavedCount > 0
+          ? `Todas as ${reconciled.alreadySavedCount} alteração(ões) do backup local já estavam salvas no servidor.`
+          : 'Nenhuma alteração pendente encontrada após comparar com o servidor.'
+      );
+      return;
+    }
+
     requestAnimationFrame(() => {
       isHydratingRef.current = false;
       scheduleIncrementalSave(300, 'auto_incremental');
     });
-    toast.success('Rascunho Recuperado', 'Alterações locais recuperadas e enfileiradas para sincronização.');
+    toast.success(
+      'Rascunho Recuperado',
+      `${pendingTotal} item(ns) pendente(s) recuperado(s)${reconciled.alreadySavedCount > 0 ? ` (${reconciled.alreadySavedCount} já gravado(s) no servidor ignorado(s))` : ''} e enfileirado(s) para sincronização.`
+    );
   };
 
   const handleDescartarRascunhoLocal = () => {
     clearLocalDraft(editingInvId);
     setLocalRecoveryOffer(null);
+    localRecoveryOfferRef.current = null;
     toast.info('Rascunho Descartado', 'Backup local descartado.');
+  };
+
+  // Aplicação das escolhas do usuário no Modal de Resolução de Conflitos (Original vs Local vs Servidor)
+  const handleAplicarResolucaoConflitos = async () => {
+    if (!syncConflictModal) return;
+    const modal = syncConflictModal;
+    syncConflictsActiveRef.current = false;
+    setSyncConflictModal(null);
+
+    const nextCounted = new Set(countedKeysRef.current);
+    const nextRaw = { ...rawContagens };
+    let nextItems = [...formItensRef.current];
+
+    for (const c of modal.items) {
+      if (c.resolution === 'local') {
+        if (c.localDeleted && c.serverItem) {
+          const srvBase = makeItemBaseline(c.serverItem, true, c.serverCounted);
+          removedItemsRef.current.push({
+            id: c.serverItem.id,
+            produto_id: c.serverItem.produto_id,
+            lote_id: c.serverItem.lote_id ?? null,
+            numero_lote: c.serverItem.numero_lote ?? null,
+            data_validade: c.serverItem.data_validade ?? null,
+            base: srvBase,
+          });
+          nextItems = nextItems.filter((it) =>
+            c.serverItem?.id ? it.id !== c.serverItem.id : getCanonicalItemKey(it) !== c.key
+          );
+          dirtyItemsMapRef.current.delete(c.key);
+        } else if (c.localItem) {
+          const localContado = c.localItem.contado === false ? false : c.localItem.contado === true ? true : null;
+          const srvItem = c.serverItem;
+          const qSis = round4(parseDecimal(srvItem?.quantidade_sistema ?? c.localItem.quantidade_sistema, 0));
+          const qFis = localContado === false ? qSis : Math.max(0, round4(parseDecimal(c.localItem.quantidade_fisica, qSis)));
+          const chosenItem: ItemInventario = {
+            ...(srvItem || c.localItem),
+            id: srvItem?.id ?? undefined,
+            lote_id: srvItem?.lote_id ?? c.localItem.lote_id ?? null,
+            quantidade_sistema: qSis,
+            quantidade_fisica: qFis,
+            diferenca: localContado === false ? 0 : round4(qFis - qSis),
+            contado: localContado,
+          };
+          const chosenKey = getCanonicalItemKey(chosenItem);
+          const srvBase = srvItem
+            ? makeItemBaseline(srvItem, true, c.serverCounted)
+            : { ...c.base, existeNoServidor: false, desconhecida: false };
+
+          dirtyItemsMapRef.current.set(chosenKey, {
+            item: chosenItem,
+            base: srvBase,
+            editedAt: new Date().toISOString(),
+          });
+
+          const existingIdx = nextItems.findIndex((it) =>
+            srvItem?.id ? it.id === srvItem.id : getCanonicalItemKey(it) === chosenKey
+          );
+          if (existingIdx >= 0) {
+            nextItems[existingIdx] = chosenItem;
+          } else {
+            nextItems.unshift(chosenItem);
+          }
+
+          if (localContado === false) {
+            getAllCandidateKeys(chosenItem).forEach((ck) => nextCounted.delete(ck));
+            nextRaw[chosenKey] = '';
+          } else if (localContado === true) {
+            getAllCandidateKeys(chosenItem).forEach((ck) => nextCounted.add(ck));
+            nextRaw[chosenKey] = String(qFis);
+          }
+        }
+      } else {
+        // 'server': mantém valor do servidor e descarta pendência local daquele item
+        dirtyItemsMapRef.current.delete(c.key);
+        delete nextRaw[c.key];
+      }
+    }
+
+    if (modal.headerConflict) {
+      if (modal.headerResolution === 'local') {
+        dirtyHeaderRef.current = true;
+        headerVersionRef.current += 1;
+        headerBaselineRef.current = modal.headerConflict.serverHeader;
+      } else {
+        const sh = modal.headerConflict.serverHeader;
+        setFormData(sh.data);
+        setFormHora(sh.hora);
+        setFormCentroCustoId(sh.centro_custo_id);
+        setFormZeraPorLote(sh.zera_por_lote === 1);
+        setFormZeraNaoListados(sh.zera_nao_listados === 1);
+        setFormObservacao(sh.observacao);
+        dirtyHeaderRef.current = false;
+        headerBaselineRef.current = sh;
+      }
+    }
+
+    formItensRef.current = nextItems;
+    setFormItens(nextItems);
+    countedKeysRef.current = nextCounted;
+    setCountedKeys(nextCounted);
+    setRawContagens(nextRaw);
+
+    const remaining = dirtyItemsMapRef.current.size + removedItemsRef.current.length;
+    setPendingDirtyCount(remaining);
+    setSaveErrorDetail(null);
+    lastFlushErrorRef.current = null;
+
+    if (remaining === 0 && !dirtyHeaderRef.current) {
+      setSaveStatus('salvo');
+      clearLocalDraft(editingInvIdRef.current);
+      toast.success('Conflitos Resolvidos', 'Tela alinhada com a versão mais recente do servidor.');
+    } else {
+      persistLocalDraft(editingInvIdRef.current);
+      await flushPendingChanges('manual');
+    }
   };
 
   // Carrega Auditoria sempre que usuário entra na Aba 3
@@ -1161,14 +1893,27 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         diferenca: 0,
         contado: false,
       };
-      setFormItens((prev) => prev.map((item) => (matchTarget(item) ? clearedItem : item)));
+      setFormItens((prev) => {
+        const next = prev.map((item) => (matchTarget(item) ? clearedItem : item));
+        formItensRef.current = next;
+        return next;
+      });
 
       const nextCounted = new Set(countedKeysRef.current);
       getAllCandidateKeys(itTarget).forEach((ck) => nextCounted.delete(ck));
       setCountedKeys(nextCounted);
       countedKeysRef.current = nextCounted;
 
-      dirtyItemsMapRef.current.set(key, clearedItem);
+      const existingEntry = dirtyItemsMapRef.current.get(key);
+      const base =
+        existingEntry?.base ||
+        serverBaselineMapRef.current.get(key) ||
+        makeItemBaseline(itTarget, Boolean(itTarget.id || editingInvIdRef.current), isItemCounted(itTarget));
+      dirtyItemsMapRef.current.set(key, {
+        item: clearedItem,
+        base,
+        editedAt: new Date().toISOString(),
+      });
       scheduleIncrementalSave(800, 'auto_incremental');
       return;
     }
@@ -1186,14 +1931,27 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       contado: true,
     };
 
-    setFormItens((prev) => prev.map((item) => (matchTarget(item) ? updatedItem : item)));
+    setFormItens((prev) => {
+      const next = prev.map((item) => (matchTarget(item) ? updatedItem : item));
+      formItensRef.current = next;
+      return next;
+    });
 
     const nextCounted = new Set(countedKeysRef.current);
     getAllCandidateKeys(updatedItem).forEach((ck) => nextCounted.add(ck));
     setCountedKeys(nextCounted);
     countedKeysRef.current = nextCounted;
 
-    dirtyItemsMapRef.current.set(key, updatedItem);
+    const existingEntry = dirtyItemsMapRef.current.get(key);
+    const base =
+      existingEntry?.base ||
+      serverBaselineMapRef.current.get(key) ||
+      makeItemBaseline(itTarget, Boolean(itTarget.id || editingInvIdRef.current), isItemCounted(itTarget));
+    dirtyItemsMapRef.current.set(key, {
+      item: updatedItem,
+      base,
+      editedAt: new Date().toISOString(),
+    });
     scheduleIncrementalSave(800, 'auto_incremental');
   };
 
@@ -1214,12 +1972,26 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     }));
     const matchTarget = (item: ItemInventario) =>
       itTarget.id ? item.id === itTarget.id : getCanonicalItemKey(item) === key;
-    setFormItens((prev) => prev.map((item) => (matchTarget(item) ? updatedItem : item)));
+    setFormItens((prev) => {
+      const next = prev.map((item) => (matchTarget(item) ? updatedItem : item));
+      formItensRef.current = next;
+      return next;
+    });
     const nextCounted = new Set(countedKeysRef.current);
     getAllCandidateKeys(updatedItem).forEach((ck) => nextCounted.add(ck));
     setCountedKeys(nextCounted);
     countedKeysRef.current = nextCounted;
-    dirtyItemsMapRef.current.set(key, updatedItem);
+
+    const existingEntry = dirtyItemsMapRef.current.get(key);
+    const base =
+      existingEntry?.base ||
+      serverBaselineMapRef.current.get(key) ||
+      makeItemBaseline(itTarget, Boolean(itTarget.id || editingInvIdRef.current), isItemCounted(itTarget));
+    dirtyItemsMapRef.current.set(key, {
+      item: updatedItem,
+      base,
+      editedAt: new Date().toISOString(),
+    });
     scheduleIncrementalSave(200, 'blur');
   };
 
@@ -1230,8 +2002,8 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     const nextCounted = new Set(countedKeysRef.current);
     const filteredKeys = new Set(itensFiltrados.map((it) => getCanonicalItemKey(it)));
 
-    setFormItens((prev) =>
-      prev.map((it) => {
+    setFormItens((prev) => {
+      const next = prev.map((it) => {
         const k = getCanonicalItemKey(it);
         if (!filteredKeys.has(k)) return it;
         if (isItemCounted(it) === true) return it;
@@ -1243,11 +2015,22 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
           contado: true,
         };
         getAllCandidateKeys(upd).forEach((ck) => nextCounted.add(ck));
-        dirtyItemsMapRef.current.set(k, upd);
+        const existingEntry = dirtyItemsMapRef.current.get(k);
+        const base =
+          existingEntry?.base ||
+          serverBaselineMapRef.current.get(k) ||
+          makeItemBaseline(it, Boolean(it.id || editingInvIdRef.current), isItemCounted(it));
+        dirtyItemsMapRef.current.set(k, {
+          item: upd,
+          base,
+          editedAt: new Date().toISOString(),
+        });
         countMarked++;
         return upd;
-      })
-    );
+      });
+      formItensRef.current = next;
+      return next;
+    });
 
     if (countMarked === 0) {
       toast.info('Nenhuma Pendência', 'Todos os itens filtrados já estão marcados como contados.');
@@ -1264,16 +2047,27 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const handleLimparContagens = () => {
     if (formFinalizado === 1) return;
     setRawContagens({});
-    const nextItems = formItens.map((it) => {
+    const nextItems = formItensRef.current.map((it) => {
+      const k = getCanonicalItemKey(it);
       const upd: ItemInventario = {
         ...it,
         quantidade_fisica: it.quantidade_sistema,
         diferenca: 0,
         contado: false,
       };
-      dirtyItemsMapRef.current.set(getCanonicalItemKey(upd), upd);
+      const existingEntry = dirtyItemsMapRef.current.get(k);
+      const base =
+        existingEntry?.base ||
+        serverBaselineMapRef.current.get(k) ||
+        makeItemBaseline(it, Boolean(it.id || editingInvIdRef.current), isItemCounted(it));
+      dirtyItemsMapRef.current.set(k, {
+        item: upd,
+        base,
+        editedAt: new Date().toISOString(),
+      });
       return upd;
     });
+    formItensRef.current = nextItems;
     setFormItens(nextItems);
     setCountedKeys(new Set());
     countedKeysRef.current = new Set();
@@ -1290,7 +2084,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     const prod = produtos.find((p) => p.id === Number(manualProdutoId));
     if (!prod) return;
 
-    const existingForProd = formItens.find((it) => Number(it.produto_id) === Number(prod.id));
+    const existingForProd = formItensRef.current.find((it) => Number(it.produto_id) === Number(prod.id));
     const qtdFis = typeof manualQuantidadeFisica === 'number' ? round4(manualQuantidadeFisica) : 0;
     const loteNumNorm = manualNumeroLote ? manualNumeroLote.trim().toUpperCase() : 'LOTE-AVULSO';
     const validadeNorm = manualDataValidade ? manualDataValidade.slice(0, 10) : null;
@@ -1327,9 +2121,10 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
           normalizeValidadeStr(it.data_validade) === (validadeNorm || '')
       );
       if (idxSameLote >= 0) {
-        return prev.map((it, idx) => {
+        const next = prev.map((it, idx) => {
           if (idx === idxSameLote) {
             const sis = round4(it.quantidade_sistema || 0);
+            const kUpd = getCanonicalItemKey(it);
             const upd: ItemInventario = {
               ...it,
               data_validade: validadeNorm || it.data_validade,
@@ -1337,17 +2132,35 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               diferenca: round4(qtdFis - sis),
               contado: true,
             };
-            dirtyItemsMapRef.current.set(getCanonicalItemKey(upd), upd);
+            const existingEntry = dirtyItemsMapRef.current.get(kUpd);
+            const base =
+              existingEntry?.base ||
+              serverBaselineMapRef.current.get(kUpd) ||
+              makeItemBaseline(it, Boolean(it.id || editingInvIdRef.current), isItemCounted(it));
+            dirtyItemsMapRef.current.set(getCanonicalItemKey(upd), {
+              item: upd,
+              base,
+              editedAt: new Date().toISOString(),
+            });
             getAllCandidateKeys(upd).forEach((ck) => nextCounted.add(ck));
             return upd;
           }
           return it;
         });
+        formItensRef.current = next;
+        return next;
       }
 
-      dirtyItemsMapRef.current.set(newKey, novoItem);
+      const existingNewEntry = dirtyItemsMapRef.current.get(newKey);
+      dirtyItemsMapRef.current.set(newKey, {
+        item: novoItem,
+        base: existingNewEntry?.base || serverBaselineMapRef.current.get(newKey) || makeItemBaseline(novoItem, false, false),
+        editedAt: new Date().toISOString(),
+      });
       getAllCandidateKeys(novoItem).forEach((ck) => nextCounted.add(ck));
-      return [novoItem, ...prev];
+      const next = [novoItem, ...prev];
+      formItensRef.current = next;
+      return next;
     });
 
     setCountedKeys(nextCounted);
@@ -1366,6 +2179,12 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const handleRemoverItem = (itTarget: ItemInventario) => {
     if (formFinalizado === 1) return;
     const key = getCanonicalItemKey(itTarget);
+    const existingEntry = dirtyItemsMapRef.current.get(key);
+    const remBase =
+      existingEntry?.base ||
+      serverBaselineMapRef.current.get(key) ||
+      makeItemBaseline(itTarget, Boolean(itTarget.id || editingInvIdRef.current), isItemCounted(itTarget));
+
     const remainingSameKey = formItensRef.current.some(
       (it) =>
         (itTarget.id ? it.id !== itTarget.id : it !== itTarget) &&
@@ -1374,16 +2193,21 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     if (!remainingSameKey) {
       dirtyItemsMapRef.current.delete(key);
     }
-    removedItemsRef.current.push({
-      id: itTarget.id,
-      produto_id: itTarget.produto_id,
-      lote_id: itTarget.lote_id || null,
-      numero_lote: itTarget.numero_lote || null,
-      data_validade: itTarget.data_validade || null,
+    if (itTarget.id || remBase.existeNoServidor) {
+      removedItemsRef.current.push({
+        id: itTarget.id,
+        produto_id: itTarget.produto_id,
+        lote_id: itTarget.lote_id || null,
+        numero_lote: itTarget.numero_lote || null,
+        data_validade: itTarget.data_validade || null,
+        base: remBase,
+      });
+    }
+    setFormItens((prev) => {
+      const next = prev.filter((it) => (itTarget.id ? it.id !== itTarget.id : it !== itTarget));
+      formItensRef.current = next;
+      return next;
     });
-    setFormItens((prev) =>
-      prev.filter((it) => (itTarget.id ? it.id !== itTarget.id : it !== itTarget))
-    );
     setConflitosDuplicidade((prev) =>
       prev.filter((c) => !Array.isArray(c.row_ids) || !itTarget.id || !c.row_ids.includes(itTarget.id))
     );
@@ -1399,7 +2223,10 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     }
     setIsSaving(true);
     try {
-      dirtyHeaderRef.current = true;
+      // Para inventário novo ainda não gravado no servidor, exige POST; se já existe, só marca cabeçalho dirty se realmente mudou
+      if (!editingInvIdRef.current || !headerEquals(headerSnapshotRef.current, headerBaselineRef.current)) {
+        markHeaderDirty();
+      }
       const ok = await flushPendingChanges('manual');
       if (ok) {
         toast.success('Rascunho Salvo', 'Contagens e configurações salvas com segurança no servidor.');
@@ -1424,7 +2251,9 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     setConfirmarLegadoSemRastreioCheck(false);
     setIsSaving(true);
     try {
-      dirtyHeaderRef.current = true;
+      if (!editingInvIdRef.current || !headerEquals(headerSnapshotRef.current, headerBaselineRef.current)) {
+        markHeaderDirty();
+      }
       const flushed = await flushPendingChanges('fechar');
       if (!flushed || !editingInvIdRef.current) {
         toast.error(
@@ -2451,7 +3280,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                     value={formData}
                     onChange={(e) => {
                       setFormData(e.target.value);
-                      dirtyHeaderRef.current = true;
+                      markHeaderDirty();
                       scheduleIncrementalSave(600, 'auto_incremental');
                     }}
                     disabled={formFinalizado === 1}
@@ -2468,7 +3297,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                     value={formHora}
                     onChange={(e) => {
                       setFormHora(e.target.value);
-                      dirtyHeaderRef.current = true;
+                      markHeaderDirty();
                       scheduleIncrementalSave(600, 'auto_incremental');
                     }}
                     disabled={formFinalizado === 1}
@@ -2491,7 +3320,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                     value={formCentroCustoId}
                     onChange={(val) => {
                       setFormCentroCustoId(val ? Number(val) : '');
-                      dirtyHeaderRef.current = true;
+                      markHeaderDirty();
                       if (val) scheduleIncrementalSave(300, 'auto_incremental');
                     }}
                     disabled={formFinalizado === 1}
@@ -2517,7 +3346,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                       disabled={formFinalizado === 1}
                       onClick={() => {
                         setFormZeraPorLote((prev) => !prev);
-                        dirtyHeaderRef.current = true;
+                        markHeaderDirty();
                         scheduleIncrementalSave(300, 'auto_incremental');
                       }}
                       className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
@@ -2542,7 +3371,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                       disabled={formFinalizado === 1}
                       onClick={() => {
                         setFormZeraNaoListados((prev) => !prev);
-                        dirtyHeaderRef.current = true;
+                        markHeaderDirty();
                         scheduleIncrementalSave(300, 'auto_incremental');
                       }}
                       className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
@@ -2588,7 +3417,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                   value={formObservacao}
                   onChange={(e) => {
                     setFormObservacao(e.target.value);
-                    dirtyHeaderRef.current = true;
+                    markHeaderDirty();
                     scheduleIncrementalSave(800, 'auto_incremental');
                   }}
                   disabled={formFinalizado === 1}
@@ -2913,10 +3742,14 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200">
-                      {paginatedFormItens.length > 0 ? (
-                        paginatedFormItens.map((it, idx) => {
+                      {paginatedFormItens.length > 0 ? (() => {
+                        const rowDupCounter = new Map<string, number>();
+                        return paginatedFormItens.map((it) => {
                           const diferenca = round4(Number(it.quantidade_fisica || 0) - Number(it.quantidade_sistema || 0));
                           const itemKey = getCanonicalItemKey(it);
+                          const dupSeq = rowDupCounter.get(itemKey) || 0;
+                          rowDupCounter.set(itemKey, dupSeq + 1);
+                          const stableRowKey = `${itemKey}::row-${dupSeq}`;
                           const contadoState = isItemCounted(it);
                           const rawVal =
                             rawContagens[itemKey] !== undefined
@@ -2927,7 +3760,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
                           return (
                             <tr
-                              key={it.id ? `row-${it.id}` : `${itemKey}-${idx}`}
+                              key={stableRowKey}
                               className={`transition-colors ${
                                 contadoState === false
                                   ? 'bg-slate-50/40 hover:bg-amber-50/30'
@@ -3077,8 +3910,8 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                               )}
                             </tr>
                           );
-                        })
-                      ) : (
+                        });
+                      })() : (
                         <tr>
                           <td colSpan={colunasInvAtivas.length + (formFinalizado === 0 ? 1 : 0)} className="text-center py-10 text-slate-400">
                             Nenhum item na grade para os filtros selecionados.
@@ -3696,6 +4529,251 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               >
                 Sincronizar e Voltar
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL IN-APP: CONFERÊNCIA DE CONFLITO DE VERSÃO (ORIGINAL × LOCAL × SERVIDOR) */}
+      {syncConflictModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-6 py-4 bg-amber-50 border-b border-amber-200 flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-full bg-amber-100 text-amber-700 mt-0.5">
+                  <ShieldAlert className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wide">
+                    Conflito de Edição Simultânea (Versão Atual no Servidor: #{syncConflictModal.serverSeq})
+                  </h3>
+                  <p className="text-xs text-slate-700 mt-0.5">
+                    Estes itens foram alterados nesta tela e também gravados por outra sessão
+                    {syncConflictModal.lastSavedBy ? ` (${syncConflictModal.lastSavedBy})` : ''}. Escolha manualmente qual valor deve prevalecer antes de salvar.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSyncConflictModal(null);
+                  syncConflictsActiveRef.current = false;
+                }}
+                className="text-slate-400 hover:text-slate-700 p-1 rounded cursor-pointer"
+                title="Fechar painel mantendo backup local"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="px-6 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-700">
+                {syncConflictModal.items.length} item(ns) com divergência Real:
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSyncConflictModal((prev) =>
+                      prev ? { ...prev, items: prev.items.map((it) => ({ ...it, resolution: 'server' })), headerResolution: 'server' } : prev
+                    )
+                  }
+                  className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold cursor-pointer"
+                >
+                  Selecionar Tudo do Servidor
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSyncConflictModal((prev) =>
+                      prev ? { ...prev, items: prev.items.map((it) => ({ ...it, resolution: 'local' })), headerResolution: 'local' } : prev
+                    )
+                  }
+                  className="px-2.5 py-1 rounded border border-teal-400 bg-teal-50 hover:bg-teal-100 text-teal-900 font-semibold cursor-pointer"
+                >
+                  Manter Todas as Minhas Contagens
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6 space-y-4">
+              {syncConflictModal.headerConflict && (
+                <div className="p-3.5 rounded-lg border border-amber-300 bg-amber-50/50 text-xs space-y-2">
+                  <div className="font-bold text-slate-900 uppercase">Conflito no Cabeçalho do Inventário</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label
+                      className={`p-2.5 rounded border cursor-pointer flex items-start gap-2 ${
+                        syncConflictModal.headerResolution === 'server' ? 'border-teal-600 bg-teal-50/60' : 'border-slate-200 bg-white'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="header_res"
+                        checked={syncConflictModal.headerResolution === 'server'}
+                        onChange={() => setSyncConflictModal((prev) => (prev ? { ...prev, headerResolution: 'server' } : prev))}
+                      />
+                      <div>
+                        <div className="font-bold text-slate-800">Usar Cabeçalho do Servidor</div>
+                        <div className="text-[11px] text-slate-600">
+                          Obs: {syncConflictModal.headerConflict.serverHeader.observacao || '—'} · Zera Lote:{' '}
+                          {syncConflictModal.headerConflict.serverHeader.zera_por_lote ? 'SIM' : 'NÃO'}
+                        </div>
+                      </div>
+                    </label>
+                    <label
+                      className={`p-2.5 rounded border cursor-pointer flex items-start gap-2 ${
+                        syncConflictModal.headerResolution === 'local' ? 'border-teal-600 bg-teal-50/60' : 'border-slate-200 bg-white'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="header_res"
+                        checked={syncConflictModal.headerResolution === 'local'}
+                        onChange={() => setSyncConflictModal((prev) => (prev ? { ...prev, headerResolution: 'local' } : prev))}
+                      />
+                      <div>
+                        <div className="font-bold text-slate-800">Manter Meu Cabeçalho</div>
+                        <div className="text-[11px] text-slate-600">
+                          Obs: {syncConflictModal.headerConflict.localHeader.observacao || '—'} · Zera Lote:{' '}
+                          {syncConflictModal.headerConflict.localHeader.zera_por_lote ? 'SIM' : 'NÃO'}
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {syncConflictModal.items.length > 0 && (
+                <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-100 text-slate-700 text-[11px] uppercase border-b border-slate-200">
+                      <tr>
+                        <th className="py-2 px-3">Produto / Lote</th>
+                        <th className="py-2 px-3 text-right">Original</th>
+                        <th className="py-2 px-3 text-right">Sua Contagem (Local)</th>
+                        <th className="py-2 px-3 text-right">Servidor (#{syncConflictModal.serverSeq})</th>
+                        <th className="py-2 px-3 text-center">Decisão</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {syncConflictModal.items.map((c, idx) => {
+                        const formatVal = (
+                          exists: boolean,
+                          contado: boolean | null,
+                          qtd: number | undefined | null,
+                          desconhecida?: boolean
+                        ) => {
+                          if (desconhecida) return 'Desconhecido (rascunho antigo)';
+                          if (!exists) return 'Não existia / Removido';
+                          if (contado === false) return 'Não contado';
+                          if (contado === null) return `Não comprovada (${Number(qtd ?? 0)})`;
+                          return String(Number(qtd ?? 0));
+                        };
+
+                        return (
+                          <tr key={c.key} className="hover:bg-slate-50">
+                            <td className="py-2.5 px-3">
+                              <div className="font-bold text-slate-900">
+                                {c.produto_codigo} — {c.produto_nome}
+                              </div>
+                              <div className="text-[11px] font-mono text-slate-500">
+                                Lote: {c.numero_lote}
+                                {c.data_validade ? ` · Val: ${c.data_validade}` : ''} · {c.unidade_medida}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono text-slate-500">
+                              {formatVal(c.base.existeNoServidor, c.base.contado, c.base.quantidade_fisica, c.base.desconhecida)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold text-teal-800">
+                              {c.localDeleted
+                                ? 'Remover item'
+                                : formatVal(true, c.localItem?.contado ?? null, c.localItem?.quantidade_fisica)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold text-indigo-800">
+                              {c.serverItem
+                                ? formatVal(true, c.serverCounted, c.serverItem.quantidade_fisica)
+                                : 'Removido no servidor'}
+                            </td>
+                            <td className="py-2.5 px-3 text-center">
+                              <div className="inline-flex rounded-md border border-slate-300 overflow-hidden text-[11px] font-semibold">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSyncConflictModal((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            items: prev.items.map((item, i) =>
+                                              i === idx ? { ...item, resolution: 'local' } : item
+                                            ),
+                                          }
+                                        : prev
+                                    )
+                                  }
+                                  className={`px-2.5 py-1 cursor-pointer ${
+                                    c.resolution === 'local'
+                                      ? 'bg-teal-700 text-white'
+                                      : 'bg-white text-slate-700 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  Manter Minha
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSyncConflictModal((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            items: prev.items.map((item, i) =>
+                                              i === idx ? { ...item, resolution: 'server' } : item
+                                            ),
+                                          }
+                                        : prev
+                                    )
+                                  }
+                                  className={`px-2.5 py-1 cursor-pointer border-l border-slate-300 ${
+                                    c.resolution === 'server'
+                                      ? 'bg-indigo-700 text-white'
+                                      : 'bg-white text-slate-700 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  Usar Servidor
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3">
+              <span className="text-[11px] text-slate-500">
+                Seu backup local continua protegido até a confirmação final do servidor.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSyncConflictModal(null);
+                    syncConflictsActiveRef.current = false;
+                  }}
+                  className="px-4 py-2 rounded text-xs border border-slate-300 text-slate-700 hover:bg-slate-100 font-semibold cursor-pointer"
+                >
+                  Cancelar (Manter Backup Local)
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAplicarResolucaoConflitos}
+                  className="px-5 py-2 rounded text-xs bg-emerald-700 hover:bg-emerald-800 text-white font-bold shadow cursor-pointer"
+                >
+                  Aplicar Escolhas e Sincronizar
+                </button>
+              </div>
             </div>
           </div>
         </div>

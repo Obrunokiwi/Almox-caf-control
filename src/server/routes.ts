@@ -355,6 +355,16 @@ interface InvSaveHistoryEntry {
   removed_count: number;
 }
 
+interface InvRecentClientOp {
+  op_id: string;
+  usuario_id: number;
+  server_seq: number;
+  saved_at: string;
+  updated_count: number;
+  removed_count: number;
+  upserted_ids?: Array<{ item_key: string; id: number }>;
+}
+
 interface InvDraftMeta {
   schema_version?: number;
   server_seq: number;
@@ -366,6 +376,8 @@ interface InvDraftMeta {
   total_history_events?: number;
   historico_incompleto?: boolean;
   save_history: InvSaveHistoryEntry[];
+  created_client_request_id?: string | null;
+  recent_client_ops?: InvRecentClientOp[];
 }
 
 interface InvDraftMetaReadResult {
@@ -435,6 +447,9 @@ function getInvDraftMetaStatus(areaSigla: string, invId: number): InvDraftMetaRe
     const chunksCount = Number(parsed.history_chunks_count || 0);
     const firstSeq = saveHistory.length > 0 ? Number(saveHistory[0]?.seq || 0) : 0;
     const legacyTruncated = Boolean(parsed.historico_incompleto) || (chunksCount === 0 && firstSeq > 1);
+    const recentClientOps: InvRecentClientOp[] = Array.isArray(parsed.recent_client_ops)
+      ? parsed.recent_client_ops
+      : [];
 
     const meta: InvDraftMeta = {
       schema_version: Number(parsed.schema_version || 1),
@@ -447,6 +462,8 @@ function getInvDraftMetaStatus(areaSigla: string, invId: number): InvDraftMetaRe
       total_history_events: Number(parsed.total_history_events || saveHistory.length),
       historico_incompleto: legacyTruncated,
       save_history: saveHistory,
+      created_client_request_id: parsed.created_client_request_id ? String(parsed.created_client_request_id) : null,
+      recent_client_ops: recentClientOps,
     };
 
     return {
@@ -584,6 +601,12 @@ function upsertInvDraftMetaWithSnapshot(
     source: string;
     updatedCount: number;
     removedCount?: number;
+    createdClientRequestId?: string;
+    clientOpRecord?: {
+      op_id: string;
+      usuario_id: number;
+      upserted_ids?: Array<{ item_key: string; id: number }>;
+    };
   }
 ): { meta: InvDraftMeta; snapshot: CentralMetaSnapshot } {
   const existingRead = getInvDraftMetaStatus(areaSigla, invId);
@@ -640,6 +663,19 @@ function upsertInvDraftMetaWithSnapshot(
     : 1;
   const historicoIncompleto = Boolean(existing?.historico_incompleto) || (historyChunksCount === 0 && firstKnownSeq > 1);
 
+  const recentClientOps: InvRecentClientOp[] = [...(existing?.recent_client_ops || [])];
+  if (opts.clientOpRecord?.op_id) {
+    recentClientOps.push({
+      op_id: opts.clientOpRecord.op_id,
+      usuario_id: Number(opts.clientOpRecord.usuario_id),
+      server_seq: nextSeq,
+      saved_at: nowIso,
+      updated_count: opts.updatedCount,
+      removed_count: opts.removedCount || 0,
+      upserted_ids: opts.clientOpRecord.upserted_ids,
+    });
+  }
+
   const meta: InvDraftMeta = {
     schema_version: 2,
     server_seq: nextSeq,
@@ -651,6 +687,8 @@ function upsertInvDraftMetaWithSnapshot(
     total_history_events: prevTotalEvents + 1,
     historico_incompleto: historicoIncompleto,
     save_history: inlineHistory,
+    created_client_request_id: opts.createdClientRequestId ?? existing?.created_client_request_id ?? null,
+    recent_client_ops: recentClientOps.slice(-20),
   };
 
   const central = getCentralDb();
@@ -14517,6 +14555,7 @@ apiRouter.post('/inventarios', (req, res) => {
     finalizar,
     itens,
     contados_keys,
+    client_request_id,
   } = req.body || {};
 
   if (!centro_custo_id) {
@@ -14531,6 +14570,37 @@ apiRouter.post('/inventarios', (req, res) => {
   const dtFinal = data && String(data).trim() ? String(data).trim() : new Date().toISOString().slice(0, 10);
   const hrFinal = hora && String(hora).trim() ? String(hora).trim() : new Date().toTimeString().slice(0, 8);
   const codFinal = codigo && String(codigo).trim() ? String(codigo).trim().toUpperCase() : `INV-${new Date().getFullYear()}-${Date.now().toString().slice(-4)}`;
+  const clientReqIdNorm = client_request_id && String(client_request_id).trim() ? String(client_request_id).trim() : null;
+
+  // Recuperação idempotente caso a conexão tenha caído após COMMIT da criação inicial
+  if (clientReqIdNorm && !finalizarFlag) {
+    const existingByCod = db
+      .prepare('SELECT id, codigo, finalizado, usuario_id FROM inventarios_estoque WHERE codigo = ? LIMIT 1')
+      .get(codFinal) as any;
+    if (existingByCod && existingByCod.finalizado === 0 && Number(existingByCod.usuario_id) === Number(user.id)) {
+      const existingMeta = getInvDraftMetaStatus(areaSigla, Number(existingByCod.id));
+      if (
+        existingMeta.status === 'found' &&
+        existingMeta.meta?.created_client_request_id &&
+        existingMeta.meta.created_client_request_id === clientReqIdNorm
+      ) {
+        const existingRows = db
+          .prepare('SELECT id, produto_id, lote_id, numero_lote, data_validade FROM itens_inventario WHERE inventario_id = ?')
+          .all(Number(existingByCod.id)) as any[];
+        res.status(200).json({
+          message: 'Rascunho já registrado anteriormente (recuperação idempotente).',
+          id: Number(existingByCod.id),
+          codigo: existingByCod.codigo,
+          finalizado: 0,
+          server_seq: existingMeta.meta.server_seq,
+          saved_at: existingMeta.meta.last_saved_at,
+          idempotent_replay: true,
+          created_item_ids: existingRows.map((r) => ({ item_key: buildInvItemKey(r), id: Number(r.id) })),
+        });
+        return;
+      }
+    }
+  }
 
   let metaSnapshot: CentralMetaSnapshot | null = null;
   try {
@@ -14576,6 +14646,7 @@ apiRouter.post('/inventarios', (req, res) => {
       );
 
       const invId = Number(info.lastInsertRowid);
+      const createdItemIds: Array<{ item_key: string; id: number }> = [];
 
       if (itensDedup.length > 0) {
         const insertItem = db.prepare(`
@@ -14590,7 +14661,7 @@ apiRouter.post('/inventarios', (req, res) => {
           const qtdFis = Math.max(0, parseDecimal(it.quantidade_fisica !== undefined ? it.quantidade_fisica : qtdSis));
           const dif = round4(qtdFis - qtdSis);
 
-          insertItem.run(
+          const insRow = insertItem.run(
             invId,
             Number(it.produto_id),
             it.lote_id ? Number(it.lote_id) : null,
@@ -14600,6 +14671,10 @@ apiRouter.post('/inventarios', (req, res) => {
             qtdFis,
             dif
           );
+          createdItemIds.push({
+            item_key: buildInvItemKey(it),
+            id: Number(insRow.lastInsertRowid),
+          });
         }
       }
 
@@ -14626,6 +14701,7 @@ apiRouter.post('/inventarios', (req, res) => {
           countedKeysReplace: contadosArray,
           source: 'criar_rascunho',
           updatedCount: contadosArray.length || itensDedup.length,
+          createdClientRequestId: clientReqIdNorm || undefined,
         });
       }
       metaSnapshot = metaRes.snapshot;
@@ -14636,6 +14712,7 @@ apiRouter.post('/inventarios', (req, res) => {
         finalizado: finalizarFlag ? 1 : 0,
         server_seq: metaRes.meta.server_seq,
         saved_at: metaRes.meta.last_saved_at,
+        created_item_ids: createdItemIds,
       };
     });
 
@@ -14686,6 +14763,7 @@ apiRouter.put('/inventarios/:id', (req, res) => {
     finalizar,
     itens,
     contados_keys,
+    base_server_seq,
   } = req.body || {};
 
   const finalizarFlag = strictBoolFlag(finalizar);
@@ -14695,6 +14773,30 @@ apiRouter.put('/inventarios/:id', (req, res) => {
   let metaSnapshot: CentralMetaSnapshot | null = null;
   try {
     const out = runInTransaction(() => {
+      if (base_server_seq !== undefined && base_server_seq !== null) {
+        const metaRead = getInvDraftMetaStatus(areaSigla, invId);
+        if (metaRead.status === 'error') {
+          throw new InvHttpError(
+            500,
+            'INV_META_READ_ERROR',
+            'Falha ao consultar versão de rastreio do inventário no banco central: ' + (metaRead.error || 'erro desconhecido')
+          );
+        }
+        const currentMeta = metaRead.meta;
+        if (currentMeta && Number(base_server_seq) < Number(currentMeta.server_seq)) {
+          throw new InvHttpError(
+            409,
+            'STALE_SERVER_SEQ',
+            `Conflito de concorrência/versão: sua tela está na versão #${base_server_seq}, mas o servidor já gravou a versão #${currentMeta.server_seq}. Recarregue os dados do inventário antes de prosseguir.`,
+            {
+              server_seq: currentMeta.server_seq,
+              last_saved_at: currentMeta.last_saved_at,
+              last_saved_by_nome: currentMeta.last_saved_by_nome,
+            }
+          );
+        }
+      }
+
       let itensDedup: any[] | null = null;
       if (Array.isArray(itens)) {
         const valid = validateAndDeduplicateIncomingInvItems(itens);
@@ -14841,9 +14943,12 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
     itens_removidos,
     contados_keys,
     client_seq,
+    client_op_id,
     base_server_seq,
     source,
   } = req.body || {};
+
+  const clientOpIdNorm = client_op_id && String(client_op_id).trim() ? String(client_op_id).trim() : null;
 
   let metaSnapshot: CentralMetaSnapshot | null = null;
   try {
@@ -14859,6 +14964,32 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
       }
 
       const currentMeta = metaRead.meta;
+
+      // Replay idempotente estrito: somente se esta exata operação foi a ÚLTIMA gravada no servidor
+      // (cobre queda de rede após COMMIT antes de o cliente receber HTTP 200, sem enfraquecer o 409)
+      if (clientOpIdNorm && currentMeta && Array.isArray(currentMeta.recent_client_ops) && currentMeta.recent_client_ops.length > 0) {
+        const lastOp = currentMeta.recent_client_ops[currentMeta.recent_client_ops.length - 1];
+        if (
+          lastOp &&
+          lastOp.op_id === clientOpIdNorm &&
+          Number(lastOp.usuario_id) === Number(user.id) &&
+          Number(currentMeta.server_seq) === Number(lastOp.server_seq)
+        ) {
+          return {
+            ok: true,
+            id: invId,
+            idempotent_replay: true,
+            client_seq: client_seq ?? null,
+            client_op_id: clientOpIdNorm,
+            server_seq: lastOp.server_seq,
+            saved_at: lastOp.saved_at,
+            updated_count: lastOp.updated_count,
+            removed_count: lastOp.removed_count,
+            upserted_ids: lastOp.upserted_ids || [],
+          };
+        }
+      }
+
       if (
         base_server_seq !== undefined &&
         base_server_seq !== null &&
@@ -14929,6 +15060,7 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
       let updatedCount = 0;
       let removedCount = 0;
       const keysToRemove: string[] = [];
+      const upsertedIds: Array<{ item_key: string; id: number }> = [];
 
       // Remoção incremental explícita (respeitando id específico ou produto+lote+validade)
       if (Array.isArray(itens_removidos) && itens_removidos.length > 0) {
@@ -15043,6 +15175,7 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
             }
           }
 
+          let persistedId = 0;
           if (matchedRows.length > 1) {
             // Nunca apaga duplicidade existente no banco silenciosamente! Rejeita se divergente para revisão manual.
             const q0 = Math.max(0, round4(parseDecimal(matchedRows[0].quantidade_fisica, 0)));
@@ -15054,14 +15187,16 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
                 `Existem múltiplas linhas conflitantes para o produto #${pid} (lote ${lotNorm}). Remova a linha duplicada explícita antes de salvar.`
               );
             }
-            const keepId = Number(matchedRows[0].id);
-            updateStmt.run(lid, lotStr, valStr, qtdSis, qtdFis, dif, keepId, invId);
+            persistedId = Number(matchedRows[0].id);
+            updateStmt.run(lid, lotStr, valStr, qtdSis, qtdFis, dif, persistedId, invId);
           } else if (matchedRows.length === 1) {
-            const keepId = Number(matchedRows[0].id);
-            updateStmt.run(lid, lotStr, valStr, qtdSis, qtdFis, dif, keepId, invId);
+            persistedId = Number(matchedRows[0].id);
+            updateStmt.run(lid, lotStr, valStr, qtdSis, qtdFis, dif, persistedId, invId);
           } else {
-            insertStmt.run(invId, pid, lid, lotStr, valStr, qtdSis, qtdFis, dif);
+            const insRes = insertStmt.run(invId, pid, lid, lotStr, valStr, qtdSis, qtdFis, dif);
+            persistedId = Number(insRes.lastInsertRowid);
           }
+          upsertedIds.push({ item_key: buildInvItemKey(it), id: persistedId });
           updatedCount++;
         }
       }
@@ -15070,11 +15205,28 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
         ? itens_atualizados.filter((it: any) => it?.contado !== false).map((it: any) => buildInvItemKey(it))
         : [];
       const uncountedKeysSet = new Set<string>();
+      const existingCountedKeys = currentMeta?.counted_keys || [];
       for (const it of Array.isArray(itens_atualizados) ? itens_atualizados : []) {
         if (it && it.produto_id && it.contado === false) {
+          const pid = Number(it.produto_id);
+          const lid = it.lote_id ? Number(it.lote_id) : 0;
+          const lotNorm = normalizeLoteLabel(it.numero_lote);
+          const valNorm = normalizeValidadeStr(it.data_validade);
           const uk = buildInvItemKey(it);
           keysToRemove.push(uk);
           uncountedKeysSet.add(uk);
+          if (lid > 0) {
+            const altKey = valNorm ? `${pid}::N:${lotNorm}::V:${valNorm}` : `${pid}::N:${lotNorm}`;
+            keysToRemove.push(altKey);
+            uncountedKeysSet.add(altKey);
+          }
+          const noValKey = `${pid}::N:${lotNorm}`;
+          const valPrefix = `${pid}::N:${lotNorm}::V:`;
+          const hasOtherValVariant = existingCountedKeys.some((ck) => ck.startsWith(valPrefix) && ck !== uk);
+          if (!hasOtherValVariant) {
+            keysToRemove.push(noValKey);
+            uncountedKeysSet.add(noValKey);
+          }
         }
       }
 
@@ -15091,6 +15243,9 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
         source: source || 'auto_incremental',
         updatedCount,
         removedCount,
+        clientOpRecord: clientOpIdNorm
+          ? { op_id: clientOpIdNorm, usuario_id: Number(user.id), upserted_ids: upsertedIds }
+          : undefined,
       });
       metaSnapshot = metaRes.snapshot;
 
@@ -15098,10 +15253,12 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
         ok: true,
         id: invId,
         client_seq: client_seq ?? null,
+        client_op_id: clientOpIdNorm,
         server_seq: metaRes.meta.server_seq,
         saved_at: metaRes.meta.last_saved_at,
         updated_count: updatedCount,
         removed_count: removedCount,
+        upserted_ids: upsertedIds,
       };
     });
 
