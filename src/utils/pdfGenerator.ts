@@ -2441,5 +2441,179 @@ export async function generateDashboardBIPDF(params: {
   return finalizeJsPDF(doc, filename, titulo, mode);
 }
 
+// ============================================================================
+// 9. KARDEX INDIVIDUAL OU GERAL (PDF / IMPRESSÃO DIRETA)
+// ============================================================================
+export async function generateKardexPDF(params: {
+  kardexData?: any;
+  kardexGeralData?: any;
+  modo: 'individual' | 'geral';
+  currentUser?: Usuario | null;
+  activeUnidade?: EmpresaUnidade | null;
+  mode?: PdfOutputMode;
+}): Promise<PdfGeneratedDocument> {
+  const { kardexData, kardexGeralData, modo, currentUser, activeUnidade, mode = 'print' } = params;
+  const doc = new jsPDF({
+    orientation: 'landscape',
+    unit: 'mm',
+    format: 'a4',
+  });
+
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const titulo = modo === 'individual' ? 'Extrato de Kardex Individual por Produto' : 'Extrato de Kardex Geral por Período';
+  const areaSigla = currentUser?.area_sigla || 'ALM';
+  const protocolo = `KARDEX-${Date.now()}`;
+
+  let currentY = await drawInstitutionalHeader(doc, {
+    titulo,
+    subtitulo: `Relatório oficial de movimentações e saldo — Área: ${areaSigla}`,
+    protocolo,
+    activeUnidade,
+    currentUser,
+  });
+
+  if (modo === 'individual' && kardexData) {
+    const prod = kardexData.produto;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.text(`Produto: ${prod.codigo} - ${prod.nome} (UND: ${prod.unidade_medida})`, 12, currentY);
+    currentY += 5;
+
+    const rows = (kardexData.movimentacoes || []).map((m: any) => [
+      formatDataHoraBrasilia(m.data_movimentacao),
+      m.motivo_diverso || m.tipo,
+      m.documento_referencia || '—',
+      m.numero_lote || 'S/LOTE',
+      m.data_validade ? m.data_validade.slice(0, 10).split('-').reverse().join('/') : '—',
+      m.entrada > 0 ? `+${m.entrada}` : '—',
+      m.saida > 0 ? `-${m.saida}` : '—',
+      String(m.saldo_apos),
+      m.usuario_nome || '—',
+    ]);
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Data / Hora', 'Operação', 'Doc. Ref.', 'Lote', 'Validade', 'Entrada', 'Saída', 'Saldo Pós', 'Operador']],
+      body: rows.length > 0 ? rows : [['—', 'Nenhuma movimentação no período', '—', '—', '—', '—', '—', '—', '—']],
+      theme: 'grid',
+      margin: { left: 12, right: 12, bottom: 18 },
+      styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
+    });
+  } else if (modo === 'geral' && kardexGeralData) {
+    const rows: any[] = [];
+    (kardexGeralData.produtos || []).forEach((item: any) => {
+      const p = item.produto;
+      if (item.movimentacoes.length === 0) {
+        rows.push([p.codigo, p.nome, p.unidade_medida, item.saldo_inicial, item.total_entradas, item.total_saidas, item.saldo_final, 'Sem movimentações', '—', '—', '—']);
+      } else {
+        item.movimentacoes.forEach((m: any) => {
+          rows.push([
+            p.codigo,
+            p.nome,
+            p.unidade_medida,
+            item.saldo_inicial,
+            formatDataHoraBrasilia(m.data_movimentacao),
+            m.motivo_diverso || m.tipo,
+            m.documento_referencia || '—',
+            m.numero_lote || 'S/LOTE',
+            m.entrada > 0 ? `+${m.entrada}` : `-${m.saida}`,
+            String(m.saldo_apos),
+            m.usuario_nome || '—',
+          ]);
+        });
+      }
+    });
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Cód.', 'Produto', 'UND', 'Ini.', 'Data / Hora', 'Operação', 'Doc.', 'Lote', 'Qtd', 'Saldo', 'Operador']],
+      body: rows.length > 0 ? rows : [['—', 'Nenhum produto movimentado no período', '—', '—', '—', '—', '—', '—', '—', '—', '—']],
+      theme: 'grid',
+      margin: { left: 12, right: 12, bottom: 18 },
+      styles: { fontSize: 7, cellPadding: 1.8, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
+    });
+  }
+
+  drawInstitutionalFooters(doc, protocolo);
+  const filename = `kardex_${modo}_${Date.now()}.pdf`;
+  return finalizeJsPDF(doc, filename, titulo, mode);
+}
+
+// ============================================================================
+// 10. RELATÓRIO DE INVENTÁRIO DO ESTOQUE (PDF)
+// ============================================================================
+export async function generateInventarioRelatorioPDF(params: {
+  inventario: any;
+  itens: any[];
+  currentUser?: Usuario | null;
+  activeUnidade?: EmpresaUnidade | null;
+  mode?: PdfOutputMode;
+}): Promise<PdfGeneratedDocument> {
+  const { inventario, itens = [], currentUser, activeUnidade, mode = 'print' } = params;
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4',
+  });
+
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const titulo = `Relatório de Inventário do Estoque — ${inventario.codigo}`;
+  const protocolo = inventario.codigo;
+
+  let currentY = await drawInstitutionalHeader(doc, {
+    titulo,
+    subtitulo: `Centro de Custo: ${inventario.centro_custo_codigo || ''} - ${inventario.centro_custo_nome || ''}`,
+    protocolo,
+    activeUnidade,
+    currentUser,
+  });
+
+  autoTable(doc, {
+    startY: currentY,
+    body: [
+      ['Código do Inventário:', inventario.codigo, 'Data / Hora:', `${inventario.data} ${inventario.hora || ''}`],
+      ['Centro de Custo:', `${inventario.centro_custo_codigo || ''} - ${inventario.centro_custo_nome || ''}`, 'Situação:', inventario.finalizado === 1 ? 'FINALIZADO' : 'RASCUNHO EM ABERTO'],
+      ['Responsável:', inventario.usuario_nome || currentUser?.nome || '—', 'Total de Itens:', String(itens.length)],
+      ['Observações:', { content: inventario.observacao || '—', colSpan: 3 }],
+    ],
+    theme: 'grid',
+    margin: { left: 12, right: 12 },
+    styles: { fontSize: 8, cellPadding: 2.5, textColor: [30, 41, 59] },
+    columnStyles: { 0: { fontStyle: 'bold', fillColor: [248, 250, 252], cellWidth: 38 }, 2: { fontStyle: 'bold', fillColor: [248, 250, 252], cellWidth: 30 } },
+  });
+
+  currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 6;
+
+  const rows = itens.map((it: any) => {
+    const dif = Number(it.quantidade_fisica || 0) - Number(it.quantidade_sistema || 0);
+    return [
+      it.produto_codigo || '—',
+      it.produto_nome || '—',
+      it.numero_lote || 'S/LOTE',
+      it.data_validade ? it.data_validade.slice(0, 10).split('-').reverse().join('/') : '—',
+      String(it.quantidade_sistema || 0),
+      String(it.quantidade_fisica || 0),
+      dif > 0 ? `+${dif}` : String(dif),
+    ];
+  });
+
+  autoTable(doc, {
+    startY: currentY,
+    head: [['Código', 'Produto', 'Lote', 'Validade', 'Qtd Sistema', 'Qtd Física', 'Diferença']],
+    body: rows.length > 0 ? rows : [['—', 'Nenhum item no inventário', '—', '—', '0', '0', '0']],
+    theme: 'grid',
+    margin: { left: 12, right: 12, bottom: 18 },
+    styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
+    headStyles: { fillColor: [13, 148, 136], textColor: [255, 255, 255], fontStyle: 'bold' },
+  });
+
+  drawInstitutionalFooters(doc, protocolo);
+  const filename = `inventario_${inventario.codigo.toLowerCase()}_${Date.now()}.pdf`;
+  return finalizeJsPDF(doc, filename, titulo, mode);
+}
+
+
 
 

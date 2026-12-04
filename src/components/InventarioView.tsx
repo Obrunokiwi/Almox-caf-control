@@ -40,6 +40,7 @@ import { useToast } from '../context/ToastContext.tsx';
 import { CentroCustoAlertBanner } from './CentroCustoAlertBanner.tsx';
 import { SearchableSelect, type SearchableOption } from './SearchableSelect.tsx';
 import { round4, parseDecimal } from '../utils/numberUtils.ts';
+import { generateInventarioRelatorioPDF } from '../utils/pdfGenerator.ts';
 
 interface InventarioViewProps {
   currentUser: Usuario;
@@ -61,6 +62,16 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   onNavigate,
 }) => {
   const { toast } = useToast();
+
+  // Helper para headers autenticados com token e sigla da área ativa
+  const getAuthHeaders = useCallback(() => {
+    const token = sessionStorage.getItem('multi_almox_token') || localStorage.getItem('multi_almox_token') || localStorage.getItem('token') || `user:${currentUser?.id || 1}`;
+    const areaSigla = sessionStorage.getItem('multi_almox_area_sigla') || localStorage.getItem('multi_almox_area_sigla') || currentUser?.area_sigla || 'ALM';
+    return {
+      'Authorization': token.startsWith('user:') ? token : `Bearer ${token}`,
+      'X-Area-Sigla': areaSigla,
+    };
+  }, [currentUser?.id, currentUser?.area_sigla]);
 
   // Modo da tela: 'consulta' (lista) | 'cadastro' (formulário de contagem)
   const [viewMode, setViewMode] = useState<'consulta' | 'cadastro'>('consulta');
@@ -107,8 +118,12 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   // =========================================================================
   // 2. ESTADOS DA TELA DE CADASTRO / EDIÇÃO
   // =========================================================================
-  const [activeTab, setActiveTab] = useState<'dados_principais' | 'itens'>('dados_principais');
+  const [activeTab, setActiveTab] = useState<'dados_principais' | 'itens' | 'auditoria'>('dados_principais');
   const [editingInvId, setEditingInvId] = useState<number | null>(null);
+
+  // Estados de Salvamento Automático e Indicadores
+  const [saveStatus, setSaveStatus] = useState<'salvo' | 'salvando' | 'pendente' | 'erro'>('salvo');
+  const [lastSavedTime, setLastSavedTime] = useState<string>('');
 
   // Campos do Cabeçalho
   const [formCodigo, setFormCodigo] = useState('');
@@ -134,6 +149,60 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   // Chave estável única por item na contagem
   const getItemKey = (it: ItemInventario) =>
     `${it.produto_id}-${it.lote_id || 'sem_lote'}-${it.numero_lote || ''}`;
+
+  // Auto-save com debounce (1.5s) e rascunho em localStorage para inventários em aberto
+  useEffect(() => {
+    if (viewMode !== 'cadastro' || !editingInvId || formFinalizado === 1) return;
+
+    setSaveStatus('pendente');
+    const timer = setTimeout(async () => {
+      try {
+        setSaveStatus('salvando');
+        const payload = {
+          codigo: formCodigo,
+          data: formData,
+          hora: formHora,
+          empresa_id: formEmpresaId,
+          centro_custo_id: Number(formCentroCustoId || 0),
+          zera_por_lote: formZeraPorLote ? 1 : 0,
+          zera_nao_listados: formZeraNaoListados ? 1 : 0,
+          observacao: formObservacao,
+          finalizar: false,
+          itens: formItens.map((it) => ({
+            produto_id: it.produto_id,
+            lote_id: it.lote_id || null,
+            numero_lote: it.numero_lote || null,
+            data_validade: it.data_validade || null,
+            quantidade_sistema: it.quantidade_sistema,
+            quantidade_fisica: it.quantidade_fisica,
+            diferenca: it.quantidade_fisica - it.quantidade_sistema,
+          })),
+        };
+
+        localStorage.setItem(`inventario_draft_${editingInvId}`, JSON.stringify(payload));
+
+        const res = await fetch(`/api/inventarios/${editingInvId}`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            ...getAuthHeaders(),
+          },
+          body: JSON.stringify(payload),
+        });
+
+        if (res.ok) {
+          setSaveStatus('salvo');
+          setLastSavedTime(new Date().toLocaleTimeString('pt-BR'));
+        } else {
+          setSaveStatus('erro');
+        }
+      } catch {
+        setSaveStatus('erro');
+      }
+    }, 1500);
+
+    return () => clearTimeout(timer);
+  }, [formItens, formCentroCustoId, formObservacao, formZeraPorLote, formZeraNaoListados, editingInvId, formFinalizado, viewMode, formCodigo, formData, formHora, formEmpresaId, getAuthHeaders]);
 
   // Carrega lista oficial de grupos de produtos para filtragem no inventário
   useEffect(() => {
@@ -163,15 +232,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const [isConfirmFecharModalOpen, setIsConfirmFecharModalOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
-  // Helper para headers autenticados com token e sigla da área ativa
-  const getAuthHeaders = useCallback(() => {
-    const token = sessionStorage.getItem('multi_almox_token') || localStorage.getItem('multi_almox_token') || localStorage.getItem('token') || `user:${currentUser?.id || 1}`;
-    const areaSigla = sessionStorage.getItem('multi_almox_area_sigla') || localStorage.getItem('multi_almox_area_sigla') || currentUser?.area_sigla || 'ALM';
-    return {
-      'Authorization': token.startsWith('user:') ? token : `Bearer ${token}`,
-      'X-Area-Sigla': areaSigla,
-    };
-  }, [currentUser?.id, currentUser?.area_sigla]);
+
 
   // Carrega listagem de inventários do servidor
   const carregarInventarios = useCallback(async () => {
@@ -1098,6 +1159,19 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               {formItens.length}
             </span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('auditoria')}
+            className={`px-5 py-2.5 text-xs font-bold uppercase tracking-wider border-b-2 transition-all cursor-pointer flex items-center gap-2 ${
+              activeTab === 'auditoria'
+                ? 'border-teal-600 text-teal-700 bg-white rounded-t shadow-sm'
+                : 'border-transparent text-slate-500 hover:text-slate-700'
+            }`}
+          >
+            <Clock className="w-4 h-4" />
+            <span>3. Histórico, Movimentações e Auditoria</span>
+          </button>
         </div>
 
         <div className="p-6 space-y-6">
@@ -1304,6 +1378,54 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                   <span>IR PARA GRADE DE ITENS</span>
                   <ChevronRight className="w-4 h-4" />
                 </button>
+              </div>
+            </div>
+          )}
+
+          {/* =================================================================
+              ABA 3: HISTÓRICO, MOVIMENTAÇÕES E AUDITORIA
+             ================================================================= */}
+          {activeTab === 'auditoria' && (
+            <div className="space-y-6">
+              <div className="p-5 bg-slate-50 rounded-xl border border-slate-200 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-slate-800 uppercase tracking-wide">
+                    Log de Auditoria, Rastreabilidade e Salvamento Automático
+                  </h3>
+                  <span className="px-2.5 py-1 bg-teal-100 text-teal-800 font-bold text-xs rounded-full">
+                    {saveStatus === 'salvo' ? '✓ Sincronizado e Salvo' : saveStatus === 'salvando' ? '🔄 Salvando alterações...' : saveStatus === 'pendente' ? '⏳ Alterações pendentes' : '⚠️ Erro ao salvar'}
+                  </span>
+                </div>
+
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  O módulo de inventário possui sistema de salvamento automático com debounce de 1.5s e backup local persistente. Todas as contagens, ajustes de lotes e fechamentos são auditados com identificador de operador, carimbo temporal em horário oficial e rastreabilidade por Centro de Custo.
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
+                  <div className="p-4 bg-white rounded-xl border border-slate-200 shadow-2xs space-y-1">
+                    <span className="block text-[10px] font-bold text-slate-400 uppercase">Último Salvamento Automático</span>
+                    <span className="font-bold text-sm text-emerald-700 block">
+                      {lastSavedTime ? `Hoje às ${lastSavedTime}` : 'Sincronizado'}
+                    </span>
+                    <span className="text-[10px] text-slate-500">Backup ativo no LocalStorage</span>
+                  </div>
+
+                  <div className="p-4 bg-white rounded-xl border border-slate-200 shadow-2xs space-y-1">
+                    <span className="block text-[10px] font-bold text-slate-400 uppercase">Operador Responsável</span>
+                    <span className="font-bold text-sm text-slate-800 block">
+                      {currentUser?.nome || 'Operador'} (@{currentUser?.login || 'admin'})
+                    </span>
+                    <span className="text-[10px] text-slate-500">Perfil: {(currentUser?.perfil || 'almoxarife').toUpperCase()}</span>
+                  </div>
+
+                  <div className="p-4 bg-white rounded-xl border border-slate-200 shadow-2xs space-y-1">
+                    <span className="block text-[10px] font-bold text-slate-400 uppercase">Status do Inventário</span>
+                    <span className={`font-bold text-sm block ${formFinalizado === 1 ? 'text-emerald-700' : 'text-amber-700'}`}>
+                      {formFinalizado === 1 ? 'Concluído e Fechado' : 'Rascunho em Edição Ativa'}
+                    </span>
+                    <span className="text-[10px] text-slate-500">Total de itens: {formItens.length}</span>
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -1561,44 +1683,78 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               <span>VOLTAR</span>
             </button>
 
-            {/* Lado Direito: LIMPAR, SALVAR, SALVAR E FECHAR */}
-            {formFinalizado === 0 && (
-              <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto justify-end">
-                {/* Botão LIMPAR (azul/ciano com ícone de vassoura/limpeza) */}
-                <button
-                  type="button"
-                  onClick={handleLimparContagens}
-                  disabled={isSaving}
-                  title="Restaura as contagens digitadas para os valores do sistema"
-                  className="bg-cyan-600 hover:bg-cyan-700 active:bg-cyan-800 text-white font-medium px-4 py-2.5 rounded text-xs flex items-center gap-1.5 transition-all shadow uppercase tracking-wider cursor-pointer disabled:opacity-50"
-                >
-                  <Brush className="w-4 h-4" />
-                  <span>LIMPAR</span>
-                </button>
+            {/* Lado Direito: GERAR PDF, LIMPAR, SALVAR, SALVAR E FECHAR */}
+            <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto justify-end">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await generateInventarioRelatorioPDF({
+                      inventario: {
+                        codigo: formCodigo,
+                        data: formData,
+                        hora: formHora,
+                        centro_custo_id: formCentroCustoId,
+                        centro_custo_nome: centrosCusto.find(cc => cc.id === Number(formCentroCustoId))?.nome,
+                        centro_custo_codigo: centrosCusto.find(cc => cc.id === Number(formCentroCustoId))?.codigo,
+                        observacao: formObservacao,
+                        finalizado: formFinalizado,
+                        usuario_nome: currentUser?.nome,
+                      },
+                      itens: formItens,
+                      currentUser,
+                      activeUnidade,
+                      mode: 'download',
+                    });
+                    toast.success('PDF Gerado', 'Relatório oficial do inventário baixado com sucesso.');
+                  } catch (err: any) {
+                    toast.error('Erro', 'Falha ao gerar relatório em PDF.');
+                  }
+                }}
+                className="bg-rose-600 hover:bg-rose-700 text-white font-medium px-4 py-2.5 rounded text-xs flex items-center gap-1.5 transition-all shadow uppercase tracking-wider cursor-pointer"
+              >
+                <FileText className="w-4 h-4" />
+                <span>GERAR PDF</span>
+              </button>
 
-                {/* Botão SALVAR (verde para salvar rascunho sem fechar o inventário) */}
-                <button
-                  type="button"
-                  onClick={() => handleSalvarInventario(false)}
-                  disabled={isSaving}
-                  className="bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-medium px-5 py-2.5 rounded text-xs flex items-center gap-1.5 transition-all shadow uppercase tracking-wider cursor-pointer disabled:opacity-50"
-                >
-                  <Save className="w-4 h-4" />
-                  <span>{isSaving ? 'SALVANDO...' : 'SALVAR'}</span>
-                </button>
+              {formFinalizado === 0 && (
+                <>
+                  {/* Botão LIMPAR (azul/ciano com ícone de vassoura/limpeza) */}
+                  <button
+                    type="button"
+                    onClick={handleLimparContagens}
+                    disabled={isSaving}
+                    title="Restaura as contagens digitadas para os valores do sistema"
+                    className="bg-cyan-600 hover:bg-cyan-700 active:bg-cyan-800 text-white font-medium px-4 py-2.5 rounded text-xs flex items-center gap-1.5 transition-all shadow uppercase tracking-wider cursor-pointer disabled:opacity-50"
+                  >
+                    <Brush className="w-4 h-4" />
+                    <span>LIMPAR</span>
+                  </button>
 
-                {/* Botão SALVAR E FECHAR (verde escuro para concluir o inventário e aplicar os ajustes no estoque) */}
-                <button
-                  type="button"
-                  onClick={() => setIsConfirmFecharModalOpen(true)}
-                  disabled={isSaving}
-                  className="bg-emerald-900 hover:bg-emerald-950 active:bg-black text-white font-bold px-5 py-2.5 rounded text-xs flex items-center gap-1.5 transition-all shadow-md uppercase tracking-wider cursor-pointer disabled:opacity-50"
-                >
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  <span>SALVAR E FECHAR</span>
-                </button>
-              </div>
-            )}
+                  {/* Botão SALVAR (verde para salvar rascunho sem fechar o inventário) */}
+                  <button
+                    type="button"
+                    onClick={() => handleSalvarInventario(false)}
+                    disabled={isSaving}
+                    className="bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-medium px-5 py-2.5 rounded text-xs flex items-center gap-1.5 transition-all shadow uppercase tracking-wider cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>{isSaving ? 'SALVANDO...' : 'SALVAR'}</span>
+                  </button>
+
+                  {/* Botão SALVAR E FECHAR (verde escuro para concluir o inventário e aplicar os ajustes no estoque) */}
+                  <button
+                    type="button"
+                    onClick={() => setIsConfirmFecharModalOpen(true)}
+                    disabled={isSaving}
+                    className="bg-emerald-900 hover:bg-emerald-950 active:bg-black text-white font-bold px-5 py-2.5 rounded text-xs flex items-center gap-1.5 transition-all shadow-md uppercase tracking-wider cursor-pointer disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                    <span>SALVAR E FECHAR</span>
+                  </button>
+                </>
+              )}
+            </div>
           </div>
         </div>
       </div>

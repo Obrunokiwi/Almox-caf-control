@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { Usuario, Produto } from '../types/index.ts';
 import { AutocompleteSelect, type AutocompleteOption } from './AutocompleteSelect.tsx';
+import { generateKardexPDF } from '../utils/pdfGenerator.ts';
 
 interface KardexViewProps {
   produtos: Produto[];
@@ -257,8 +258,18 @@ export const KardexView: React.FC<KardexViewProps> = ({
     }
   };
 
-  const handlePrint = () => {
-    window.print();
+  const handleExportPDF = async (mode: 'download' | 'print') => {
+    try {
+      await generateKardexPDF({
+        kardexData,
+        kardexGeralData,
+        modo: modoConsulta,
+        currentUser,
+        mode,
+      });
+    } catch (err: any) {
+      console.error('Erro ao gerar PDF do Kardex:', err);
+    }
   };
 
   const activeProd = kardexData?.produto || produtos.find((p) => p.id === selectedProdutoId);
@@ -314,13 +325,24 @@ export const KardexView: React.FC<KardexViewProps> = ({
 
           <button
             type="button"
-            onClick={handlePrint}
+            onClick={() => handleExportPDF('download')}
+            disabled={modoConsulta === 'individual' ? !kardexData : !kardexGeralData}
+            className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-xs rounded-xl transition-colors shadow-2xs flex items-center gap-1.5 cursor-pointer"
+            title="Baixar relatório oficial do Kardex em PDF"
+          >
+            <FileText className="w-4 h-4" />
+            <span>Baixar PDF</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleExportPDF('print')}
             disabled={modoConsulta === 'individual' ? !kardexData : !kardexGeralData}
             className="px-3.5 py-2 bg-[#00237D] hover:bg-[#001858] disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-xs rounded-xl transition-colors shadow-2xs flex items-center gap-1.5 cursor-pointer"
-            title="Imprimir relatório analítico do Kardex"
+            title="Imprimir relatório analítico do Kardex em PDF"
           >
             <Printer className="w-4 h-4" />
-            <span>Imprimir</span>
+            <span>Imprimir PDF</span>
           </button>
         </div>
       </div>
