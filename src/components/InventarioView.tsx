@@ -109,21 +109,49 @@ function normalizeLoteStr(raw: unknown): string {
   return up;
 }
 
-function getCanonicalItemKey(it: { produto_id: number; lote_id?: number | null; numero_lote?: string | null }): string {
+function normalizeValidadeStr(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  return s.slice(0, 10);
+}
+
+function getCanonicalItemKey(it: {
+  produto_id: number;
+  lote_id?: number | null;
+  numero_lote?: string | null;
+  data_validade?: string | null;
+}): string {
   const pid = Number(it.produto_id);
   if (it.lote_id && Number(it.lote_id) > 0) {
     return `${pid}::L:${Number(it.lote_id)}`;
   }
-  return `${pid}::N:${normalizeLoteStr(it.numero_lote)}`;
+  const lotNorm = normalizeLoteStr(it.numero_lote);
+  const valNorm = normalizeValidadeStr(it.data_validade);
+  if (valNorm) {
+    return `${pid}::N:${lotNorm}::V:${valNorm}`;
+  }
+  return `${pid}::N:${lotNorm}`;
 }
 
-function getAllCandidateKeys(it: { produto_id: number; lote_id?: number | null; numero_lote?: string | null }): string[] {
+function getAllCandidateKeys(it: {
+  produto_id: number;
+  lote_id?: number | null;
+  numero_lote?: string | null;
+  data_validade?: string | null;
+}): string[] {
   const pid = Number(it.produto_id);
-  const norm = `${pid}::N:${normalizeLoteStr(it.numero_lote)}`;
+  const lotNorm = normalizeLoteStr(it.numero_lote);
+  const valNorm = normalizeValidadeStr(it.data_validade);
+  const keys: string[] = [];
   if (it.lote_id && Number(it.lote_id) > 0) {
-    return [`${pid}::L:${Number(it.lote_id)}`, norm];
+    keys.push(`${pid}::L:${Number(it.lote_id)}`);
   }
-  return [norm];
+  if (valNorm) {
+    keys.push(`${pid}::N:${lotNorm}::V:${valNorm}`);
+  } else {
+    keys.push(`${pid}::N:${lotNorm}`);
+  }
+  return keys;
 }
 
 export const InventarioView: React.FC<InventarioViewProps> = ({
@@ -139,9 +167,9 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
   const areaSigla = useMemo(
     () =>
+      currentUser?.area_sigla ||
       sessionStorage.getItem('multi_almox_area_sigla') ||
       localStorage.getItem('multi_almox_area_sigla') ||
-      currentUser?.area_sigla ||
       'ALM',
     [currentUser?.area_sigla]
   );
@@ -152,16 +180,11 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       localStorage.getItem('multi_almox_token') ||
       localStorage.getItem('token') ||
       `user:${currentUser?.id || 1}`;
-    const sig =
-      sessionStorage.getItem('multi_almox_area_sigla') ||
-      localStorage.getItem('multi_almox_area_sigla') ||
-      currentUser?.area_sigla ||
-      'ALM';
     return {
       Authorization: token.startsWith('user:') ? token : `Bearer ${token}`,
-      'X-Area-Sigla': sig,
+      'X-Area-Sigla': areaSigla,
     };
-  }, [currentUser?.id, currentUser?.area_sigla]);
+  }, [currentUser?.id, areaSigla]);
 
   const [viewMode, setViewMode] = useState<'consulta' | 'cadastro'>('consulta');
   const [formMode, setFormMode] = useState<'create' | 'edit' | 'view'>('create');
@@ -208,6 +231,8 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const [pendingDirtyCount, setPendingDirtyCount] = useState<number>(0);
   const [isOnline, setIsOnline] = useState<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [rastreioContagemDisponivel, setRastreioContagemDisponivel] = useState<boolean>(true);
+  const [historicoIncompleto, setHistoricoIncompleto] = useState<boolean>(false);
+  const [conflitosDuplicidade, setConflitosDuplicidade] = useState<any[]>([]);
   const [localRecoveryOffer, setLocalRecoveryOffer] = useState<any | null>(null);
 
   // Cabeçalho
@@ -266,15 +291,18 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const [isConfirmFecharModalOpen, setIsConfirmFecharModalOpen] = useState(false);
   const [resumoFechamentoData, setResumoFechamentoData] = useState<any | null>(null);
   const [loadingResumoFechamento, setLoadingResumoFechamento] = useState(false);
+  const [confirmarZeramentoCheck, setConfirmarZeramentoCheck] = useState(false);
+  const [confirmarLegadoSemRastreioCheck, setConfirmarLegadoSemRastreioCheck] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
   // Refs críticos para salvamento incremental serializado e proteção contra corrida/hidratação
   const isHydratingRef = useRef<boolean>(false);
   const dirtyItemsMapRef = useRef<Map<string, ItemInventario>>(new Map());
-  const removedItemsRef = useRef<Array<{ id?: number; produto_id: number; lote_id?: number | null; numero_lote?: string | null }>>([]);
+  const removedItemsRef = useRef<Array<{ id?: number; produto_id: number; lote_id?: number | null; numero_lote?: string | null; data_validade?: string | null }>>([]);
   const dirtyHeaderRef = useRef<boolean>(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const isWorkerRunningRef = useRef<boolean>(false);
+  const activeFlushPromiseRef = useRef<Promise<boolean> | null>(null);
+  const lastFlushErrorRef = useRef<string | null>(null);
   const pendingResyncRef = useRef<boolean>(false);
   const clientSeqRef = useRef<number>(0);
   const serverSeqRef = useRef<number>(0);
@@ -282,6 +310,25 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const formItensRef = useRef<ItemInventario[]>([]);
   const editingInvIdRef = useRef<number | null>(null);
   const headerSnapshotRef = useRef<any>({});
+  const prevAreaSiglaRef = useRef<string>(areaSigla);
+
+  useEffect(() => {
+    if (prevAreaSiglaRef.current !== areaSigla) {
+      prevAreaSiglaRef.current = areaSigla;
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+      dirtyItemsMapRef.current.clear();
+      removedItemsRef.current = [];
+      dirtyHeaderRef.current = false;
+      setPendingDirtyCount(0);
+      setEditingInvId(null);
+      editingInvIdRef.current = null;
+      setViewMode('consulta');
+      setIsConfirmFecharModalOpen(false);
+      setAuditoriaData(null);
+      setConciliacaoData(null);
+      setCurrentPage(1);
+    }
+  }, [areaSigla]);
 
   useEffect(() => {
     formItensRef.current = formItens;
@@ -359,206 +406,307 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       if ((it as any).contado === true) return true;
       if ((it as any).contado === false) return false;
       if (!rastreioContagemDisponivel) {
-        const dif = Number(it.quantidade_fisica || 0) - Number(it.quantidade_sistema || 0);
-        if (Math.abs(dif) > 1e-6) return true;
-        return null; // Legado sem rastreio de conformidade individual -> Não comprovada
+        return null; // Legado sem rastreio granular comprovado -> sempre "Não comprovada" até conferência explícita
       }
       return false;
     },
     [countedKeys, rastreioContagemDisponivel]
   );
 
-  // Worker serializado de salvamento incremental (garante ordem estrita e zero perda em 5.000+ itens)
+  // Worker serializado de salvamento incremental (garante ordem estrita, await real da fila em andamento e zero perda em 5.000+ itens)
   const flushPendingChanges = useCallback(
     async (source: 'auto_incremental' | 'blur' | 'manual' | 'fechar' = 'auto_incremental'): Promise<boolean> => {
       if (formFinalizado === 1 || viewMode !== 'cadastro') return true;
       if (isHydratingRef.current) return true;
 
-      if (isWorkerRunningRef.current) {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+
+      if (activeFlushPromiseRef.current) {
         pendingResyncRef.current = true;
-        return true;
+        const prevOk = await activeFlushPromiseRef.current;
+        if (
+          dirtyItemsMapRef.current.size === 0 &&
+          removedItemsRef.current.length === 0 &&
+          !dirtyHeaderRef.current
+        ) {
+          return prevOk;
+        }
+        if (!prevOk && source === 'auto_incremental') {
+          return false;
+        }
       }
 
-      const dirtyEntries = Array.from(dirtyItemsMapRef.current.entries());
-      const removedList = [...removedItemsRef.current];
-      const headerDirty = dirtyHeaderRef.current;
+      const executeCycle = async (): Promise<boolean> => {
+        const dirtyEntries = Array.from(dirtyItemsMapRef.current.entries());
+        const removedList = [...removedItemsRef.current];
+        const headerDirty = dirtyHeaderRef.current;
 
-      if (dirtyEntries.length === 0 && removedList.length === 0 && !headerDirty) {
-        setPendingDirtyCount(0);
-        return true;
-      }
-
-      const hdr = headerSnapshotRef.current;
-      if (!hdr.centro_custo_id) {
-        setSaveStatus('pendente');
-        setSaveErrorDetail('Selecione o Centro de Custo para sincronizar no servidor (backup local ativo).');
-        persistLocalDraft(editingInvIdRef.current);
-        return false;
-      }
-
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        setIsOnline(false);
-        setSaveStatus('offline');
-        setSaveErrorDetail('Sem conexão de rede — alterações mantidas na fila local.');
-        persistLocalDraft(editingInvIdRef.current);
-        return false;
-      }
-
-      isWorkerRunningRef.current = true;
-      setSaveStatus('salvando');
-      setSaveErrorDetail(null);
-
-      try {
-        let currentInvId = editingInvIdRef.current;
-        const currentCountedArr = Array.from(countedKeysRef.current);
-        clientSeqRef.current += 1;
-        const thisClientSeq = clientSeqRef.current;
-
-        if (!currentInvId) {
-          // Primeira gravação no servidor: cria rascunho completo via POST e limpa fila inicial
-          const fullPayload = {
-            ...hdr,
-            centro_custo_id: Number(hdr.centro_custo_id),
-            finalizar: false,
-            contados_keys: currentCountedArr,
-            itens: formItensRef.current.map((it) => ({
-              produto_id: it.produto_id,
-              lote_id: it.lote_id || null,
-              numero_lote: it.numero_lote || null,
-              data_validade: it.data_validade || null,
-              quantidade_sistema: it.quantidade_sistema,
-              quantidade_fisica: it.quantidade_fisica,
-              diferenca: round4(it.quantidade_fisica - it.quantidade_sistema),
-            })),
-          };
-
-          const res = await fetch('/api/inventarios', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-            body: JSON.stringify(fullPayload),
-          });
-
-          const data = await res.json().catch(() => ({}));
-          if (res.status === 401) {
-            setSaveStatus('erro');
-            setSaveErrorDetail('Sessão expirada (401). Seu rascunho permanece seguro no armazenamento local.');
-            persistLocalDraft(null);
-            return false;
-          }
-          if (!res.ok || !data.id) {
-            setSaveStatus('erro');
-            setSaveErrorDetail(data.error || 'Falha ao criar rascunho no servidor.');
-            persistLocalDraft(null);
-            return false;
-          }
-
-          clearLocalDraft(null);
-          currentInvId = Number(data.id);
-          editingInvIdRef.current = currentInvId;
-          setEditingInvId(currentInvId);
-          setFormMode('edit');
-
-          for (const [k] of dirtyEntries) {
-            const currentRefItem = dirtyItemsMapRef.current.get(k);
-            const sentItem = dirtyEntries.find(([ek]) => ek === k)?.[1];
-            if (currentRefItem && sentItem && currentRefItem.quantidade_fisica === sentItem.quantidade_fisica) {
-              dirtyItemsMapRef.current.delete(k);
-            }
-          }
-          removedItemsRef.current = removedItemsRef.current.slice(removedList.length);
-          if (headerDirty) dirtyHeaderRef.current = false;
-
-          const newSeq = Number(data.server_seq || 1);
-          serverSeqRef.current = newSeq;
-          setServerSeq(newSeq);
-          setLastSavedTime(new Date().toLocaleTimeString('pt-BR'));
-        } else {
-          // Salvamento incremental ultra-rápido: envia SOMENTE itens modificados e removidos
-          const patchPayload = {
-            cabecalho: headerDirty ? {
-              data: hdr.data,
-              hora: hdr.hora,
-              centro_custo_id: Number(hdr.centro_custo_id),
-              zera_por_lote: hdr.zera_por_lote,
-              zera_nao_listados: hdr.zera_nao_listados,
-              observacao: hdr.observacao,
-            } : undefined,
-            itens_atualizados: dirtyEntries.map(([k, it]) => ({
-              id: it.id || undefined,
-              produto_id: it.produto_id,
-              lote_id: it.lote_id || null,
-              numero_lote: it.numero_lote || null,
-              data_validade: it.data_validade || null,
-              quantidade_sistema: it.quantidade_sistema,
-              quantidade_fisica: it.quantidade_fisica,
-              contado: countedKeysRef.current.has(k) || getAllCandidateKeys(it).some((ck) => countedKeysRef.current.has(ck)),
-            })),
-            itens_removidos: removedList,
-            contados_keys: currentCountedArr,
-            client_seq: thisClientSeq,
-            base_server_seq: serverSeqRef.current,
-            source,
-          };
-
-          const res = await fetch(`/api/inventarios/${currentInvId}/itens`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-            body: JSON.stringify(patchPayload),
-          });
-
-          const data = await res.json().catch(() => ({}));
-          if (res.status === 401) {
-            setSaveStatus('erro');
-            setSaveErrorDetail('Sessão expirada (401). Seu rascunho permanece seguro no armazenamento local.');
-            persistLocalDraft(currentInvId);
-            return false;
-          }
-          if (!res.ok) {
-            setSaveStatus('erro');
-            setSaveErrorDetail(data.error || 'Erro ao sincronizar itens com o servidor.');
-            persistLocalDraft(currentInvId);
-            return false;
-          }
-
-          for (const [k, sentItem] of dirtyEntries) {
-            const latestItem = dirtyItemsMapRef.current.get(k);
-            if (latestItem && latestItem.quantidade_fisica === sentItem.quantidade_fisica && latestItem.numero_lote === sentItem.numero_lote) {
-              dirtyItemsMapRef.current.delete(k);
-            }
-          }
-          removedItemsRef.current = removedItemsRef.current.slice(removedList.length);
-          if (headerDirty) dirtyHeaderRef.current = false;
-
-          const newSeq = Number(data.server_seq || serverSeqRef.current + 1);
-          serverSeqRef.current = newSeq;
-          setServerSeq(newSeq);
-          setLastSavedTime(new Date().toLocaleTimeString('pt-BR'));
+        if (dirtyEntries.length === 0 && removedList.length === 0 && !headerDirty) {
+          setPendingDirtyCount(0);
+          lastFlushErrorRef.current = null;
+          return true;
         }
 
-        const remaining = dirtyItemsMapRef.current.size + removedItemsRef.current.length;
-        setPendingDirtyCount(remaining);
-
-        if (remaining === 0 && !dirtyHeaderRef.current) {
-          setSaveStatus('salvo');
-          clearLocalDraft(currentInvId);
-        } else {
+        const hdr = headerSnapshotRef.current;
+        if (!hdr.centro_custo_id) {
+          const msg = 'Selecione o Centro de Custo para sincronizar no servidor (backup local ativo).';
           setSaveStatus('pendente');
-          persistLocalDraft(currentInvId);
+          setSaveErrorDetail(msg);
+          lastFlushErrorRef.current = msg;
+          persistLocalDraft(editingInvIdRef.current);
+          return false;
         }
 
-        return true;
-      } catch (err: any) {
-        setSaveStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'erro');
-        setSaveErrorDetail(err?.message || 'Falha de comunicação ao salvar alterações.');
-        persistLocalDraft(editingInvIdRef.current);
-        return false;
-      } finally {
-        isWorkerRunningRef.current = false;
-        if (pendingResyncRef.current) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          const msg = 'Sem conexão de rede — alterações mantidas na fila local.';
+          setIsOnline(false);
+          setSaveStatus('offline');
+          setSaveErrorDetail(msg);
+          lastFlushErrorRef.current = msg;
+          persistLocalDraft(editingInvIdRef.current);
+          return false;
+        }
+
+        setSaveStatus('salvando');
+        setSaveErrorDetail(null);
+        lastFlushErrorRef.current = null;
+
+        try {
+          let currentInvId = editingInvIdRef.current;
+          const currentCountedArr = Array.from(countedKeysRef.current);
+          clientSeqRef.current += 1;
+          const thisClientSeq = clientSeqRef.current;
+
+          if (!currentInvId) {
+            // Primeira gravação no servidor: cria rascunho completo via POST e limpa fila inicial
+            const fullPayload = {
+              ...hdr,
+              centro_custo_id: Number(hdr.centro_custo_id),
+              finalizar: false,
+              contados_keys: currentCountedArr,
+              itens: formItensRef.current.map((it) => ({
+                produto_id: it.produto_id,
+                lote_id: it.lote_id || null,
+                numero_lote: it.numero_lote || null,
+                data_validade: it.data_validade || null,
+                quantidade_sistema: it.quantidade_sistema,
+                quantidade_fisica: it.quantidade_fisica,
+                diferenca: round4(it.quantidade_fisica - it.quantidade_sistema),
+                contado: (it as any).contado === true || getAllCandidateKeys(it).some((ck) => countedKeysRef.current.has(ck)),
+              })),
+            };
+
+            const res = await fetch('/api/inventarios', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+              body: JSON.stringify(fullPayload),
+            });
+
+            const data = await res.json().catch(() => ({}));
+            if (res.status === 401) {
+              const msg = 'Sessão expirada (401). Seu rascunho permanece seguro no armazenamento local.';
+              setSaveStatus('erro');
+              setSaveErrorDetail(msg);
+              lastFlushErrorRef.current = msg;
+              persistLocalDraft(null);
+              return false;
+            }
+            if (res.status === 409 && data.code === 'CONFLITO_DUPLICIDADE') {
+              const msg = data.error || 'Itens duplicados com contagens físicas divergentes.';
+              if (Array.isArray(data.conflitos_duplicidade)) setConflitosDuplicidade(data.conflitos_duplicidade);
+              setSaveStatus('erro');
+              setSaveErrorDetail(msg);
+              lastFlushErrorRef.current = msg;
+              persistLocalDraft(null);
+              return false;
+            }
+            if (!res.ok || !data.id) {
+              const msg = data.error || 'Falha ao criar rascunho no servidor.';
+              setSaveStatus('erro');
+              setSaveErrorDetail(msg);
+              lastFlushErrorRef.current = msg;
+              persistLocalDraft(null);
+              return false;
+            }
+
+            clearLocalDraft(null);
+            currentInvId = Number(data.id);
+            editingInvIdRef.current = currentInvId;
+            setEditingInvId(currentInvId);
+            setFormMode('edit');
+
+            for (const [k, sentItem] of dirtyEntries) {
+              const currentRefItem = dirtyItemsMapRef.current.get(k);
+              if (
+                currentRefItem &&
+                currentRefItem.quantidade_fisica === sentItem.quantidade_fisica &&
+                (currentRefItem as any).contado === (sentItem as any).contado
+              ) {
+                dirtyItemsMapRef.current.delete(k);
+              }
+            }
+            removedItemsRef.current = removedItemsRef.current.slice(removedList.length);
+            if (headerDirty) dirtyHeaderRef.current = false;
+
+            const newSeq = Number(data.server_seq || 1);
+            serverSeqRef.current = newSeq;
+            setServerSeq(newSeq);
+            setLastSavedTime(new Date().toLocaleTimeString('pt-BR'));
+          } else {
+            // Salvamento incremental ultra-rápido: envia SOMENTE itens modificados e removidos
+            const patchPayload = {
+              cabecalho: headerDirty
+                ? {
+                    data: hdr.data,
+                    hora: hdr.hora,
+                    centro_custo_id: Number(hdr.centro_custo_id),
+                    zera_por_lote: hdr.zera_por_lote,
+                    zera_nao_listados: hdr.zera_nao_listados,
+                    observacao: hdr.observacao,
+                  }
+                : undefined,
+              itens_atualizados: dirtyEntries.map(([k, it]) => ({
+                id: it.id || undefined,
+                produto_id: it.produto_id,
+                lote_id: it.lote_id || null,
+                numero_lote: it.numero_lote || null,
+                data_validade: it.data_validade || null,
+                quantidade_sistema: it.quantidade_sistema,
+                quantidade_fisica: it.quantidade_fisica,
+                contado:
+                  (it as any).contado === false
+                    ? false
+                    : countedKeysRef.current.has(k) || getAllCandidateKeys(it).some((ck) => countedKeysRef.current.has(ck)),
+              })),
+              itens_removidos: removedList,
+              contados_keys: currentCountedArr,
+              client_seq: thisClientSeq,
+              base_server_seq: serverSeqRef.current,
+              source,
+            };
+
+            const res = await fetch(`/api/inventarios/${currentInvId}/itens`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+              body: JSON.stringify(patchPayload),
+            });
+
+            const data = await res.json().catch(() => ({}));
+            if (res.status === 401) {
+              const msg = 'Sessão expirada (401). Seu rascunho permanece seguro no armazenamento local.';
+              setSaveStatus('erro');
+              setSaveErrorDetail(msg);
+              lastFlushErrorRef.current = msg;
+              persistLocalDraft(currentInvId);
+              return false;
+            }
+            if (res.status === 409) {
+              if (data.code === 'STALE_SERVER_SEQ') {
+                const msg =
+                  data.error ||
+                  `Versão desatualizada (#${data.server_seq ?? '?'} no servidor). Recarregue os dados antes de prosseguir (backup local preservado).`;
+                setSaveStatus('erro');
+                setSaveErrorDetail(msg);
+                lastFlushErrorRef.current = msg;
+                persistLocalDraft(currentInvId);
+                return false;
+              }
+              if (data.code === 'CONFLITO_DUPLICIDADE') {
+                if (Array.isArray(data.conflitos_duplicidade)) {
+                  setConflitosDuplicidade(data.conflitos_duplicidade);
+                }
+                const msg = data.error || 'Itens duplicados com contagens físicas divergentes.';
+                setSaveStatus('erro');
+                setSaveErrorDetail(msg);
+                lastFlushErrorRef.current = msg;
+                persistLocalDraft(currentInvId);
+                return false;
+              }
+              const msg = data.error || 'Conflito ao sincronizar inventário (409).';
+              setSaveStatus('erro');
+              setSaveErrorDetail(msg);
+              lastFlushErrorRef.current = msg;
+              persistLocalDraft(currentInvId);
+              return false;
+            }
+            if (!res.ok) {
+              const msg = data.error || 'Erro ao sincronizar itens com o servidor.';
+              setSaveStatus('erro');
+              setSaveErrorDetail(msg);
+              lastFlushErrorRef.current = msg;
+              persistLocalDraft(currentInvId);
+              return false;
+            }
+
+            for (const [k, sentItem] of dirtyEntries) {
+              const latestItem = dirtyItemsMapRef.current.get(k);
+              if (
+                latestItem &&
+                latestItem.quantidade_fisica === sentItem.quantidade_fisica &&
+                latestItem.numero_lote === sentItem.numero_lote &&
+                normalizeValidadeStr(latestItem.data_validade) === normalizeValidadeStr(sentItem.data_validade) &&
+                (latestItem as any).contado === (sentItem as any).contado
+              ) {
+                dirtyItemsMapRef.current.delete(k);
+              }
+            }
+            removedItemsRef.current = removedItemsRef.current.slice(removedList.length);
+            if (headerDirty) dirtyHeaderRef.current = false;
+
+            const newSeq = Number(data.server_seq || serverSeqRef.current + 1);
+            serverSeqRef.current = newSeq;
+            setServerSeq(newSeq);
+            setLastSavedTime(new Date().toLocaleTimeString('pt-BR'));
+          }
+
+          const remaining = dirtyItemsMapRef.current.size + removedItemsRef.current.length;
+          setPendingDirtyCount(remaining);
+
+          if (remaining === 0 && !dirtyHeaderRef.current) {
+            setSaveStatus('salvo');
+            lastFlushErrorRef.current = null;
+            clearLocalDraft(currentInvId);
+          } else {
+            setSaveStatus('pendente');
+            persistLocalDraft(currentInvId);
+          }
+
+          return true;
+        } catch (err: any) {
+          const msg = err?.message || 'Falha de comunicação ao salvar alterações.';
+          setSaveStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'erro');
+          setSaveErrorDetail(msg);
+          lastFlushErrorRef.current = msg;
+          persistLocalDraft(editingInvIdRef.current);
+          return false;
+        }
+      };
+
+      const runPromise = (async (): Promise<boolean> => {
+        let ok = await executeCycle();
+        while (
+          ok &&
+          (pendingResyncRef.current ||
+            dirtyItemsMapRef.current.size > 0 ||
+            removedItemsRef.current.length > 0 ||
+            dirtyHeaderRef.current)
+        ) {
           pendingResyncRef.current = false;
-          setTimeout(() => {
-            flushPendingChanges('auto_incremental');
-          }, 120);
+          ok = await executeCycle();
+        }
+        pendingResyncRef.current = false;
+        return ok;
+      })();
+
+      activeFlushPromiseRef.current = runPromise;
+      try {
+        return await runPromise;
+      } finally {
+        if (activeFlushPromiseRef.current === runPromise) {
+          activeFlushPromiseRef.current = null;
         }
       }
     },
@@ -678,9 +826,14 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     dirtyItemsMapRef.current.clear();
     removedItemsRef.current = [];
     dirtyHeaderRef.current = false;
+    lastFlushErrorRef.current = null;
     setPendingDirtyCount(0);
     setSaveErrorDetail(null);
     setLocalRecoveryOffer(null);
+    setConflitosDuplicidade([]);
+    setHistoricoIncompleto(false);
+    setConfirmarZeramentoCheck(false);
+    setConfirmarLegadoSemRastreioCheck(false);
     setRawContagens({});
     setItensPage(1);
     setFiltroItensBusca('');
@@ -715,6 +868,8 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     setFormObservacao('');
     setFormFinalizado(0);
     setRastreioContagemDisponivel(true);
+    setHistoricoIncompleto(false);
+    setConflitosDuplicidade([]);
     setCountedKeys(new Set());
     countedKeysRef.current = new Set();
     setServerSeq(0);
@@ -804,8 +959,22 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
           fetch(`/api/inventarios/${invId}/auditoria`, { headers: getAuthHeaders() }),
           fetch(`/api/inventarios/${invId}/conciliacao`, { headers: getAuthHeaders() }),
         ]);
-        if (audRes.ok) setAuditoriaData(await audRes.json());
-        if (concRes.ok) setConciliacaoData(await concRes.json());
+        if (audRes.ok) {
+          const audJson = await audRes.json();
+          setAuditoriaData(audJson);
+          if (audJson?.historico_incompleto) setHistoricoIncompleto(true);
+        } else {
+          const errAud = await audRes.json().catch(() => ({}));
+          setAuditoriaData(null);
+          toast.error('Erro na Auditoria', errAud.error || 'Não foi possível ler os dados de auditoria no banco.');
+        }
+        if (concRes.ok) {
+          setConciliacaoData(await concRes.json());
+        } else {
+          const errConc = await concRes.json().catch(() => ({}));
+          setConciliacaoData(null);
+          toast.error('Erro na Conciliação', errConc.error || 'Não foi possível ler a conciliação deste inventário.');
+        }
       } catch {
         toast.error('Auditoria', 'Erro ao carregar dados de auditoria e conciliação.');
       } finally {
@@ -841,54 +1010,69 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
     try {
       const res = await fetch(`/api/inventarios/${inv.id}`, { headers: getAuthHeaders() });
-      if (res.ok) {
-        const data = await res.json();
-        const items: ItemInventario[] = Array.isArray(data.itens) ? data.itens : [];
-        setFormItens(items);
-        setRastreioContagemDisponivel(Boolean(data.rastreio_contagem_disponivel));
-        const seqVal = Number(data.server_seq || 0);
-        setServerSeq(seqVal);
-        serverSeqRef.current = seqVal;
-        setLastSavedTime(data.last_saved_at ? new Date(data.last_saved_at).toLocaleTimeString('pt-BR') : '');
-        setSaveStatus('salvo');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error('Erro ao Abrir Inventário', data.error || 'Não foi possível carregar este inventário.');
+        setFormItens([]);
+        setViewMode('consulta');
+        return;
+      }
 
-        const cSet = new Set<string>();
-        if (Array.isArray(data.counted_keys)) {
-          data.counted_keys.forEach((k: string) => cSet.add(String(k)));
+      const items: ItemInventario[] = Array.isArray(data.itens) ? data.itens : [];
+      setFormItens(items);
+      setRastreioContagemDisponivel(Boolean(data.rastreio_contagem_disponivel));
+      setHistoricoIncompleto(Boolean(data.historico_incompleto));
+      const conflitosList = Array.isArray(data.conflitos_duplicidade) ? data.conflitos_duplicidade : [];
+      setConflitosDuplicidade(conflitosList);
+      if (conflitosList.length > 0) {
+        toast.warning(
+          'Conflito de Duplicidade Detectado',
+          `Existem ${conflitosList.length} produto(s)/lote(s) duplicados com quantidades divergentes neste inventário. Revise na grade antes de finalizar.`
+        );
+      }
+
+      const seqVal = Number(data.server_seq || 0);
+      setServerSeq(seqVal);
+      serverSeqRef.current = seqVal;
+      setLastSavedTime(data.last_saved_at ? new Date(data.last_saved_at).toLocaleTimeString('pt-BR') : '');
+      setSaveStatus('salvo');
+
+      const cSet = new Set<string>();
+      if (Array.isArray(data.counted_keys)) {
+        data.counted_keys.forEach((k: string) => cSet.add(String(k)));
+      }
+      items.forEach((it: any) => {
+        if (it.contado === true) {
+          getAllCandidateKeys(it).forEach((k) => cSet.add(k));
         }
-        items.forEach((it: any) => {
-          if (it.contado === true) {
-            getAllCandidateKeys(it).forEach((k) => cSet.add(k));
-          }
-        });
-        setCountedKeys(cSet);
-        countedKeysRef.current = cSet;
+      });
+      setCountedKeys(cSet);
+      countedKeysRef.current = cSet;
 
-        // Verifica rascunho local pendente apenas se o inventário ainda estiver em aberto
-        if (inv.finalizado === 0) {
-          try {
-            const rawLocal = localStorage.getItem(getDraftStorageKey(inv.id));
-            if (rawLocal) {
-              const parsed = JSON.parse(rawLocal);
-              const serverTs = data.last_saved_at ? new Date(data.last_saved_at).getTime() : 0;
-              const localTs = parsed?.updatedAt ? new Date(parsed.updatedAt).getTime() : 0;
-              const hasChanges = (Array.isArray(parsed?.dirtyItems) && parsed.dirtyItems.length > 0) ||
-                (Array.isArray(parsed?.removedItems) && parsed.removedItems.length > 0) ||
-                localTs > serverTs;
-              if (hasChanges) {
-                setLocalRecoveryOffer(parsed);
-              }
+      // Verifica rascunho local pendente apenas se o inventário ainda estiver em aberto
+      if (inv.finalizado === 0) {
+        try {
+          const rawLocal = localStorage.getItem(getDraftStorageKey(inv.id));
+          if (rawLocal) {
+            const parsed = JSON.parse(rawLocal);
+            const serverTs = data.last_saved_at ? new Date(data.last_saved_at).getTime() : 0;
+            const localTs = parsed?.updatedAt ? new Date(parsed.updatedAt).getTime() : 0;
+            const hasChanges = (Array.isArray(parsed?.dirtyItems) && parsed.dirtyItems.length > 0) ||
+              (Array.isArray(parsed?.removedItems) && parsed.removedItems.length > 0) ||
+              localTs > serverTs;
+            if (hasChanges) {
+              setLocalRecoveryOffer(parsed);
             }
-          } catch {}
-        }
+          }
+        } catch {}
       }
     } catch {
       toast.error('Erro', 'Não foi possível carregar os itens deste inventário.');
+    } finally {
+      requestAnimationFrame(() => {
+        isHydratingRef.current = false;
+      });
     }
-
-    requestAnimationFrame(() => {
-      isHydratingRef.current = false;
-    });
   };
 
   // Recuperar ou descartar rascunho local oferecido
@@ -907,10 +1091,15 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       removedItemsRef.current = [...rec.removedItems];
     }
 
-    const removedKeySet = new Set((rec.removedItems || []).map((r: any) => getCanonicalItemKey(r)));
+    const removedIdSet = new Set((rec.removedItems || []).filter((r: any) => r?.id).map((r: any) => Number(r.id)));
+    const removedKeySet = new Set((rec.removedItems || []).filter((r: any) => !r?.id).map((r: any) => getCanonicalItemKey(r)));
     setFormItens((prev) => {
       const updated = prev
-        .filter((it) => !removedKeySet.has(getCanonicalItemKey(it)))
+        .filter((it) => {
+          if (it.id && removedIdSet.has(Number(it.id))) return false;
+          if (!it.id && removedKeySet.has(getCanonicalItemKey(it))) return false;
+          return true;
+        })
         .map((it) => {
           const k = getCanonicalItemKey(it);
           return dirtyMap.get(k) ? { ...it, ...dirtyMap.get(k)! } : it;
@@ -950,7 +1139,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     }
   }, [viewMode, activeTab, editingInvId, carregarAuditoriaEConciliacao]);
 
-  // Atualização de célula de contagem física -> marca item como CONTADO e enfileira APENAS ele
+  // Atualização de célula de contagem física -> distingue campo vazio (não contado) de zero digitado ("0")
   const handleUpdateContagemFisica = (itTarget: ItemInventario, valorDigitado: string) => {
     if (formFinalizado === 1) return;
     const key = getCanonicalItemKey(itTarget);
@@ -960,8 +1149,36 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       [key]: valorDigitado,
     }));
 
-    const qtdFisica = Math.max(0, round4(parseDecimal(valorDigitado, 0)));
+    const trimmed = valorDigitado.trim();
     const qtdSistema = round4(itTarget.quantidade_sistema);
+    const matchTarget = (item: ItemInventario) =>
+      itTarget.id ? item.id === itTarget.id : getCanonicalItemKey(item) === key;
+
+    if (trimmed === '') {
+      const clearedItem: ItemInventario = {
+        ...itTarget,
+        quantidade_fisica: qtdSistema,
+        diferenca: 0,
+        contado: false,
+      };
+      setFormItens((prev) => prev.map((item) => (matchTarget(item) ? clearedItem : item)));
+
+      const nextCounted = new Set(countedKeysRef.current);
+      getAllCandidateKeys(itTarget).forEach((ck) => nextCounted.delete(ck));
+      setCountedKeys(nextCounted);
+      countedKeysRef.current = nextCounted;
+
+      dirtyItemsMapRef.current.set(key, clearedItem);
+      scheduleIncrementalSave(800, 'auto_incremental');
+      return;
+    }
+
+    const parsed = parseDecimal(trimmed, NaN);
+    if (!Number.isFinite(parsed)) {
+      return;
+    }
+
+    const qtdFisica = Math.max(0, round4(parsed));
     const updatedItem: ItemInventario = {
       ...itTarget,
       quantidade_fisica: qtdFisica,
@@ -969,9 +1186,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       contado: true,
     };
 
-    setFormItens((prev) =>
-      prev.map((item) => (getCanonicalItemKey(item) === key ? updatedItem : item))
-    );
+    setFormItens((prev) => prev.map((item) => (matchTarget(item) ? updatedItem : item)));
 
     const nextCounted = new Set(countedKeysRef.current);
     getAllCandidateKeys(updatedItem).forEach((ck) => nextCounted.add(ck));
@@ -997,9 +1212,9 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       ...prev,
       [key]: String(qtdSistema),
     }));
-    setFormItens((prev) =>
-      prev.map((item) => (getCanonicalItemKey(item) === key ? updatedItem : item))
-    );
+    const matchTarget = (item: ItemInventario) =>
+      itTarget.id ? item.id === itTarget.id : getCanonicalItemKey(item) === key;
+    setFormItens((prev) => prev.map((item) => (matchTarget(item) ? updatedItem : item)));
     const nextCounted = new Set(countedKeysRef.current);
     getAllCandidateKeys(updatedItem).forEach((ck) => nextCounted.add(ck));
     setCountedKeys(nextCounted);
@@ -1108,7 +1323,8 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       const idxSameLote = prev.findIndex(
         (it) =>
           Number(it.produto_id) === Number(prod.id) &&
-          normalizeLoteStr(it.numero_lote) === loteNumNorm
+          normalizeLoteStr(it.numero_lote) === loteNumNorm &&
+          normalizeValidadeStr(it.data_validade) === (validadeNorm || '')
       );
       if (idxSameLote >= 0) {
         return prev.map((it, idx) => {
@@ -1146,18 +1362,31 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     toast.success('Item Adicionado', `${prod.codigo} - ${prod.nome} (${loteNumNorm}) incluído na grade.`);
   };
 
-  // Remover item da grade
+  // Remover item específico da grade (por id único ou objeto quando novo, evitando apagar outras linhas válidas)
   const handleRemoverItem = (itTarget: ItemInventario) => {
     if (formFinalizado === 1) return;
     const key = getCanonicalItemKey(itTarget);
-    dirtyItemsMapRef.current.delete(key);
+    const remainingSameKey = formItensRef.current.some(
+      (it) =>
+        (itTarget.id ? it.id !== itTarget.id : it !== itTarget) &&
+        getCanonicalItemKey(it) === key
+    );
+    if (!remainingSameKey) {
+      dirtyItemsMapRef.current.delete(key);
+    }
     removedItemsRef.current.push({
       id: itTarget.id,
       produto_id: itTarget.produto_id,
       lote_id: itTarget.lote_id || null,
       numero_lote: itTarget.numero_lote || null,
+      data_validade: itTarget.data_validade || null,
     });
-    setFormItens((prev) => prev.filter((it) => getCanonicalItemKey(it) !== key));
+    setFormItens((prev) =>
+      prev.filter((it) => (itTarget.id ? it.id !== itTarget.id : it !== itTarget))
+    );
+    setConflitosDuplicidade((prev) =>
+      prev.filter((c) => !Array.isArray(c.row_ids) || !itTarget.id || !c.row_ids.includes(itTarget.id))
+    );
     scheduleIncrementalSave(200, 'auto_incremental');
     toast.info('Item Removido', 'Item removido da grade deste inventário.');
   };
@@ -1170,7 +1399,6 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     }
     setIsSaving(true);
     try {
-      // Se já existe rascunho e temos alterações incrementais pendentes ou apenas confirmação manual:
       dirtyHeaderRef.current = true;
       const ok = await flushPendingChanges('manual');
       if (ok) {
@@ -1178,7 +1406,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         carregarInventarios();
         if (onRefresh) onRefresh();
       } else {
-        toast.error('Erro ao Salvar', saveErrorDetail || 'Falha na sincronização com o servidor.');
+        toast.error('Erro ao Salvar', lastFlushErrorRef.current || saveErrorDetail || 'Falha na sincronização com o servidor.');
       }
     } finally {
       setIsSaving(false);
@@ -1192,12 +1420,17 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       return;
     }
 
+    setConfirmarZeramentoCheck(false);
+    setConfirmarLegadoSemRastreioCheck(false);
     setIsSaving(true);
     try {
       dirtyHeaderRef.current = true;
       const flushed = await flushPendingChanges('fechar');
       if (!flushed || !editingInvIdRef.current) {
-        toast.error('Pendência de Sincronização', 'Não foi possível sincronizar todas as contagens com o servidor antes de fechar.');
+        toast.error(
+          'Pendência de Sincronização',
+          lastFlushErrorRef.current || 'Não foi possível sincronizar todas as contagens com o servidor antes de fechar.'
+        );
         return;
       }
 
@@ -1207,13 +1440,19 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         const res = await fetch(`/api/inventarios/${editingInvIdRef.current}/resumo-fechamento`, {
           headers: getAuthHeaders(),
         });
+        const rdata = await res.json().catch(() => ({}));
         if (res.ok) {
-          setResumoFechamentoData(await res.json());
+          setResumoFechamentoData(rdata);
+          if (Array.isArray(rdata.conflitos_duplicidade)) {
+            setConflitosDuplicidade(rdata.conflitos_duplicidade);
+          }
         } else {
           setResumoFechamentoData(null);
+          toast.error('Erro na Pré-Verificação', rdata.error || 'Falha ao consultar resumo pré-fechamento.');
         }
       } catch {
         setResumoFechamentoData(null);
+        toast.error('Erro na Pré-Verificação', 'Falha de rede ao consultar pré-condições de fechamento.');
       } finally {
         setLoadingResumoFechamento(false);
       }
@@ -1225,11 +1464,40 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   // Execução Atômica do Fechamento
   const handleConfirmarFechamentoDefinitivo = async () => {
     if (!editingInvIdRef.current) return;
+
+    const conflitosAtivos = resumoFechamentoData?.conflitos_duplicidade?.length
+      ? resumoFechamentoData.conflitos_duplicidade
+      : conflitosDuplicidade;
+    if (conflitosAtivos.length > 0) {
+      toast.error(
+        'Conflito de Duplicidade',
+        'Resolva os itens duplicados com contagens divergentes na grade antes de finalizar.'
+      );
+      return;
+    }
+    if ((formZeraPorLote || formZeraNaoListados) && !confirmarZeramentoCheck) {
+      toast.warning(
+        'Confirmação Obrigatória',
+        'Confirme explicitamente que deseja zerar os lotes/produtos não contados antes de finalizar.'
+      );
+      return;
+    }
+    if (!rastreioContagemDisponivel && !confirmarLegadoSemRastreioCheck) {
+      toast.warning(
+        'Revisão Obrigatória (Legado)',
+        'Confirme que revisou os itens sem comprovação individual ("Não comprovada") antes de finalizar.'
+      );
+      return;
+    }
+
     setIsSaving(true);
     try {
       const okFlush = await flushPendingChanges('fechar');
       if (!okFlush || dirtyItemsMapRef.current.size > 0 || removedItemsRef.current.length > 0) {
-        toast.error('Sincronização Incompleta', 'Existem alterações ainda não confirmadas pelo servidor. Tente novamente.');
+        toast.error(
+          'Sincronização Incompleta',
+          lastFlushErrorRef.current || 'Existem alterações ainda não confirmadas pelo servidor. Tente novamente.'
+        );
         return;
       }
 
@@ -1237,11 +1505,18 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       const res = await fetch(`/api/inventarios/${invId}/fechar`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-        body: JSON.stringify({ contados_keys: Array.from(countedKeysRef.current) }),
+        body: JSON.stringify({
+          contados_keys: Array.from(countedKeysRef.current),
+          confirmar_zeramento: confirmarZeramentoCheck,
+          confirmar_legado_sem_rastreio: confirmarLegadoSemRastreioCheck,
+        }),
       });
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (Array.isArray(data.conflitos_duplicidade)) {
+          setConflitosDuplicidade(data.conflitos_duplicidade);
+        }
         toast.error('Erro ao Finalizar', data.error || 'Não foi possível finalizar o inventário.');
         return;
       }
@@ -1260,6 +1535,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       if (detRes.ok) {
         const det = await detRes.json();
         setFormItens(det.itens || []);
+        setRastreioContagemDisponivel(Boolean(det.rastreio_contagem_disponivel));
       }
     } catch {
       toast.error('Falha de Rede', 'Erro ao finalizar inventário no servidor.');
@@ -1302,10 +1578,11 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     }
   };
 
-  // Métricas Completas (Distinguindo Contado Zero vs Não Contado)
+  // Métricas Completas (Distinguindo Contado Zero vs Não Contado vs Não Comprovada)
   const resumoItens = useMemo(() => {
     let contados = 0;
     let naoContados = 0;
+    let naoComprovados = 0;
     let zeros = 0;
     let conformes = 0;
     let entradas = 0;
@@ -1320,10 +1597,14 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         if (Math.abs(dif) < 1e-6) conformes++;
       } else if (contadoState === false) {
         naoContados++;
+      } else {
+        naoComprovados++;
       }
 
-      if (dif > 0) entradas++;
-      else if (dif < 0) saidas++;
+      if (contadoState !== false) {
+        if (dif > 0) entradas++;
+        else if (dif < 0) saidas++;
+      }
     }
 
     const total = formItens.length;
@@ -1333,6 +1614,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       total,
       contados,
       naoContados,
+      naoComprovados,
       zeros,
       conformes,
       entradas,
@@ -2038,7 +2320,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         </div>
 
         {/* Métricas Permanentes da Conferência */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 text-xs">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-xs">
           <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200">
             <span className="text-[10px] font-bold text-slate-500 uppercase block">Total Itens</span>
             <span className="font-mono font-bold text-slate-900 text-sm">{resumoItens.total}</span>
@@ -2054,6 +2336,10 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
           <div className="px-3 py-2 rounded-lg bg-slate-100 border border-slate-300">
             <span className="text-[10px] font-bold text-slate-600 uppercase block">Não Contados</span>
             <span className="font-mono font-bold text-slate-800 text-sm">{resumoItens.naoContados}</span>
+          </div>
+          <div className="px-3 py-2 rounded-lg bg-amber-50/70 border border-amber-300">
+            <span className="text-[10px] font-bold text-amber-900 uppercase block">Não Comprovadas</span>
+            <span className="font-mono font-bold text-amber-950 text-sm">{resumoItens.naoComprovados}</span>
           </div>
           <div className="px-3 py-2 rounded-lg bg-blue-50 border border-blue-200">
             <span className="text-[10px] font-bold text-blue-800 uppercase block">Conformes (=)</span>
@@ -2558,6 +2844,32 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                 )}
               </div>
 
+              {/* Alertas de Integridade / Rastreio Legado na Grade */}
+              {conflitosDuplicidade.length > 0 && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-300 text-xs text-rose-900 space-y-1">
+                  <div className="font-bold flex items-center gap-1.5">
+                    <ShieldAlert className="w-4 h-4 text-rose-600" />
+                    Conflito de Duplicidade ({conflitosDuplicidade.length} item(ns)): remova as linhas duplicadas divergentes usando o ícone da lixeira antes de finalizar.
+                  </div>
+                  <ul className="list-disc list-inside text-[11px] text-rose-800">
+                    {conflitosDuplicidade.slice(0, 5).map((c: any, i: number) => (
+                      <li key={i}>
+                        {c.produto_codigo || `#${c.produto_id}`} {c.produto_nome ? `— ${c.produto_nome}` : ''} (Lote: {c.numero_lote}{c.data_validade ? ` | Val: ${c.data_validade}` : ''}) — quantidades encontradas: {(c.quantidades || []).join(', ')}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {!rastreioContagemDisponivel && (
+                <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    Registro sem metadados de rastreio individual de contagem: itens sem confirmação explícita aparecem como <strong>Não comprovada</strong> e preservam o saldo atual ao finalizar até que sejam conferidos manualmente.
+                  </span>
+                </div>
+              )}
+
               {/* Paginação da Grade + Contagem Filtrada */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 px-1">
                 <div>
@@ -2615,10 +2927,12 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
                           return (
                             <tr
-                              key={`${itemKey}-${idx}`}
+                              key={it.id ? `row-${it.id}` : `${itemKey}-${idx}`}
                               className={`transition-colors ${
                                 contadoState === false
                                   ? 'bg-slate-50/40 hover:bg-amber-50/30'
+                                  : contadoState === null
+                                  ? 'bg-amber-50/30 hover:bg-amber-50/50'
                                   : Number(it.quantidade_fisica || 0) === 0
                                   ? 'bg-amber-50/40 hover:bg-amber-50/60'
                                   : 'odd:bg-white even:bg-slate-50/70 hover:bg-teal-50/40'
@@ -2859,17 +3173,33 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                     </div>
                     <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200">
                       <span className="block text-[10px] font-bold text-slate-400 uppercase">Movimentações Concorrentes</span>
-                      <span className={`font-bold block mt-1 ${(auditoriaData?.movimentacoes_concorrentes?.length || 0) > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
-                        {auditoriaData?.movimentacoes_concorrentes?.length ?? 0} ocorrência(s)
+                      <span className={`font-bold block mt-1 ${(auditoriaData?.total_concorrentes ?? auditoriaData?.movimentacoes_concorrentes?.length ?? 0) > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                        {auditoriaData?.total_concorrentes ?? auditoriaData?.movimentacoes_concorrentes?.length ?? 0} ocorrência(s)
                       </span>
-                      <span className="text-[10px] text-slate-500">Após abertura deste inventário</span>
+                      <span className="text-[10px] text-slate-500 block">
+                        {auditoriaData?.possui_mais_concorrentes
+                          ? `Exibindo ${auditoriaData?.total_exibido} de ${auditoriaData?.total_concorrentes}`
+                          : 'Movimentações físicas após abertura'}
+                      </span>
+                      {(auditoriaData?.requisicoes_abertas_nao_efetivas || 0) > 0 && (
+                        <span className="text-[10px] text-slate-500 block">
+                          {auditoriaData.requisicoes_abertas_nao_efetivas} requisição(ões) aberta(s) sem baixa física
+                        </span>
+                      )}
                     </div>
                   </div>
 
                   {/* Histórico Real de Salvamentos */}
                   <div className="border border-slate-200 rounded-xl overflow-hidden">
-                    <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 text-xs font-bold text-slate-800 uppercase">
-                      Histórico Real de Sincronizações e Salvamentos
+                    <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 text-xs font-bold text-slate-800 uppercase flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Histórico Real de Sincronizações e Salvamentos ({auditoriaData?.historico_total_eventos ?? auditoriaData?.historico_salvamentos?.length ?? 0})
+                      </span>
+                      {(auditoriaData?.historico_incompleto || historicoIncompleto) && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300">
+                          Histórico legado parcialmente truncado (Seq inicial #{auditoriaData?.historico_primeiro_seq ?? '?'})
+                        </span>
+                      )}
                     </div>
                     <div className="overflow-x-auto max-h-52">
                       <table className="w-full text-left text-xs">
@@ -2887,7 +3217,9 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                             [...auditoriaData.historico_salvamentos].reverse().map((h: any, idx: number) => (
                               <tr key={idx}>
                                 <td className="py-1.5 px-3 font-mono font-bold">#{h.seq}</td>
-                                <td className="py-1.5 px-3 font-mono">{new Date(h.saved_at).toLocaleString('pt-BR')}</td>
+                                <td className="py-1.5 px-3 font-mono">
+                                  {h.timestamp || h.saved_at ? new Date(h.timestamp || h.saved_at).toLocaleString('pt-BR') : '—'}
+                                </td>
                                 <td className="py-1.5 px-3">{h.usuario_nome || 'Operador'}</td>
                                 <td className="py-1.5 px-3 uppercase text-[10px] font-bold text-teal-800">{h.source}</td>
                                 <td className="py-1.5 px-3 text-right font-mono">{h.updated_count ?? 0}</td>
@@ -3195,69 +3527,136 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       )}
 
       {/* MODAL: CONFIRMAÇÃO SEGURA DE FECHAMENTO */}
-      {isConfirmFecharModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden space-y-4 p-6">
-            <div className="flex items-center gap-3 text-emerald-800">
-              <div className="p-2.5 rounded-full bg-emerald-100 text-emerald-700">
-                <CheckCircle2 className="w-6 h-6" />
-              </div>
-              <div>
-                <h3 className="font-bold text-sm text-slate-900 uppercase tracking-wide">
-                  Concluir e Fechar Inventário ({formCodigo})
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Ajustes serão gravados no Kardex e o inventário será bloqueado em modo somente leitura.
-                </p>
-              </div>
-            </div>
+      {isConfirmFecharModalOpen && (() => {
+        const conflitosModal = resumoFechamentoData?.conflitos_duplicidade?.length
+          ? resumoFechamentoData.conflitos_duplicidade
+          : conflitosDuplicidade;
+        const precisaConfirmarZeramento = formZeraPorLote || formZeraNaoListados;
+        const precisaConfirmarLegado = !rastreioContagemDisponivel;
+        const bloqueadoConfirmar =
+          isSaving ||
+          loadingResumoFechamento ||
+          conflitosModal.length > 0 ||
+          (precisaConfirmarZeramento && !confirmarZeramentoCheck) ||
+          (precisaConfirmarLegado && !confirmarLegadoSemRastreioCheck);
 
-            <div className="bg-slate-50 p-4 rounded-lg border border-slate-200 space-y-2 text-xs">
-              <div className="font-semibold text-slate-700">Resumo Pré-Fechamento:</div>
-              <ul className="space-y-1 text-slate-600">
-                <li className="flex justify-between"><span>Itens efetivamente contados:</span><strong className="text-teal-800">{resumoItens.contados}</strong></li>
-                <li className="flex justify-between"><span>Itens com contagem zero (=0):</span><strong className="text-amber-800">{resumoItens.zeros}</strong></li>
-                <li className="flex justify-between"><span>Itens não contados (saldo preservado):</span><strong>{resumoItens.naoContados}</strong></li>
-                <li className="flex justify-between"><span>Ajustes positivos (+):</span><strong className="text-emerald-700">{resumoItens.entradas}</strong></li>
-                <li className="flex justify-between"><span>Ajustes negativos (-):</span><strong className="text-rose-700">{resumoItens.saidas}</strong></li>
-                <li className="flex justify-between"><span>Zerar lotes não contados:</span><strong>{formZeraPorLote ? 'SIM' : 'NÃO'}</strong></li>
-                <li className="flex justify-between"><span>Zerar produtos não listados:</span><strong>{formZeraNaoListados ? 'SIM' : 'NÃO'}</strong></li>
-              </ul>
-
-              {loadingResumoFechamento ? (
-                <div className="text-[11px] text-slate-500 pt-2">Verificando movimentações concorrentes no período...</div>
-              ) : resumoFechamentoData && resumoFechamentoData.total_concorrentes > 0 ? (
-                <div className="mt-2 p-2.5 rounded bg-amber-50 border border-amber-300 text-[11px] text-amber-950 space-y-1">
-                  <div className="font-bold flex items-center gap-1">
-                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                    Atenção: {resumoFechamentoData.total_concorrentes} movimentação(ões) ocorrida(s) após a abertura deste inventário!
-                  </div>
-                  <p>Os itens NÃO contados preservarão o saldo real atualizado. Os itens explicitamente contados aplicarão a contagem física apurada (Ajuste = Contagem Física − Saldo de Referência).</p>
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+            <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden space-y-4 p-6">
+              <div className="flex items-center gap-3 text-emerald-800">
+                <div className="p-2.5 rounded-full bg-emerald-100 text-emerald-700">
+                  <CheckCircle2 className="w-6 h-6" />
                 </div>
-              ) : null}
-            </div>
+                <div>
+                  <h3 className="font-bold text-sm text-slate-900 uppercase tracking-wide">
+                    Concluir e Fechar Inventário ({formCodigo})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Ajustes serão gravados no Kardex e o inventário será bloqueado em modo somente leitura.
+                  </p>
+                </div>
+              </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setIsConfirmFecharModalOpen(false)}
-                disabled={isSaving}
-                className="px-4 py-2 rounded text-xs border border-slate-300 text-slate-600 hover:bg-slate-50 font-medium cursor-pointer"
-              >
-                VOLTAR
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmarFechamentoDefinitivo}
-                disabled={isSaving}
-                className="px-5 py-2 rounded text-xs bg-emerald-800 hover:bg-emerald-900 text-white font-bold cursor-pointer shadow-md"
-              >
-                {isSaving ? 'PROCESSANDO AJUSTES...' : 'CONFIRMAR E FECHAR INVENTÁRIO'}
-              </button>
+              <div className="bg-slate-50 p-4 rounded-lg border border-slate-200 space-y-2 text-xs">
+                <div className="font-semibold text-slate-700">Resumo Pré-Fechamento:</div>
+                <ul className="space-y-1 text-slate-600">
+                  <li className="flex justify-between"><span>Itens efetivamente contados:</span><strong className="text-teal-800">{resumoItens.contados}</strong></li>
+                  <li className="flex justify-between"><span>Itens com contagem zero (=0):</span><strong className="text-amber-800">{resumoItens.zeros}</strong></li>
+                  <li className="flex justify-between"><span>Itens não contados (saldo preservado):</span><strong>{resumoItens.naoContados}</strong></li>
+                  {resumoItens.naoComprovados > 0 && (
+                    <li className="flex justify-between"><span>Itens sem comprovação individual ("Não comprovada"):</span><strong className="text-amber-900">{resumoItens.naoComprovados}</strong></li>
+                  )}
+                  <li className="flex justify-between"><span>Ajustes positivos (+):</span><strong className="text-emerald-700">{resumoItens.entradas}</strong></li>
+                  <li className="flex justify-between"><span>Ajustes negativos (-):</span><strong className="text-rose-700">{resumoItens.saidas}</strong></li>
+                  <li className="flex justify-between"><span>Zerar lotes não contados:</span><strong>{formZeraPorLote ? 'SIM' : 'NÃO'}</strong></li>
+                  <li className="flex justify-between"><span>Zerar produtos não listados:</span><strong>{formZeraNaoListados ? 'SIM' : 'NÃO'}</strong></li>
+                </ul>
+
+                {conflitosModal.length > 0 && (
+                  <div className="mt-2 p-2.5 rounded bg-rose-50 border border-rose-300 text-[11px] text-rose-900 space-y-1">
+                    <div className="font-bold flex items-center gap-1">
+                      <ShieldAlert className="w-3.5 h-3.5 text-rose-600" />
+                      Fechamento bloqueado: {conflitosModal.length} conflito(s) de duplicidade com contagens divergentes!
+                    </div>
+                    <p>Volte à grade de itens e remova a linha duplicada incorreta antes de concluir o inventário.</p>
+                  </div>
+                )}
+
+                {loadingResumoFechamento ? (
+                  <div className="text-[11px] text-slate-500 pt-2">Verificando movimentações concorrentes no período...</div>
+                ) : resumoFechamentoData && (resumoFechamentoData.total_concorrentes > 0 || resumoFechamentoData.requisicoes_abertas_nao_efetivas > 0) ? (
+                  <div className="mt-2 p-2.5 rounded bg-amber-50 border border-amber-300 text-[11px] text-amber-950 space-y-1">
+                    {resumoFechamentoData.total_concorrentes > 0 && (
+                      <>
+                        <div className="font-bold flex items-center gap-1">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                          Atenção: {resumoFechamentoData.total_concorrentes} movimentação(ões) física(s) após a abertura!
+                          {resumoFechamentoData.possui_mais_concorrentes && (
+                            <span className="font-normal"> (mostrando {resumoFechamentoData.total_exibido} de {resumoFechamentoData.total_concorrentes})</span>
+                          )}
+                        </div>
+                        <p>Os itens NÃO contados preservarão o saldo real atualizado. Os itens explicitamente contados aplicarão a contagem física apurada (Ajuste = Contagem Física − Saldo Atual).</p>
+                      </>
+                    )}
+                    {resumoFechamentoData.requisicoes_abertas_nao_efetivas > 0 && (
+                      <p className="text-slate-700">
+                        Observação: existem {resumoFechamentoData.requisicoes_abertas_nao_efetivas} requisição(ões) aberta(s) sem baixa física efetiva no período (não alteram o estoque até o atendimento).
+                      </p>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+
+              {precisaConfirmarZeramento && (
+                <label className="flex items-start gap-2 p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-950 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmarZeramentoCheck}
+                    onChange={(e) => setConfirmarZeramentoCheck(e.target.checked)}
+                    className="mt-0.5 rounded border-rose-400 text-rose-600"
+                  />
+                  <span>
+                    <strong>Confirmação obrigatória de zeramento:</strong> estou ciente de que a configuração ativa zerará o saldo dos lotes e/ou produtos não contados.
+                  </span>
+                </label>
+              )}
+
+              {precisaConfirmarLegado && (
+                <label className="flex items-start gap-2 p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmarLegadoSemRastreioCheck}
+                    onChange={(e) => setConfirmarLegadoSemRastreioCheck(e.target.checked)}
+                    className="mt-0.5 rounded border-amber-500 text-amber-700"
+                  />
+                  <span>
+                    <strong>Revisão obrigatória (inventário sem rastreio):</strong> revisei os itens marcados como "Não comprovada" e confirmo que somente itens explicitamente conferidos devem ajustar o estoque.
+                  </span>
+                </label>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIsConfirmFecharModalOpen(false)}
+                  disabled={isSaving}
+                  className="px-4 py-2 rounded text-xs border border-slate-300 text-slate-600 hover:bg-slate-50 font-medium cursor-pointer"
+                >
+                  VOLTAR
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmarFechamentoDefinitivo}
+                  disabled={bloqueadoConfirmar}
+                  className="px-5 py-2 rounded text-xs bg-emerald-800 hover:bg-emerald-900 text-white font-bold cursor-pointer shadow-md disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {isSaving ? 'PROCESSANDO AJUSTES...' : 'CONFIRMAR E FECHAR INVENTÁRIO'}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* MODAL IN-APP: CONFIRMAÇÃO DE SAÍDA COM PENDÊNCIAS */}
       {confirmVoltarOpen && (

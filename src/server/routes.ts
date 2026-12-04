@@ -301,58 +301,435 @@ function normalizeLoteLabel(rawLote: unknown): string {
   return s;
 }
 
+function normalizeValidadeStr(rawValidade: unknown): string {
+  const s = String(rawValidade ?? '').trim();
+  if (!s) return '';
+  return s.slice(0, 10);
+}
+
+function strictBoolFlag(val: unknown): boolean {
+  if (val === true || val === 1) return true;
+  if (typeof val === 'string') {
+    const norm = val.trim().toLowerCase();
+    return norm === '1' || norm === 'true';
+  }
+  return false;
+}
+
+class InvHttpError extends Error {
+  statusCode: number;
+  code: string;
+  details?: Record<string, any>;
+
+  constructor(statusCode: number, code: string, message: string, details?: Record<string, any>) {
+    super(message);
+    this.name = 'InvHttpError';
+    this.statusCode = statusCode;
+    this.code = code;
+    this.details = details;
+  }
+}
+
 function buildInvItemKey(it: {
   produto_id: number | string;
   lote_id?: number | string | null;
   numero_lote?: string | null;
+  data_validade?: string | null;
 }): string {
   const pid = Number(it.produto_id);
   const lid = it.lote_id ? Number(it.lote_id) : 0;
-  const lotNorm = normalizeLoteLabel(it.numero_lote);
   if (lid > 0) return `${pid}::L:${lid}`;
+  const lotNorm = normalizeLoteLabel(it.numero_lote);
+  const valNorm = normalizeValidadeStr(it.data_validade);
+  if (valNorm) return `${pid}::N:${lotNorm}::V:${valNorm}`;
   return `${pid}::N:${lotNorm}`;
 }
 
+interface InvSaveHistoryEntry {
+  seq: number;
+  timestamp: string;
+  usuario_id: number | null;
+  usuario_nome: string | null;
+  source: string;
+  updated_count: number;
+  removed_count: number;
+}
+
 interface InvDraftMeta {
+  schema_version?: number;
   server_seq: number;
   last_saved_at: string | null;
   last_saved_by_id: number | null;
   last_saved_by_nome: string | null;
   counted_keys: string[];
-  save_history: Array<{
-    seq: number;
-    timestamp: string;
-    usuario_id: number | null;
-    usuario_nome: string | null;
-    source: string;
-    updated_count: number;
-    removed_count: number;
-  }>;
+  history_chunks_count?: number;
+  total_history_events?: number;
+  historico_incompleto?: boolean;
+  save_history: InvSaveHistoryEntry[];
 }
 
-function getInvDraftMeta(areaSigla: string, invId: number): InvDraftMeta | null {
+interface InvDraftMetaReadResult {
+  status: 'found' | 'absent' | 'error';
+  meta: InvDraftMeta | null;
+  rowId?: number;
+  rowUsuarioId?: number;
+  rawJson?: string;
+  error?: string;
+}
+
+interface CentralMetaSnapshot {
+  areaSigla: string;
+  invId: number;
+  hadMainRow: boolean;
+  mainRowId?: number;
+  previousMainUsuarioId?: number;
+  previousMainJson?: string;
+  createdChunkModulos: string[];
+}
+
+const INV_META_INLINE_MAX = 150;
+const INV_META_CHUNK_FLUSH_SIZE = 100;
+
+function getInvDraftMetaStatus(areaSigla: string, invId: number): InvDraftMetaReadResult {
   try {
     const central = getCentralDb();
     const row = central.prepare(`
-      SELECT dados_json, atualizado_em
+      SELECT id, usuario_id, dados_json, atualizado_em
       FROM rascunhos_formularios
       WHERE UPPER(area_sigla) = UPPER(?) AND modulo = ?
       ORDER BY id DESC
       LIMIT 1
     `).get(areaSigla, `inv_meta_${invId}`) as any;
-    if (!row?.dados_json) return null;
-    const parsed = JSON.parse(row.dados_json);
-    return {
-      server_seq: Number(parsed?.server_seq || 0),
-      last_saved_at: parsed?.last_saved_at || row.atualizado_em || null,
-      last_saved_by_id: parsed?.last_saved_by_id ? Number(parsed.last_saved_by_id) : null,
-      last_saved_by_nome: parsed?.last_saved_by_nome || null,
-      counted_keys: Array.isArray(parsed?.counted_keys) ? parsed.counted_keys.map(String) : [],
-      save_history: Array.isArray(parsed?.save_history) ? parsed.save_history : [],
+
+    if (!row) {
+      return { status: 'absent', meta: null };
+    }
+    if (!row.dados_json || typeof row.dados_json !== 'string') {
+      return {
+        status: 'error',
+        meta: null,
+        error: 'Registro de metadados do inventário está vazio ou corrompido no banco central.',
+      };
+    }
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(row.dados_json);
+    } catch (parseErr: any) {
+      return {
+        status: 'error',
+        meta: null,
+        error: `Falha ao decodificar JSON de metadados do inventário: ${parseErr?.message || 'JSON inválido'}`,
+      };
+    }
+
+    if (!parsed || typeof parsed !== 'object') {
+      return {
+        status: 'error',
+        meta: null,
+        error: 'Estrutura de metadados do inventário inválida no banco central.',
+      };
+    }
+
+    const saveHistory: InvSaveHistoryEntry[] = Array.isArray(parsed.save_history) ? parsed.save_history : [];
+    const chunksCount = Number(parsed.history_chunks_count || 0);
+    const firstSeq = saveHistory.length > 0 ? Number(saveHistory[0]?.seq || 0) : 0;
+    const legacyTruncated = Boolean(parsed.historico_incompleto) || (chunksCount === 0 && firstSeq > 1);
+
+    const meta: InvDraftMeta = {
+      schema_version: Number(parsed.schema_version || 1),
+      server_seq: Number(parsed.server_seq || 0),
+      last_saved_at: parsed.last_saved_at || row.atualizado_em || null,
+      last_saved_by_id: parsed.last_saved_by_id ? Number(parsed.last_saved_by_id) : null,
+      last_saved_by_nome: parsed.last_saved_by_nome || null,
+      counted_keys: Array.isArray(parsed.counted_keys) ? parsed.counted_keys.map(String) : [],
+      history_chunks_count: chunksCount,
+      total_history_events: Number(parsed.total_history_events || saveHistory.length),
+      historico_incompleto: legacyTruncated,
+      save_history: saveHistory,
     };
-  } catch {
-    return null;
+
+    return {
+      status: 'found',
+      meta,
+      rowId: Number(row.id),
+      rowUsuarioId: Number(row.usuario_id),
+      rawJson: row.dados_json,
+    };
+  } catch (err: any) {
+    return {
+      status: 'error',
+      meta: null,
+      error: err?.message || 'Erro desconhecido ao acessar metadados do banco central.',
+    };
   }
+}
+
+function getInvFullSaveHistory(
+  areaSigla: string,
+  invId: number,
+  meta: InvDraftMeta | null
+): {
+  events: InvSaveHistoryEntry[];
+  incomplete: boolean;
+  firstSeq: number | null;
+  reason: string | null;
+} {
+  if (!meta) {
+    return { events: [], incomplete: false, firstSeq: null, reason: null };
+  }
+
+  const central = getCentralDb();
+  const expectedChunks = Number(meta.history_chunks_count || 0);
+  const events: InvSaveHistoryEntry[] = [];
+  let incomplete = Boolean(meta.historico_incompleto);
+  let reason: string | null = incomplete
+    ? 'Histórico inicial anterior já havia sido truncado em versão prévia antes da preservação integral.'
+    : null;
+
+  if (expectedChunks > 0) {
+    const chunkRows = central.prepare(`
+      SELECT modulo, dados_json
+      FROM rascunhos_formularios
+      WHERE UPPER(area_sigla) = UPPER(?) AND modulo LIKE ?
+      ORDER BY id ASC
+    `).all(areaSigla, `inv_meta_hist_${invId}_p%`) as any[];
+
+    const chunkMap = new Map<number, InvSaveHistoryEntry[]>();
+    for (const cr of chunkRows) {
+      const m = String(cr.modulo || '').match(/_p(\d+)$/);
+      if (!m) continue;
+      const idx = Number(m[1]);
+      try {
+        const parsedChunk = JSON.parse(cr.dados_json);
+        const evs = Array.isArray(parsedChunk?.events) ? parsedChunk.events : [];
+        chunkMap.set(idx, evs);
+      } catch {
+        incomplete = true;
+        reason = `Parte do histórico arquivado (bloco p${idx}) está corrompida ou ilegível.`;
+      }
+    }
+
+    for (let idx = 1; idx <= expectedChunks; idx++) {
+      const part = chunkMap.get(idx);
+      if (!part) {
+        incomplete = true;
+        reason = `Bloco de histórico arquivado (p${idx}) não localizado para este inventário.`;
+      } else {
+        events.push(...part);
+      }
+    }
+  }
+
+  events.push(...(meta.save_history || []));
+  events.sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0));
+
+  const firstSeq = events.length > 0 ? Number(events[0]?.seq || 0) : null;
+  if (firstSeq !== null && firstSeq > 1) {
+    incomplete = true;
+    if (!reason) {
+      reason = `O primeiro evento disponível possui sequência #${firstSeq}; eventos anteriores (#1 a #${firstSeq - 1}) não existem mais por truncamento legado.`;
+    }
+  }
+
+  return { events, incomplete, firstSeq, reason };
+}
+
+function rollbackCentralMeta(snapshot: CentralMetaSnapshot | null | undefined) {
+  if (!snapshot) return;
+  try {
+    const central = getCentralDb();
+    const areaUpper = snapshot.areaSigla.toUpperCase();
+    const moduloMain = `inv_meta_${snapshot.invId}`;
+
+    central.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const chunkMod of snapshot.createdChunkModulos) {
+        central.prepare(`
+          DELETE FROM rascunhos_formularios
+          WHERE UPPER(area_sigla) = UPPER(?) AND modulo = ?
+        `).run(areaUpper, chunkMod);
+      }
+
+      if (snapshot.hadMainRow && snapshot.mainRowId && snapshot.previousMainJson !== undefined) {
+        central.prepare(`
+          UPDATE rascunhos_formularios
+          SET dados_json = ?, atualizado_em = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(snapshot.previousMainJson, snapshot.mainRowId);
+      } else if (!snapshot.hadMainRow) {
+        central.prepare(`
+          DELETE FROM rascunhos_formularios
+          WHERE UPPER(area_sigla) = UPPER(?) AND modulo = ?
+        `).run(areaUpper, moduloMain);
+      }
+      central.exec('COMMIT;');
+    } catch (innerErr) {
+      try { central.exec('ROLLBACK;'); } catch {}
+      throw innerErr;
+    }
+  } catch (err: any) {
+    console.error('[inv_meta] Falha crítica ao compensar metadados no banco central:', err?.message);
+  }
+}
+
+function upsertInvDraftMetaWithSnapshot(
+  areaSigla: string,
+  invId: number,
+  user: { id?: number; nome?: string },
+  opts: {
+    countedKeysMerge?: string[];
+    countedKeysReplace?: string[];
+    countedKeysRemove?: string[];
+    source: string;
+    updatedCount: number;
+    removedCount?: number;
+  }
+): { meta: InvDraftMeta; snapshot: CentralMetaSnapshot } {
+  const existingRead = getInvDraftMetaStatus(areaSigla, invId);
+  if (existingRead.status === 'error') {
+    throw new InvHttpError(
+      500,
+      'INV_META_READ_ERROR',
+      'Não foi possível ler os metadados de rastreio do inventário no banco central: ' + (existingRead.error || 'erro desconhecido')
+    );
+  }
+
+  const existing = existingRead.meta;
+  const nowIso = new Date().toISOString();
+  const nextSeq = (existing?.server_seq || 0) + 1;
+
+  let mergedKeysSet = new Set<string>(existing?.counted_keys || []);
+  if (Array.isArray(opts.countedKeysReplace)) {
+    mergedKeysSet = new Set(opts.countedKeysReplace.map(String));
+  } else {
+    if (Array.isArray(opts.countedKeysRemove)) {
+      for (const k of opts.countedKeysRemove) mergedKeysSet.delete(String(k));
+    }
+    if (Array.isArray(opts.countedKeysMerge)) {
+      for (const k of opts.countedKeysMerge) mergedKeysSet.add(String(k));
+    }
+  }
+
+  const inlineHistory: InvSaveHistoryEntry[] = [...(existing?.save_history || [])];
+  inlineHistory.push({
+    seq: nextSeq,
+    timestamp: nowIso,
+    usuario_id: user.id ? Number(user.id) : null,
+    usuario_nome: user.nome || null,
+    source: opts.source,
+    updated_count: opts.updatedCount,
+    removed_count: opts.removedCount || 0,
+  });
+
+  let historyChunksCount = Number(existing?.history_chunks_count || 0);
+  const chunksToWrite: Array<{ modulo: string; json: string }> = [];
+
+  while (inlineHistory.length >= INV_META_INLINE_MAX) {
+    const chunkEvents = inlineHistory.splice(0, INV_META_CHUNK_FLUSH_SIZE);
+    historyChunksCount += 1;
+    chunksToWrite.push({
+      modulo: `inv_meta_hist_${invId}_p${historyChunksCount}`,
+      json: JSON.stringify({ chunk_index: historyChunksCount, events: chunkEvents }),
+    });
+  }
+
+  const prevTotalEvents = Number(existing?.total_history_events || existing?.save_history?.length || 0);
+  const firstKnownSeq = historyChunksCount === 0 && inlineHistory.length > 0
+    ? Number(inlineHistory[0]?.seq || nextSeq)
+    : 1;
+  const historicoIncompleto = Boolean(existing?.historico_incompleto) || (historyChunksCount === 0 && firstKnownSeq > 1);
+
+  const meta: InvDraftMeta = {
+    schema_version: 2,
+    server_seq: nextSeq,
+    last_saved_at: nowIso,
+    last_saved_by_id: user.id ? Number(user.id) : null,
+    last_saved_by_nome: user.nome || null,
+    counted_keys: Array.from(mergedKeysSet),
+    history_chunks_count: historyChunksCount,
+    total_history_events: prevTotalEvents + 1,
+    historico_incompleto: historicoIncompleto,
+    save_history: inlineHistory,
+  };
+
+  const central = getCentralDb();
+  const moduloKey = `inv_meta_${invId}`;
+  const areaUpper = areaSigla.toUpperCase();
+  const writeUserId = Number(user.id || existingRead.rowUsuarioId || 1);
+
+  const snapshot: CentralMetaSnapshot = {
+    areaSigla: areaUpper,
+    invId,
+    hadMainRow: existingRead.status === 'found',
+    mainRowId: existingRead.rowId,
+    previousMainUsuarioId: existingRead.rowUsuarioId,
+    previousMainJson: existingRead.rawJson,
+    createdChunkModulos: chunksToWrite.map((c) => c.modulo),
+  };
+
+  central.exec('BEGIN IMMEDIATE;');
+  try {
+    for (const chunk of chunksToWrite) {
+      const existingChunk = central.prepare(`
+        SELECT id FROM rascunhos_formularios
+        WHERE UPPER(area_sigla) = UPPER(?) AND modulo = ?
+        LIMIT 1
+      `).get(areaUpper, chunk.modulo) as any;
+
+      if (existingChunk) {
+        const resChunkUpd = central.prepare(`
+          UPDATE rascunhos_formularios
+          SET dados_json = ?, atualizado_em = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(chunk.json, existingChunk.id);
+        if (Number(resChunkUpd.changes) < 1) {
+          throw new Error(`Falha ao atualizar bloco de histórico ${chunk.modulo}.`);
+        }
+      } else {
+        const resChunkIns = central.prepare(`
+          INSERT INTO rascunhos_formularios (usuario_id, area_sigla, modulo, dados_json, atualizado_em)
+          VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+        `).run(writeUserId, areaUpper, chunk.modulo, chunk.json);
+        if (Number(resChunkIns.changes) < 1) {
+          throw new Error(`Falha ao inserir bloco de histórico ${chunk.modulo}.`);
+        }
+      }
+    }
+
+    const json = JSON.stringify(meta);
+    if (existingRead.status === 'found' && existingRead.rowId) {
+      const updRes = central.prepare(`
+        UPDATE rascunhos_formularios
+        SET dados_json = ?, atualizado_em = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(json, existingRead.rowId);
+      if (Number(updRes.changes) < 1) {
+        throw new Error(`Falha ao atualizar metadados do inventário #${invId}.`);
+      }
+    } else {
+      const insRes = central.prepare(`
+        INSERT INTO rascunhos_formularios (usuario_id, area_sigla, modulo, dados_json, atualizado_em)
+        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(usuario_id, area_sigla, modulo)
+        DO UPDATE SET dados_json = excluded.dados_json, atualizado_em = CURRENT_TIMESTAMP
+      `).run(writeUserId, areaUpper, moduloKey, json);
+      if (Number(insRes.changes) < 1) {
+        throw new Error(`Falha ao gravar metadados iniciais do inventário #${invId}.`);
+      }
+    }
+
+    central.exec('COMMIT;');
+  } catch (err: any) {
+    try { central.exec('ROLLBACK;'); } catch {}
+    throw new InvHttpError(
+      500,
+      'INV_META_WRITE_ERROR',
+      'Falha ao persistir metadados de rastreio e auditoria no banco central: ' + (err?.message || 'erro desconhecido')
+    );
+  }
+
+  return { meta, snapshot };
 }
 
 function upsertInvDraftMeta(
@@ -362,71 +739,13 @@ function upsertInvDraftMeta(
   opts: {
     countedKeysMerge?: string[];
     countedKeysReplace?: string[];
+    countedKeysRemove?: string[];
     source: string;
     updatedCount: number;
     removedCount?: number;
   }
 ): InvDraftMeta {
-  const existing = getInvDraftMeta(areaSigla, invId);
-  const nowIso = new Date().toISOString();
-  const nextSeq = (existing?.server_seq || 0) + 1;
-
-  let mergedKeysSet = new Set<string>(existing?.counted_keys || []);
-  if (Array.isArray(opts.countedKeysReplace)) {
-    mergedKeysSet = new Set(opts.countedKeysReplace.map(String));
-  } else if (Array.isArray(opts.countedKeysMerge)) {
-    for (const k of opts.countedKeysMerge) mergedKeysSet.add(String(k));
-  }
-
-  const history = [...(existing?.save_history || [])];
-  history.push({
-    seq: nextSeq,
-    timestamp: nowIso,
-    usuario_id: user.id ? Number(user.id) : null,
-    usuario_nome: user.nome || null,
-    source: opts.source,
-    updated_count: opts.updatedCount,
-    removed_count: opts.removedCount || 0,
-  });
-  const trimmedHistory = history.slice(-100);
-
-  const meta: InvDraftMeta = {
-    server_seq: nextSeq,
-    last_saved_at: nowIso,
-    last_saved_by_id: user.id ? Number(user.id) : null,
-    last_saved_by_nome: user.nome || null,
-    counted_keys: Array.from(mergedKeysSet),
-    save_history: trimmedHistory,
-  };
-
-  try {
-    const central = getCentralDb();
-    const moduloKey = `inv_meta_${invId}`;
-    const existingRow = central.prepare(`
-      SELECT id FROM rascunhos_formularios
-      WHERE UPPER(area_sigla) = UPPER(?) AND modulo = ?
-      ORDER BY id DESC LIMIT 1
-    `).get(areaSigla, moduloKey) as any;
-
-    const json = JSON.stringify(meta);
-    if (existingRow) {
-      central.prepare(`
-        UPDATE rascunhos_formularios
-        SET usuario_id = ?, dados_json = ?, atualizado_em = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(Number(user.id || 1), json, existingRow.id);
-    } else {
-      central.prepare(`
-        INSERT INTO rascunhos_formularios (usuario_id, area_sigla, modulo, dados_json, atualizado_em)
-        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(usuario_id, area_sigla, modulo)
-        DO UPDATE SET dados_json = excluded.dados_json, atualizado_em = CURRENT_TIMESTAMP
-      `).run(Number(user.id || 1), areaSigla.toUpperCase(), moduloKey, json);
-    }
-  } catch (err: any) {
-    console.warn('[inv_meta] Aviso ao gravar metadados de rastreio do inventário:', err?.message);
-  }
-  return meta;
+  return upsertInvDraftMetaWithSnapshot(areaSigla, invId, user, opts).meta;
 }
 
 export function upsertLoteEstoque(params: {
@@ -1738,6 +2057,10 @@ apiRouter.get('/rascunhos/:modulo', (req, res) => {
   }
 
   const { modulo } = req.params;
+  if (String(modulo || '').toLowerCase().startsWith('inv_meta_')) {
+    res.status(403).json({ error: 'Metadados de inventário são protegidos e acessíveis apenas pelos endpoints de inventário.' });
+    return;
+  }
   const areaSigla = ((req.headers['x-area-sigla'] as string) || user.area_sigla || 'ALM').trim().toUpperCase();
 
   try {
@@ -1794,6 +2117,10 @@ apiRouter.post('/rascunhos/:modulo', (req, res) => {
   }
 
   const { modulo } = req.params;
+  if (String(modulo || '').toLowerCase().startsWith('inv_meta_')) {
+    res.status(403).json({ error: 'Não é permitido sobrescrever metadados de auditoria de inventário pelo endpoint de rascunhos genéricos.' });
+    return;
+  }
   const areaSigla = ((req.headers['x-area-sigla'] as string) || user.area_sigla || 'ALM').trim().toUpperCase();
   const { dados, forcar_sobrescrita } = req.body || {};
 
@@ -1890,6 +2217,10 @@ apiRouter.delete('/rascunhos/:modulo', (req, res) => {
   }
 
   const { modulo } = req.params;
+  if (String(modulo || '').toLowerCase().startsWith('inv_meta_')) {
+    res.status(403).json({ error: 'Não é permitido excluir metadados de auditoria de inventário pelo endpoint de rascunhos genéricos.' });
+    return;
+  }
   const areaSigla = ((req.headers['x-area-sigla'] as string) || user.area_sigla || 'ALM').trim().toUpperCase();
 
   try {
@@ -13409,14 +13740,25 @@ apiRouter.get('/inventarios/:id', (req, res) => {
       ORDER BY p.codigo ASC, ii.id ASC
     `).all(invId) as any[];
 
-    const meta = getInvDraftMeta(areaSigla, invId);
+    const metaRead = getInvDraftMetaStatus(areaSigla, invId);
+    if (metaRead.status === 'error') {
+      res.status(500).json({
+        error: 'Erro ao ler metadados de rastreio do inventário no banco central: ' + (metaRead.error || 'falha de leitura'),
+        code: 'INV_META_READ_ERROR',
+      });
+      return;
+    }
+
+    const meta = metaRead.meta;
     const countedSet = meta ? new Set(meta.counted_keys) : null;
+    const ambigValidadeSet = buildAmbiguousLotValidadeSet(itensRaw);
+    const dupCheck = inspectDbDuplicateInvItems(itensRaw);
 
     const itens = itensRaw.map((it) => {
-      const kLote = it.lote_id ? `${Number(it.produto_id)}::L:${Number(it.lote_id)}` : null;
-      const kNorm = `${Number(it.produto_id)}::N:${normalizeLoteLabel(it.numero_lote)}`;
+      const kPrimary = buildInvItemKey(it);
+      const lotKey = `${Number(it.produto_id)}::N:${normalizeLoteLabel(it.numero_lote)}`;
       const isCountedByMeta = countedSet
-        ? Boolean((kLote && countedSet.has(kLote)) || countedSet.has(kNorm))
+        ? isInvItemCounted(it, countedSet, { allowLegacyNoVal: !ambigValidadeSet.has(lotKey) })
         : null;
       const dif = round4(parseDecimal(it.diferenca, 0));
       const qFis = round4(parseDecimal(it.quantidade_fisica, 0));
@@ -13425,8 +13767,10 @@ apiRouter.get('/inventarios/:id', (req, res) => {
 
       return {
         ...it,
-        item_key: kLote || kNorm,
-        contado: isCountedByMeta !== null ? isCountedByMeta : (hasExplicitChange ? true : null),
+        item_key: kPrimary,
+        // Sem metadados de rastreio, NUNCA assume contagem comprovada automaticamente -> null ("Não comprovada")
+        contado: isCountedByMeta !== null ? isCountedByMeta : null,
+        diferenca_registrada_sem_comprovacao: isCountedByMeta === null && hasExplicitChange ? true : undefined,
       };
     });
 
@@ -13434,7 +13778,10 @@ apiRouter.get('/inventarios/:id', (req, res) => {
       ...inv,
       itens,
       total_itens: itens.length,
-      rastreio_contagem_disponivel: Boolean(meta),
+      rastreio_contagem_disponivel: metaRead.status === 'found',
+      historico_incompleto: Boolean(meta?.historico_incompleto),
+      conflitos_duplicidade: dupCheck.conflitos,
+      duplicidades_identicas: dupCheck.duplicidadesIdenticas,
       server_seq: meta?.server_seq || 0,
       last_saved_at: meta?.last_saved_at || null,
       last_saved_by_nome: meta?.last_saved_by_nome || null,
@@ -13445,25 +13792,207 @@ apiRouter.get('/inventarios/:id', (req, res) => {
   }
 });
 
-// Helper: verifica se item pertence ao conjunto de itens contados (considerando lote_id e nome do lote)
-function isInvItemCounted(item: any, countedSet: Set<string>): boolean {
+function buildAmbiguousLotValidadeSet(itens: any[]): Set<string> {
+  const valsByProdLot = new Map<string, Set<string>>();
+  for (const it of itens) {
+    if (!it || !it.produto_id) continue;
+    const lotKey = `${Number(it.produto_id)}::N:${normalizeLoteLabel(it.numero_lote)}`;
+    if (!valsByProdLot.has(lotKey)) valsByProdLot.set(lotKey, new Set());
+    valsByProdLot.get(lotKey)!.add(normalizeValidadeStr(it.data_validade));
+  }
+  const ambig = new Set<string>();
+  for (const [lotKey, vals] of valsByProdLot.entries()) {
+    if (vals.size > 1) ambig.add(lotKey);
+  }
+  return ambig;
+}
+
+// Helper: verifica se item pertence ao conjunto de itens contados (considerando lote_id, lote+validade e compatibilidade legada segura)
+function isInvItemCounted(
+  item: any,
+  countedSet: Set<string>,
+  opts?: { allowLegacyNoVal?: boolean }
+): boolean {
   const pid = Number(item.produto_id);
   const lid = item.lote_id ? Number(item.lote_id) : 0;
   const lotNorm = normalizeLoteLabel(item.numero_lote);
+  const valNorm = normalizeValidadeStr(item.data_validade);
+
   if (lid > 0 && countedSet.has(`${pid}::L:${lid}`)) return true;
-  if (countedSet.has(`${pid}::N:${lotNorm}`)) return true;
+  if (valNorm && countedSet.has(`${pid}::N:${lotNorm}::V:${valNorm}`)) return true;
+
+  if (!valNorm) {
+    return countedSet.has(`${pid}::N:${lotNorm}`);
+  }
+
+  // Compatibilidade com metadados antigos gravados antes da inclusão de ::V: na chave:
+  // Só aceita ::N:LOT se não houver múltiplas validades para o mesmo produto+lote e nenhuma chave específica ::V: existir no conjunto.
+  if (opts?.allowLegacyNoVal !== false && countedSet.has(`${pid}::N:${lotNorm}`)) {
+    const valPrefix = `${pid}::N:${lotNorm}::V:`;
+    for (const k of countedSet) {
+      if (k.startsWith(valPrefix)) return false;
+    }
+    return true;
+  }
+
   return false;
 }
 
-// Helper: deduplica lista de itens antes de persistir (mantém última ocorrência por chave)
-function deduplicateIncomingInvItems(itens: any[]): any[] {
+// Helper: valida duplicidades no payload (rejeita divergentes com 409 e colapsa idempotentes iguais)
+function validateAndDeduplicateIncomingInvItems(itens: any[]): {
+  items: any[];
+  conflitos: Array<{
+    item_key: string;
+    produto_id: number;
+    numero_lote: string;
+    data_validade: string | null;
+    quantidades: number[];
+  }>;
+} {
   const map = new Map<string, any>();
+  const conflitosMap = new Map<string, { item_key: string; produto_id: number; numero_lote: string; data_validade: string | null; quantidades: number[] }>();
+
   for (const it of itens) {
     if (!it || !it.produto_id) continue;
     const key = buildInvItemKey(it);
+    const qtdFis = Math.max(0, round4(parseDecimal(it.quantidade_fisica !== undefined ? it.quantidade_fisica : it.quantidade_sistema, 0)));
+    const prev = map.get(key);
+    if (prev) {
+      const prevQtd = Math.max(0, round4(parseDecimal(prev.quantidade_fisica !== undefined ? prev.quantidade_fisica : prev.quantidade_sistema, 0)));
+      if (Math.abs(prevQtd - qtdFis) > 1e-6) {
+        const existingConflict = conflitosMap.get(key) || {
+          item_key: key,
+          produto_id: Number(it.produto_id),
+          numero_lote: normalizeLoteLabel(it.numero_lote),
+          data_validade: normalizeValidadeStr(it.data_validade) || null,
+          quantidades: [prevQtd],
+        };
+        existingConflict.quantidades.push(qtdFis);
+        conflitosMap.set(key, existingConflict);
+        continue;
+      }
+      // Duplicidade idêntica (ex.: retry) -> preserva flag contado se alguma entrada estiver marcada
+      if (it.contado === true && prev.contado !== true) {
+        map.set(key, it);
+      }
+      continue;
+    }
     map.set(key, it);
   }
-  return Array.from(map.values());
+
+  return {
+    items: Array.from(map.values()),
+    conflitos: Array.from(conflitosMap.values()),
+  };
+}
+
+// Helper: inspeciona linhas existentes em itens_inventario sem excluir nenhum registro histórico
+function inspectDbDuplicateInvItems(itensRaw: any[]): {
+  consolidated: any[];
+  conflitos: Array<{
+    item_key: string;
+    produto_id: number;
+    produto_codigo?: string;
+    produto_nome?: string;
+    numero_lote: string;
+    data_validade: string | null;
+    row_ids: number[];
+    quantidades: number[];
+  }>;
+  duplicidadesIdenticas: Array<{
+    item_key: string;
+    produto_id: number;
+    numero_lote: string;
+    data_validade: string | null;
+    row_ids: number[];
+    quantidade: number;
+  }>;
+} {
+  // Agrupamento lógico:
+  // - Mesmo lote_id (>0) colide.
+  // - Sem lote_id, colide por (produto_id, numero_lote, data_validade).
+  // - Uma linha sem lote_id e uma linha com lote_id que possuem exatamente mesmo (produto_id, numero_lote, data_validade) também pertencem ao mesmo lote lógico.
+  const groups: Array<{ logicalKey: string; rows: any[] }> = [];
+  const keyToGroupIdx = new Map<string, number>();
+  const linkKeyToGroupIdx = new Map<string, number>();
+
+  for (const row of itensRaw) {
+    const pid = Number(row.produto_id);
+    const lid = row.lote_id ? Number(row.lote_id) : 0;
+    const lotNorm = normalizeLoteLabel(row.numero_lote);
+    const valNorm = normalizeValidadeStr(row.data_validade);
+    const exactKey = buildInvItemKey(row);
+    const linkKey = `${pid}::LOG:${lotNorm}::V:${valNorm}`;
+
+    let gIdx = keyToGroupIdx.get(exactKey);
+    if (gIdx === undefined && lid <= 0) {
+      gIdx = linkKeyToGroupIdx.get(linkKey);
+    } else if (gIdx === undefined && lid > 0) {
+      // Verifica se há linha anterior sem lote_id com mesmo produto+lote+validade
+      const prevIdx = linkKeyToGroupIdx.get(linkKey);
+      if (prevIdx !== undefined && groups[prevIdx].rows.every((r) => !r.lote_id || Number(r.lote_id) === lid)) {
+        gIdx = prevIdx;
+      }
+    }
+
+    if (gIdx === undefined) {
+      gIdx = groups.length;
+      groups.push({ logicalKey: exactKey, rows: [row] });
+      keyToGroupIdx.set(exactKey, gIdx);
+      if (!linkKeyToGroupIdx.has(linkKey)) {
+        linkKeyToGroupIdx.set(linkKey, gIdx);
+      }
+    } else {
+      groups[gIdx].rows.push(row);
+      keyToGroupIdx.set(exactKey, gIdx);
+    }
+  }
+
+  const consolidated: any[] = [];
+  const conflitos: any[] = [];
+  const duplicidadesIdenticas: any[] = [];
+
+  for (const g of groups) {
+    if (g.rows.length === 1) {
+      consolidated.push(g.rows[0]);
+      continue;
+    }
+
+    const qBase = Math.max(0, round4(parseDecimal(g.rows[0].quantidade_fisica, 0)));
+    const allSame = g.rows.every((r) => Math.abs(Math.max(0, round4(parseDecimal(r.quantidade_fisica, 0))) - qBase) <= 1e-6);
+
+    if (!allSame) {
+      conflitos.push({
+        item_key: g.logicalKey,
+        produto_id: Number(g.rows[0].produto_id),
+        produto_codigo: g.rows[0].produto_codigo,
+        produto_nome: g.rows[0].produto_nome,
+        numero_lote: normalizeLoteLabel(g.rows[0].numero_lote),
+        data_validade: normalizeValidadeStr(g.rows[0].data_validade) || null,
+        row_ids: g.rows.map((r) => Number(r.id)),
+        quantidades: g.rows.map((r) => Math.max(0, round4(parseDecimal(r.quantidade_fisica, 0)))),
+      });
+    } else {
+      duplicidadesIdenticas.push({
+        item_key: g.logicalKey,
+        produto_id: Number(g.rows[0].produto_id),
+        numero_lote: normalizeLoteLabel(g.rows[0].numero_lote),
+        data_validade: normalizeValidadeStr(g.rows[0].data_validade) || null,
+        row_ids: g.rows.map((r) => Number(r.id)),
+        quantidade: qBase,
+      });
+      // Seleciona uma linha representativa (preferindo linha com lote_id, depois mais recente) sem deletar registros do banco
+      const sorted = [...g.rows].sort((a, b) => {
+        const aHasLote = a.lote_id ? 1 : 0;
+        const bHasLote = b.lote_id ? 1 : 0;
+        if (bHasLote !== aHasLote) return bHasLote - aHasLote;
+        return Number(b.id) - Number(a.id);
+      });
+      consolidated.push(sorted[0]);
+    }
+  }
+
+  return { consolidated, conflitos, duplicidadesIdenticas };
 }
 
 // Helper de fechamento atômico de inventário
@@ -13473,34 +14002,51 @@ function executarFechamentoInventario(
   options?: {
     areaSigla?: string;
     contados_keys?: string[];
-    aplicar_somente_contados?: boolean;
+    overrideHasTracking?: boolean;
+    confirmar_zeramento?: boolean;
+    confirmar_legado_sem_rastreio?: boolean;
   }
-) {
+): { meta: InvDraftMeta; snapshot: CentralMetaSnapshot } {
   const areaSigla = options?.areaSigla || 'ALM';
   const inv = db.prepare('SELECT * FROM inventarios_estoque WHERE id = ?').get(invId) as any;
-  if (!inv) throw new Error('Inventário não encontrado.');
-  if (inv.finalizado === 1) throw new Error('Este inventário já foi finalizado anteriormente e é somente leitura.');
-
-  const docRef = `Inventário Nº ${inv.codigo}`;
-
-  // 0. Lock atômico de finalização + verificação contra duplicidade no Kardex
-  const claim = db
-    .prepare('UPDATE inventarios_estoque SET finalizado = 1 WHERE id = ? AND finalizado = 0')
-    .run(invId);
-  if (Number(claim.changes) !== 1) {
-    throw new Error('Este inventário já foi finalizado anteriormente (proteção contra execução simultânea).');
+  if (!inv) {
+    throw new InvHttpError(404, 'INVENTARIO_NAO_ENCONTRADO', 'Inventário não encontrado.');
+  }
+  if (inv.finalizado === 1) {
+    throw new InvHttpError(409, 'INVENTARIO_JA_FINALIZADO', 'Este inventário já foi finalizado anteriormente e é somente leitura.');
   }
 
-  const existingMovsCount = Number(
-    (db.prepare('SELECT COUNT(*) as c FROM movimentacoes WHERE documento_referencia = ?').get(docRef) as any)?.c || 0
-  );
-  if (existingMovsCount > 0) {
-    throw new Error(
-      `Já existem ${existingMovsCount} movimentação(ões) registradas para "${docRef}". Fechamento abortado para impedir ajustes duplicados.`
+  // Falha fechada se os metadados de rastreio estiverem corrompidos ou inacessíveis
+  const metaRead = getInvDraftMetaStatus(areaSigla, invId);
+  if (metaRead.status === 'error') {
+    throw new InvHttpError(
+      500,
+      'INV_META_READ_ERROR',
+      'Fechamento abortado: falha ao ler metadados de rastreio no banco central: ' + (metaRead.error || 'erro desconhecido')
     );
   }
 
-  // Deduplica quaisquer linhas duplicadas em itens_inventario antes de fechar
+  // Exige confirmação explícita antes de zerar estoques por lote ou não listados
+  if ((inv.zera_por_lote === 1 || inv.zera_nao_listados === 1) && options?.confirmar_zeramento !== true) {
+    throw new InvHttpError(
+      400,
+      'CONFIRMACAO_ZERAMENTO_OBRIGATORIA',
+      'As configurações "Zera por Lote" ou "Zera produtos não listados" zeram saldos em estoque. É obrigatória confirmação explícita para prosseguir.'
+    );
+  }
+
+  const hasTracking = metaRead.status === 'found' || options?.overrideHasTracking === true;
+  if (!hasTracking && options?.confirmar_legado_sem_rastreio !== true) {
+    throw new InvHttpError(
+      409,
+      'CONFIRMACAO_LEGADO_OBRIGATORIA',
+      'Inventário sem metadados de rastreio individual de contagem. Revise os itens sem comprovação ("Não comprovada") e confirme explicitamente antes de finalizar.'
+    );
+  }
+
+  const docRef = `Inventário Nº ${inv.codigo}`;
+
+  // Inspeciona duplicidades em itens_inventario ANTES de travar ou alterar saldos (NUNCA exclui linhas automaticamente)
   const itensRaw = db.prepare(`
     SELECT ii.*, p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida, p.tipo as produto_tipo
     FROM itens_inventario ii
@@ -13509,56 +14055,60 @@ function executarFechamentoInventario(
     ORDER BY ii.id ASC
   `).all(invId) as any[];
 
-  const dedupMap = new Map<string, any>();
-  const duplicateRowIds: number[] = [];
-  for (const row of itensRaw) {
-    const key = buildInvItemKey(row);
-    const prev = dedupMap.get(key);
-    if (prev) {
-      duplicateRowIds.push(Number(prev.id));
-    }
-    dedupMap.set(key, row);
+  const dupInspection = inspectDbDuplicateInvItems(itensRaw);
+  if (dupInspection.conflitos.length > 0) {
+    throw new InvHttpError(
+      409,
+      'CONFLITO_DUPLICIDADE',
+      `Existem ${dupInspection.conflitos.length} item(ns) duplicado(s) com contagens físicas divergentes neste inventário. Resolva os conflitos manualmente antes de finalizar.`,
+      { conflitos_duplicidade: dupInspection.conflitos }
+    );
   }
-  if (duplicateRowIds.length > 0) {
-    const delStmt = db.prepare('DELETE FROM itens_inventario WHERE id = ?');
-    for (const dupId of duplicateRowIds) {
-      delStmt.run(dupId);
-    }
-  }
-  const itens = Array.from(dedupMap.values());
+  const itens = dupInspection.consolidated;
+  const ambigValidadeSet = buildAmbiguousLotValidadeSet(itens);
 
-  // Determina rastreio explícito de itens contados
-  const meta = getInvDraftMeta(areaSigla, invId);
-  const explicitKeys = Array.isArray(options?.contados_keys) ? options.contados_keys.map(String) : null;
-  let countedKeysSet: Set<string> | null = null;
-  if (explicitKeys || meta) {
-    countedKeysSet = new Set<string>([
-      ...(meta?.counted_keys || []),
-      ...(explicitKeys || []),
-    ]);
+  // Lock atômico de finalização + verificação contra duplicidade no Kardex
+  const claim = db
+    .prepare('UPDATE inventarios_estoque SET finalizado = 1 WHERE id = ? AND finalizado = 0')
+    .run(invId);
+  if (Number(claim.changes) !== 1) {
+    throw new InvHttpError(409, 'INVENTARIO_JA_FINALIZADO', 'Este inventário já foi finalizado anteriormente (proteção contra execução simultânea).');
   }
-  const aplicarSomenteContados =
-    options?.aplicar_somente_contados !== false &&
-    countedKeysSet !== null &&
-    inv.zera_por_lote !== 1 &&
-    inv.zera_nao_listados !== 1;
 
+  const existingMovsCount = Number(
+    (db.prepare('SELECT COUNT(*) as c FROM movimentacoes WHERE documento_referencia = ?').get(docRef) as any)?.c || 0
+  );
+  if (existingMovsCount > 0) {
+    throw new InvHttpError(
+      409,
+      'AJUSTES_JA_REGISTRADOS',
+      `Já existem ${existingMovsCount} movimentação(ões) registradas para "${docRef}". Fechamento abortado para impedir ajustes duplicados.`
+    );
+  }
+
+  // Conjunto explícito de itens contados — NUNCA null! Itens fora deste conjunto NÃO são tratados como contados.
+  const explicitKeys = Array.isArray(options?.contados_keys) ? options.contados_keys.map(String) : [];
+  const countedKeysSet = new Set<string>([
+    ...(metaRead.meta?.counted_keys || []),
+    ...explicitKeys,
+  ]);
+
+  const preservarNaoContados = inv.zera_por_lote !== 1 && inv.zera_nao_listados !== 1;
   const now = new Date().toISOString();
   const countedLoteIds = new Set<number>();
   const countedProdIds = new Set<number>();
   const prodsWithRealLotesInInv = new Set<number>();
 
   for (const item of itens) {
-    const itemFoiContado = countedKeysSet ? isInvItemCounted(item, countedKeysSet) : true;
-    if (!itemFoiContado && countedKeysSet !== null) {
+    const lotKey = `${Number(item.produto_id)}::N:${normalizeLoteLabel(item.numero_lote)}`;
+    const itemFoiContado = isInvItemCounted(item, countedKeysSet, { allowLegacyNoVal: !ambigValidadeSet.has(lotKey) });
+    if (!itemFoiContado) {
       continue;
     }
     const prodId = Number(item.produto_id);
     countedProdIds.add(prodId);
-    const numLoteNorm = String(item.numero_lote || '').trim().toUpperCase();
-    const isRealLote =
-      Boolean(item.lote_id) ||
-      (numLoteNorm !== '' && !['S/ LOTE', 'SEM LOTE', 'S/L', 'N/A', 'LOTE-PADRAO'].includes(numLoteNorm));
+    const numLoteNorm = normalizeLoteLabel(item.numero_lote);
+    const isRealLote = Boolean(item.lote_id) || (numLoteNorm !== 'S/ LOTE');
     if (isRealLote) {
       prodsWithRealLotesInInv.add(prodId);
     }
@@ -13567,61 +14117,68 @@ function executarFechamentoInventario(
   // 1. Ajuste Direto de Estoque apenas para itens efetivamente contados
   for (const item of itens) {
     const prodId = Number(item.produto_id);
-    const itemFoiContado = countedKeysSet ? isInvItemCounted(item, countedKeysSet) : true;
+    const lotKey = `${prodId}::N:${normalizeLoteLabel(item.numero_lote)}`;
+    const itemFoiContado = isInvItemCounted(item, countedKeysSet, { allowLegacyNoVal: !ambigValidadeSet.has(lotKey) });
     const qtdFisica = Math.max(0, round4(parseDecimal(item.quantidade_fisica, 0)));
-    const numLoteNorm = String(item.numero_lote || '').trim().toUpperCase();
-    const validadeNorm = item.data_validade && String(item.data_validade).trim()
-      ? String(item.data_validade).trim().slice(0, 10)
-      : null;
-    const isRealLote =
-      Boolean(item.lote_id) ||
-      (numLoteNorm !== '' && !['S/ LOTE', 'SEM LOTE', 'S/L', 'N/A', 'LOTE-PADRAO'].includes(numLoteNorm));
+    const numLoteNorm = normalizeLoteLabel(item.numero_lote);
+    const validadeNorm = normalizeValidadeStr(item.data_validade) || null;
+    const isRealLote = Boolean(item.lote_id) || (numLoteNorm !== 'S/ LOTE');
 
-    // Se há rastreamento de contagem e este item NÃO foi contado e o modo zera_por_lote/zera_nao_listados está desligado:
-    // Preserva integralmente o saldo atual do sistema sem gerar ajuste nem reverter movimentações concorrentes!
-    if (!itemFoiContado && aplicarSomenteContados) {
-      if (isRealLote) {
-        const loteLive = item.lote_id
-          ? (db.prepare('SELECT quantidade_atual FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(Number(item.lote_id), prodId) as any)
-          : null;
-        const saldoLive = round4(parseDecimal(loteLive?.quantidade_atual ?? item.quantidade_sistema, 0));
-        db.prepare('UPDATE itens_inventario SET quantidade_sistema = ?, quantidade_fisica = ?, diferenca = 0 WHERE id = ?')
-          .run(saldoLive, saldoLive, item.id);
-      } else {
-        const prodLive = db.prepare('SELECT quantidade_atual FROM produtos WHERE id = ?').get(prodId) as any;
-        const saldoLive = round4(parseDecimal(prodLive?.quantidade_atual ?? item.quantidade_sistema, 0));
-        db.prepare('UPDATE itens_inventario SET quantidade_sistema = ?, quantidade_fisica = ?, diferenca = 0 WHERE id = ?')
-          .run(saldoLive, saldoLive, item.id);
+    // Itens não contados ou sem comprovação preservam integralmente o saldo atual do sistema
+    if (!itemFoiContado) {
+      if (preservarNaoContados) {
+        if (isRealLote) {
+          const loteLive = item.lote_id
+            ? (db.prepare('SELECT quantidade_atual FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(Number(item.lote_id), prodId) as any)
+            : null;
+          const saldoLive = round4(parseDecimal(loteLive?.quantidade_atual ?? item.quantidade_sistema, 0));
+          db.prepare('UPDATE itens_inventario SET quantidade_sistema = ?, quantidade_fisica = ?, diferenca = 0 WHERE id = ?')
+            .run(saldoLive, saldoLive, item.id);
+        } else {
+          const prodLive = db.prepare('SELECT quantidade_atual FROM produtos WHERE id = ?').get(prodId) as any;
+          const saldoLive = round4(parseDecimal(prodLive?.quantidade_atual ?? item.quantidade_sistema, 0));
+          db.prepare('UPDATE itens_inventario SET quantidade_sistema = ?, quantidade_fisica = ?, diferenca = 0 WHERE id = ?')
+            .run(saldoLive, saldoLive, item.id);
+        }
       }
       continue;
     }
 
-    // Quando zera_por_lote ou zera_nao_listados estiver ativo e o item não foi contado, pula processamento direto para que o toggle decida
-    if (!itemFoiContado && countedKeysSet !== null) {
-      continue;
-    }
-
     if (isRealLote) {
-      // Resolve lote existente em lotes_estoque (por id ou por produto_id + numero_lote)
+      // Resolve lote existente em lotes_estoque respeitando (lote_id) ou (produto_id + numero_lote + data_validade)
       let loteRow: any = null;
       if (item.lote_id) {
         loteRow = db.prepare('SELECT * FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(Number(item.lote_id), prodId);
       }
       if (!loteRow && numLoteNorm) {
-        loteRow = db.prepare(`
-          SELECT * FROM lotes_estoque
-          WHERE produto_id = ?
-            AND UPPER(TRIM(numero_lote)) = ?
-            AND COALESCE(data_validade, '') = COALESCE(?, '')
-          LIMIT 1
-        `).get(prodId, numLoteNorm, validadeNorm || '');
-        if (!loteRow) {
+        if (validadeNorm) {
           loteRow = db.prepare(`
             SELECT * FROM lotes_estoque
             WHERE produto_id = ?
               AND UPPER(TRIM(numero_lote)) = ?
+              AND COALESCE(SUBSTR(TRIM(data_validade), 1, 10), '') = ?
+            LIMIT 1
+          `).get(prodId, numLoteNorm, validadeNorm);
+          // Não cruza com lote existente de outra validade diferente!
+        } else {
+          loteRow = db.prepare(`
+            SELECT * FROM lotes_estoque
+            WHERE produto_id = ?
+              AND UPPER(TRIM(numero_lote)) = ?
+              AND COALESCE(TRIM(data_validade), '') = ''
             LIMIT 1
           `).get(prodId, numLoteNorm);
+          if (!loteRow) {
+            const candidates = db.prepare(`
+              SELECT * FROM lotes_estoque
+              WHERE produto_id = ?
+                AND UPPER(TRIM(numero_lote)) = ?
+              LIMIT 2
+            `).all(prodId, numLoteNorm) as any[];
+            if (candidates.length === 1) {
+              loteRow = candidates[0];
+            }
+          }
         }
       }
 
@@ -13630,7 +14187,6 @@ function executarFechamentoInventario(
         const qtdSistemaReal = round4(parseDecimal(loteRow.quantidade_atual, 0));
         const diferenca = round4(qtdFisica - qtdSistemaReal);
 
-        // Atualiza item do inventário com o lote_id resolvido e diferença real aplicada
         db.prepare(`
           UPDATE itens_inventario
           SET lote_id = ?, numero_lote = ?, data_validade = COALESCE(?, data_validade),
@@ -13638,7 +14194,6 @@ function executarFechamentoInventario(
           WHERE id = ?
         `).run(loteId, loteRow.numero_lote || numLoteNorm, validadeNorm, qtdSistemaReal, qtdFisica, diferenca, item.id);
 
-        // Define diretamente o saldo físico apurado no lote (contagem = quantidade total existente)
         db.prepare(`
           UPDATE lotes_estoque
           SET quantidade_atual = ?,
@@ -13701,7 +14256,6 @@ function executarFechamentoInventario(
           );
         }
       } else {
-        // Novo lote adicionado no inventário que ainda não existia em lotes_estoque
         const loteNumFinal = numLoteNorm || 'LOTE-AVULSO';
         const infoLote = db.prepare(`
           INSERT INTO lotes_estoque (
@@ -13823,7 +14377,7 @@ function executarFechamentoInventario(
     }
   }
 
-  // 2. Efeito dos Toggles:
+  // 2. Efeito dos Toggles (já validado que confirmar_zeramento === true):
   if (inv.zera_por_lote === 1) {
     const countedLoteIdsArr = Array.from(countedLoteIds);
     const countedProdIdsArr = Array.from(countedProdIds);
@@ -13934,9 +14488,9 @@ function executarFechamentoInventario(
     }
   }
 
-  // Registra evento de finalização nos metadados de auditoria
-  upsertInvDraftMeta(areaSigla, invId, usuario, {
-    countedKeysMerge: explicitKeys || undefined,
+  // Registra evento de finalização nos metadados de auditoria (SEMPRE ao final, antes do COMMIT operacional)
+  return upsertInvDraftMetaWithSnapshot(areaSigla, invId, usuario, {
+    countedKeysMerge: explicitKeys.length > 0 ? explicitKeys : undefined,
     source: 'finalizar',
     updatedCount: countedProdIds.size,
   });
@@ -13958,6 +14512,7 @@ apiRouter.post('/inventarios', (req, res) => {
     centro_custo_id,
     zera_por_lote,
     zera_nao_listados,
+    confirmar_zeramento,
     observacao,
     finalizar,
     itens,
@@ -13969,20 +14524,37 @@ apiRouter.post('/inventarios', (req, res) => {
     return;
   }
 
+  const zeraPorLoteFlag = strictBoolFlag(zera_por_lote) ? 1 : 0;
+  const zeraNaoListadosFlag = strictBoolFlag(zera_nao_listados) ? 1 : 0;
+  const finalizarFlag = strictBoolFlag(finalizar);
+
   const dtFinal = data && String(data).trim() ? String(data).trim() : new Date().toISOString().slice(0, 10);
   const hrFinal = hora && String(hora).trim() ? String(hora).trim() : new Date().toTimeString().slice(0, 8);
   const codFinal = codigo && String(codigo).trim() ? String(codigo).trim().toUpperCase() : `INV-${new Date().getFullYear()}-${Date.now().toString().slice(-4)}`;
 
+  let metaSnapshot: CentralMetaSnapshot | null = null;
   try {
     const result = runInTransaction(() => {
-      // Busca dados do Centro de Custo para armazenar cópias seguras
       const ccRow = db.prepare('SELECT codigo, nome, empresa_id FROM centros_custo WHERE id = ?').get(Number(centro_custo_id)) as any;
       const ccCodigo = ccRow?.codigo || null;
       const ccNome = ccRow?.nome || null;
       const empId = ccRow?.empresa_id || 1;
       const uNome = user.nome || null;
 
-      // Insere o inventário
+      let itensDedup: any[] = [];
+      if (Array.isArray(itens)) {
+        const valid = validateAndDeduplicateIncomingInvItems(itens);
+        if (valid.conflitos.length > 0) {
+          throw new InvHttpError(
+            409,
+            'CONFLITO_DUPLICIDADE',
+            'Existem itens duplicados com contagens físicas divergentes no envio. Resolva antes de gravar.',
+            { conflitos_duplicidade: valid.conflitos }
+          );
+        }
+        itensDedup = valid.items;
+      }
+
       const info = db.prepare(`
         INSERT INTO inventarios_estoque (
           codigo, data, hora, empresa_id, centro_custo_id, centro_custo_codigo, centro_custo_nome,
@@ -13996,8 +14568,8 @@ apiRouter.post('/inventarios', (req, res) => {
         Number(centro_custo_id),
         ccCodigo,
         ccNome,
-        zera_por_lote ? 1 : 0,
-        zera_nao_listados ? 1 : 0,
+        zeraPorLoteFlag,
+        zeraNaoListadosFlag,
         observacao || null,
         user.id,
         uNome
@@ -14005,8 +14577,6 @@ apiRouter.post('/inventarios', (req, res) => {
 
       const invId = Number(info.lastInsertRowid);
 
-      // Deduplica e insere itens do inventário
-      const itensDedup = Array.isArray(itens) ? deduplicateIncomingInvItems(itens) : [];
       if (itensDedup.length > 0) {
         const insertItem = db.prepare(`
           INSERT INTO itens_inventario (
@@ -14025,7 +14595,7 @@ apiRouter.post('/inventarios', (req, res) => {
             Number(it.produto_id),
             it.lote_id ? Number(it.lote_id) : null,
             it.numero_lote || null,
-            it.data_validade || null,
+            normalizeValidadeStr(it.data_validade) || null,
             qtdSis,
             qtdFis,
             dif
@@ -14042,34 +14612,43 @@ apiRouter.post('/inventarios', (req, res) => {
           ...(Array.isArray(contados_keys) ? contados_keys.map(String) : []),
         ])
       );
-      const meta = upsertInvDraftMeta(areaSigla, invId, user, {
-        countedKeysReplace: contadosArray,
-        source: finalizar ? 'criar_e_finalizar' : 'criar_rascunho',
-        updatedCount: contadosArray.length || itensDedup.length,
-      });
 
-      // Se a ação for "SALVAR E FECHAR", executa imediatamente a rotina atômica
-      if (finalizar) {
-        executarFechamentoInventario(invId, user, {
+      let metaRes: { meta: InvDraftMeta; snapshot: CentralMetaSnapshot };
+      if (finalizarFlag) {
+        metaRes = executarFechamentoInventario(invId, user, {
           areaSigla,
-          contados_keys: contadosArray.length > 0 ? contadosArray : undefined,
+          contados_keys: contadosArray,
+          overrideHasTracking: true,
+          confirmar_zeramento: strictBoolFlag(confirmar_zeramento),
+        });
+      } else {
+        metaRes = upsertInvDraftMetaWithSnapshot(areaSigla, invId, user, {
+          countedKeysReplace: contadosArray,
+          source: 'criar_rascunho',
+          updatedCount: contadosArray.length || itensDedup.length,
         });
       }
+      metaSnapshot = metaRes.snapshot;
 
       return {
         id: invId,
         codigo: codFinal,
-        finalizado: finalizar ? 1 : 0,
-        server_seq: meta.server_seq,
-        saved_at: meta.last_saved_at,
+        finalizado: finalizarFlag ? 1 : 0,
+        server_seq: metaRes.meta.server_seq,
+        saved_at: metaRes.meta.last_saved_at,
       };
     });
 
     res.status(201).json({
-      message: finalizar ? 'Inventário finalizado e ajustes de estoque aplicados com sucesso!' : 'Inventário salvo como rascunho com sucesso!',
+      message: finalizarFlag ? 'Inventário finalizado e ajustes de estoque aplicados com sucesso!' : 'Inventário salvo como rascunho com sucesso!',
       ...result,
     });
   } catch (err: any) {
+    rollbackCentralMeta(metaSnapshot);
+    if (err instanceof InvHttpError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code, ...(err.details || {}) });
+      return;
+    }
     res.status(400).json({ error: 'Erro ao registrar inventário: ' + err.message });
   }
 });
@@ -14091,7 +14670,7 @@ apiRouter.put('/inventarios/:id', (req, res) => {
   }
 
   if (existing.finalizado === 1) {
-    res.status(409).json({ error: 'Inventário já finalizado. Registros concluídos são somente leitura.' });
+    res.status(409).json({ error: 'Inventário já finalizado. Registros concluídos são somente leitura.', code: 'INVENTARIO_JA_FINALIZADO' });
     return;
   }
 
@@ -14101,14 +14680,35 @@ apiRouter.put('/inventarios/:id', (req, res) => {
     centro_custo_id,
     zera_por_lote,
     zera_nao_listados,
+    confirmar_zeramento,
+    confirmar_legado_sem_rastreio,
     observacao,
     finalizar,
     itens,
     contados_keys,
   } = req.body || {};
 
+  const finalizarFlag = strictBoolFlag(finalizar);
+  const zeraPorLoteFlag = zera_por_lote !== undefined ? (strictBoolFlag(zera_por_lote) ? 1 : 0) : existing.zera_por_lote;
+  const zeraNaoListadosFlag = zera_nao_listados !== undefined ? (strictBoolFlag(zera_nao_listados) ? 1 : 0) : existing.zera_nao_listados;
+
+  let metaSnapshot: CentralMetaSnapshot | null = null;
   try {
     const out = runInTransaction(() => {
+      let itensDedup: any[] | null = null;
+      if (Array.isArray(itens)) {
+        const valid = validateAndDeduplicateIncomingInvItems(itens);
+        if (valid.conflitos.length > 0) {
+          throw new InvHttpError(
+            409,
+            'CONFLITO_DUPLICIDADE',
+            'Existem itens duplicados com contagens físicas divergentes no envio. Resolva antes de gravar.',
+            { conflitos_duplicidade: valid.conflitos }
+          );
+        }
+        itensDedup = valid.items;
+      }
+
       let ccCodigo = existing.centro_custo_codigo;
       let ccNome = existing.centro_custo_nome;
       if (centro_custo_id && Number(centro_custo_id) !== existing.centro_custo_id) {
@@ -14136,15 +14736,14 @@ apiRouter.put('/inventarios/:id', (req, res) => {
         centro_custo_id ? Number(centro_custo_id) : null,
         ccCodigo,
         ccNome,
-        zera_por_lote ? 1 : 0,
-        zera_nao_listados ? 1 : 0,
+        zeraPorLoteFlag,
+        zeraNaoListadosFlag,
         observacao !== undefined ? observacao : existing.observacao,
         invId
       );
 
       let itensDedupCount = 0;
-      if (Array.isArray(itens)) {
-        const itensDedup = deduplicateIncomingInvItems(itens);
+      if (itensDedup !== null) {
         itensDedupCount = itensDedup.length;
         db.prepare('DELETE FROM itens_inventario WHERE inventario_id = ?').run(invId);
 
@@ -14165,7 +14764,7 @@ apiRouter.put('/inventarios/:id', (req, res) => {
             Number(it.produto_id),
             it.lote_id ? Number(it.lote_id) : null,
             it.numero_lote || null,
-            it.data_validade || null,
+            normalizeValidadeStr(it.data_validade) || null,
             qtdSis,
             qtdFis,
             dif
@@ -14173,29 +14772,45 @@ apiRouter.put('/inventarios/:id', (req, res) => {
         }
       }
 
-      const meta = upsertInvDraftMeta(areaSigla, invId, user, {
-        countedKeysReplace: Array.isArray(contados_keys) ? contados_keys.map(String) : undefined,
-        source: finalizar ? 'salvar_e_fechar' : 'salvar_manual',
-        updatedCount: itensDedupCount,
-      });
+      const contadosFromItens = itensDedup
+        ? itensDedup.filter((it: any) => it?.contado === true).map((it: any) => buildInvItemKey(it))
+        : [];
+      const incomingContados = Array.isArray(contados_keys)
+        ? Array.from(new Set([...contados_keys.map(String), ...contadosFromItens]))
+        : undefined;
 
-      if (finalizar) {
-        executarFechamentoInventario(invId, user, {
+      let metaRes: { meta: InvDraftMeta; snapshot: CentralMetaSnapshot };
+      if (finalizarFlag) {
+        metaRes = executarFechamentoInventario(invId, user, {
           areaSigla,
-          contados_keys: Array.isArray(contados_keys) ? contados_keys.map(String) : undefined,
+          contados_keys: incomingContados,
+          confirmar_zeramento: strictBoolFlag(confirmar_zeramento),
+          confirmar_legado_sem_rastreio: strictBoolFlag(confirmar_legado_sem_rastreio),
+        });
+      } else {
+        metaRes = upsertInvDraftMetaWithSnapshot(areaSigla, invId, user, {
+          countedKeysReplace: incomingContados,
+          source: 'salvar_manual',
+          updatedCount: itensDedupCount,
         });
       }
+      metaSnapshot = metaRes.snapshot;
 
-      return { server_seq: meta.server_seq, saved_at: meta.last_saved_at };
+      return { server_seq: metaRes.meta.server_seq, saved_at: metaRes.meta.last_saved_at };
     });
 
     res.json({
-      message: finalizar ? 'Inventário finalizado e ajustes de saldo aplicados com sucesso!' : 'Inventário atualizado com sucesso!',
+      message: finalizarFlag ? 'Inventário finalizado e ajustes de saldo aplicados com sucesso!' : 'Inventário atualizado com sucesso!',
       id: invId,
-      finalizado: finalizar ? 1 : 0,
+      finalizado: finalizarFlag ? 1 : 0,
       ...out,
     });
   } catch (err: any) {
+    rollbackCentralMeta(metaSnapshot);
+    if (err instanceof InvHttpError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code, ...(err.details || {}) });
+      return;
+    }
     res.status(400).json({ error: 'Erro ao atualizar inventário: ' + err.message });
   }
 });
@@ -14216,7 +14831,7 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
     return;
   }
   if (existing.finalizado === 1) {
-    res.status(409).json({ error: 'Inventário já finalizado. Não é possível salvar alterações em inventário concluído.' });
+    res.status(409).json({ error: 'Inventário já finalizado. Não é possível salvar alterações em inventário concluído.', code: 'INVENTARIO_JA_FINALIZADO' });
     return;
   }
 
@@ -14230,18 +14845,50 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
     source,
   } = req.body || {};
 
+  let metaSnapshot: CentralMetaSnapshot | null = null;
   try {
     const result = runInTransaction(() => {
-      // Proteção contra sobrescrita por resposta/requisição fora de ordem quando base_server_seq é informado
-      const currentMeta = getInvDraftMeta(areaSigla, invId);
+      // Leitura falha fechada + proteção rigorosa contra sobrescrita por requisição obsoleta (base_server_seq)
+      const metaRead = getInvDraftMetaStatus(areaSigla, invId);
+      if (metaRead.status === 'error') {
+        throw new InvHttpError(
+          500,
+          'INV_META_READ_ERROR',
+          'Falha ao consultar versão de rastreio do inventário no banco central: ' + (metaRead.error || 'erro desconhecido')
+        );
+      }
+
+      const currentMeta = metaRead.meta;
       if (
         base_server_seq !== undefined &&
         base_server_seq !== null &&
         currentMeta &&
         Number(base_server_seq) < Number(currentMeta.server_seq)
       ) {
-        // Permite apenas se os itens não conflitarem? Para segurança contra stale request, avisa e recusa ou sinaliza conflito se for requisição antiga
-        // No fluxo normal a fila serializada atualiza server_seq a cada ACK.
+        throw new InvHttpError(
+          409,
+          'STALE_SERVER_SEQ',
+          `Conflito de concorrência/versão: sua tela está na versão #${base_server_seq}, mas o servidor já gravou a versão #${currentMeta.server_seq}. Recarregue os dados do inventário antes de prosseguir.`,
+          {
+            server_seq: currentMeta.server_seq,
+            last_saved_at: currentMeta.last_saved_at,
+            last_saved_by_nome: currentMeta.last_saved_by_nome,
+          }
+        );
+      }
+
+      let itensDedup: any[] = [];
+      if (Array.isArray(itens_atualizados) && itens_atualizados.length > 0) {
+        const valid = validateAndDeduplicateIncomingInvItems(itens_atualizados);
+        if (valid.conflitos.length > 0) {
+          throw new InvHttpError(
+            409,
+            'CONFLITO_DUPLICIDADE',
+            'Foram detectados itens duplicados com contagens físicas divergentes no lote incremental.',
+            { conflitos_duplicidade: valid.conflitos }
+          );
+        }
+        itensDedup = valid.items;
       }
 
       if (cabecalho && typeof cabecalho === 'object') {
@@ -14272,8 +14919,8 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
           ccIdNum,
           ccCodigo,
           ccNome,
-          cabecalho.zera_por_lote !== undefined ? (cabecalho.zera_por_lote ? 1 : 0) : existing.zera_por_lote,
-          cabecalho.zera_nao_listados !== undefined ? (cabecalho.zera_nao_listados ? 1 : 0) : existing.zera_nao_listados,
+          cabecalho.zera_por_lote !== undefined ? (strictBoolFlag(cabecalho.zera_por_lote) ? 1 : 0) : existing.zera_por_lote,
+          cabecalho.zera_nao_listados !== undefined ? (strictBoolFlag(cabecalho.zera_nao_listados) ? 1 : 0) : existing.zera_nao_listados,
           cabecalho.observacao !== undefined ? cabecalho.observacao : existing.observacao,
           invId
         );
@@ -14281,46 +14928,79 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
 
       let updatedCount = 0;
       let removedCount = 0;
+      const keysToRemove: string[] = [];
 
-      // Remoção incremental (apenas itens explicitamente excluídos da grade)
+      // Remoção incremental explícita (respeitando id específico ou produto+lote+validade)
       if (Array.isArray(itens_removidos) && itens_removidos.length > 0) {
         for (const rem of itens_removidos) {
           if (rem?.id) {
+            const rowToDel = db.prepare('SELECT id, produto_id, lote_id, numero_lote, data_validade FROM itens_inventario WHERE id = ? AND inventario_id = ?').get(Number(rem.id), invId) as any;
             const r = db.prepare('DELETE FROM itens_inventario WHERE id = ? AND inventario_id = ?').run(Number(rem.id), invId);
             removedCount += Number(r.changes || 0);
+            if (rowToDel) {
+              // Só remove chave de rastreio se não restar outra linha com a mesma chave no inventário
+              const kRem = buildInvItemKey(rowToDel);
+              const stillExists = db.prepare('SELECT id, produto_id, lote_id, numero_lote, data_validade FROM itens_inventario WHERE inventario_id = ? AND produto_id = ?').all(invId, Number(rowToDel.produto_id)) as any[];
+              if (!stillExists.some((s) => buildInvItemKey(s) === kRem)) {
+                keysToRemove.push(kRem);
+              }
+            }
           } else if (rem?.produto_id) {
             const pid = Number(rem.produto_id);
             const lid = rem.lote_id ? Number(rem.lote_id) : null;
             const lotNorm = normalizeLoteLabel(rem.numero_lote);
+            const valNorm = normalizeValidadeStr(rem.data_validade);
             if (lid) {
               const r = db.prepare('DELETE FROM itens_inventario WHERE inventario_id = ? AND produto_id = ? AND lote_id = ?').run(invId, pid, lid);
               removedCount += Number(r.changes || 0);
+              keysToRemove.push(`${pid}::L:${lid}`);
+            } else if (valNorm) {
+              const r = db.prepare(`
+                DELETE FROM itens_inventario
+                WHERE inventario_id = ? AND produto_id = ?
+                  AND (lote_id IS NULL OR lote_id = 0)
+                  AND UPPER(TRIM(COALESCE(NULLIF(TRIM(numero_lote), ''), 'S/ LOTE'))) = ?
+                  AND COALESCE(SUBSTR(TRIM(data_validade), 1, 10), '') = ?
+              `).run(invId, pid, lotNorm, valNorm);
+              removedCount += Number(r.changes || 0);
+              keysToRemove.push(`${pid}::N:${lotNorm}::V:${valNorm}`);
             } else {
               const r = db.prepare(`
                 DELETE FROM itens_inventario
                 WHERE inventario_id = ? AND produto_id = ?
                   AND (lote_id IS NULL OR lote_id = 0)
                   AND UPPER(TRIM(COALESCE(NULLIF(TRIM(numero_lote), ''), 'S/ LOTE'))) = ?
+                  AND COALESCE(TRIM(data_validade), '') = ''
               `).run(invId, pid, lotNorm);
               removedCount += Number(r.changes || 0);
+              keysToRemove.push(`${pid}::N:${lotNorm}`);
             }
           }
         }
       }
 
-      // Atualização/Inserção incremental apenas dos itens alterados (sem tocar nos outros milhares de itens)
-      if (Array.isArray(itens_atualizados) && itens_atualizados.length > 0) {
-        const itensDedup = deduplicateIncomingInvItems(itens_atualizados);
-        const findByIdStmt = db.prepare('SELECT id FROM itens_inventario WHERE id = ? AND inventario_id = ?');
+      // Atualização/Inserção incremental apenas dos itens alterados (sem excluir linhas existentes silenciosamente)
+      if (itensDedup.length > 0) {
+        const findByIdStmt = db.prepare('SELECT id, quantidade_fisica FROM itens_inventario WHERE id = ? AND inventario_id = ?');
         const findByLoteStmt = db.prepare(`
-          SELECT id FROM itens_inventario
+          SELECT id, quantidade_fisica FROM itens_inventario
           WHERE inventario_id = ? AND produto_id = ? AND lote_id = ?
           ORDER BY id ASC
         `);
-        const findByNormStmt = db.prepare(`
-          SELECT id FROM itens_inventario
+        const findByNormValStmt = db.prepare(`
+          SELECT id, quantidade_fisica FROM itens_inventario
           WHERE inventario_id = ? AND produto_id = ?
+            AND (lote_id IS NULL OR lote_id = 0)
             AND UPPER(TRIM(COALESCE(NULLIF(TRIM(numero_lote), ''), 'S/ LOTE'))) = ?
+            AND COALESCE(SUBSTR(TRIM(data_validade), 1, 10), '') = ?
+          ORDER BY id ASC
+        `);
+        const findByNormAnyBlankStmt = db.prepare(`
+          SELECT id, quantidade_fisica FROM itens_inventario
+          WHERE inventario_id = ? AND produto_id = ?
+            AND (lote_id IS NULL OR lote_id = 0)
+            AND UPPER(TRIM(COALESCE(NULLIF(TRIM(numero_lote), ''), 'S/ LOTE'))) = ?
+            AND COALESCE(TRIM(data_validade), '') = ''
           ORDER BY id ASC
         `);
         const updateStmt = db.prepare(`
@@ -14335,7 +15015,6 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
             quantidade_sistema, quantidade_fisica, diferenca
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `);
-        const deleteDupStmt = db.prepare('DELETE FROM itens_inventario WHERE id = ? AND inventario_id = ?');
 
         for (const it of itensDedup) {
           const pid = Number(it.produto_id);
@@ -14343,7 +15022,7 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
           const lid = it.lote_id ? Number(it.lote_id) : null;
           const lotStr = it.numero_lote ? String(it.numero_lote).trim() : 'S/ LOTE';
           const lotNorm = normalizeLoteLabel(lotStr);
-          const valStr = it.data_validade ? String(it.data_validade).trim().slice(0, 10) : null;
+          const valStr = normalizeValidadeStr(it.data_validade) || null;
           const qtdSis = parseDecimal(it.quantidade_sistema, 0);
           const qtdFis = Math.max(0, parseDecimal(it.quantidade_fisica !== undefined ? it.quantidade_fisica : qtdSis, 0));
           const dif = round4(qtdFis - qtdSis);
@@ -14357,15 +15036,29 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
             matchedRows = findByLoteStmt.all(invId, pid, lid) as any[];
           }
           if (matchedRows.length === 0) {
-            matchedRows = findByNormStmt.all(invId, pid, lotNorm) as any[];
+            if (valStr) {
+              matchedRows = findByNormValStmt.all(invId, pid, lotNorm, valStr) as any[];
+            } else {
+              matchedRows = findByNormAnyBlankStmt.all(invId, pid, lotNorm) as any[];
+            }
           }
 
-          if (matchedRows.length > 0) {
+          if (matchedRows.length > 1) {
+            // Nunca apaga duplicidade existente no banco silenciosamente! Rejeita se divergente para revisão manual.
+            const q0 = Math.max(0, round4(parseDecimal(matchedRows[0].quantidade_fisica, 0)));
+            const hasConflict = matchedRows.some((m) => Math.abs(Math.max(0, round4(parseDecimal(m.quantidade_fisica, 0))) - q0) > 1e-6);
+            if (hasConflict && !it.id) {
+              throw new InvHttpError(
+                409,
+                'CONFLITO_DUPLICIDADE',
+                `Existem múltiplas linhas conflitantes para o produto #${pid} (lote ${lotNorm}). Remova a linha duplicada explícita antes de salvar.`
+              );
+            }
             const keepId = Number(matchedRows[0].id);
             updateStmt.run(lid, lotStr, valStr, qtdSis, qtdFis, dif, keepId, invId);
-            for (let i = 1; i < matchedRows.length; i++) {
-              deleteDupStmt.run(Number(matchedRows[i].id), invId);
-            }
+          } else if (matchedRows.length === 1) {
+            const keepId = Number(matchedRows[0].id);
+            updateStmt.run(lid, lotStr, valStr, qtdSis, qtdFis, dif, keepId, invId);
           } else {
             insertStmt.run(invId, pid, lid, lotStr, valStr, qtdSis, qtdFis, dif);
           }
@@ -14376,24 +15069,37 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
       const keysFromItems = Array.isArray(itens_atualizados)
         ? itens_atualizados.filter((it: any) => it?.contado !== false).map((it: any) => buildInvItemKey(it))
         : [];
+      const uncountedKeysSet = new Set<string>();
+      for (const it of Array.isArray(itens_atualizados) ? itens_atualizados : []) {
+        if (it && it.produto_id && it.contado === false) {
+          const uk = buildInvItemKey(it);
+          keysToRemove.push(uk);
+          uncountedKeysSet.add(uk);
+        }
+      }
+
       const mergeKeys = Array.from(new Set([
         ...keysFromItems,
-        ...(Array.isArray(contados_keys) ? contados_keys.map(String) : []),
+        ...(Array.isArray(contados_keys)
+          ? contados_keys.map(String).filter((k) => !uncountedKeysSet.has(k))
+          : []),
       ]));
 
-      const meta = upsertInvDraftMeta(areaSigla, invId, user, {
+      const metaRes = upsertInvDraftMetaWithSnapshot(areaSigla, invId, user, {
         countedKeysMerge: mergeKeys,
+        countedKeysRemove: keysToRemove.length > 0 ? keysToRemove : undefined,
         source: source || 'auto_incremental',
         updatedCount,
         removedCount,
       });
+      metaSnapshot = metaRes.snapshot;
 
       return {
         ok: true,
         id: invId,
         client_seq: client_seq ?? null,
-        server_seq: meta.server_seq,
-        saved_at: meta.last_saved_at,
+        server_seq: metaRes.meta.server_seq,
+        saved_at: metaRes.meta.last_saved_at,
         updated_count: updatedCount,
         removed_count: removedCount,
       };
@@ -14401,6 +15107,11 @@ apiRouter.patch('/inventarios/:id/itens', (req, res) => {
 
     res.json(result);
   } catch (err: any) {
+    rollbackCentralMeta(metaSnapshot);
+    if (err instanceof InvHttpError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code, ...(err.details || {}) });
+      return;
+    }
     res.status(400).json({ error: 'Erro no salvamento incremental do inventário: ' + err.message });
   }
 });
@@ -14414,6 +15125,7 @@ apiRouter.get('/inventarios/:id/resumo-fechamento', (req, res) => {
   }
 
   try {
+    const areaSigla = String((req as any).areaSigla || 'ALM');
     const invId = Number(req.params.id);
     const inv = db.prepare('SELECT * FROM inventarios_estoque WHERE id = ?').get(invId) as any;
     if (!inv) {
@@ -14421,8 +15133,31 @@ apiRouter.get('/inventarios/:id/resumo-fechamento', (req, res) => {
       return;
     }
 
+    const metaRead = getInvDraftMetaStatus(areaSigla, invId);
+    if (metaRead.status === 'error') {
+      res.status(500).json({
+        error: 'Erro ao ler metadados de rastreio do inventário: ' + (metaRead.error || 'falha de leitura'),
+        code: 'INV_META_READ_ERROR',
+      });
+      return;
+    }
+
+    const limitParam = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
+    const offsetParam = Math.max(0, Number(req.query.offset || 0));
+
     const docRef = `Inventário Nº ${inv.codigo}`;
     const refInicio = inv.criado_em || `${inv.data} ${inv.hora || '00:00:00'}`;
+
+    const totalConcorrentesRow = db.prepare(`
+      SELECT COUNT(*) as total
+      FROM movimentacoes m
+      WHERE datetime(m.data_movimentacao) >= datetime(?)
+        AND COALESCE(m.documento_referencia, '') != ?
+        AND m.tipo IN ('entrada', 'saida', 'estorno_entrada', 'estorno_saida')
+        AND COALESCE(m.quantidade, 0) > 0
+        AND m.produto_id IN (SELECT DISTINCT produto_id FROM itens_inventario WHERE inventario_id = ?)
+    `).get(refInicio, docRef, invId) as any;
+    const totalConcorrentes = Number(totalConcorrentesRow?.total || 0);
 
     const movConcorrentes = db.prepare(`
       SELECT m.id, m.tipo, m.motivo_diverso, m.quantidade, m.numero_lote, m.documento_referencia, m.data_movimentacao,
@@ -14431,16 +15166,67 @@ apiRouter.get('/inventarios/:id/resumo-fechamento', (req, res) => {
       JOIN produtos p ON m.produto_id = p.id
       WHERE datetime(m.data_movimentacao) >= datetime(?)
         AND COALESCE(m.documento_referencia, '') != ?
+        AND m.tipo IN ('entrada', 'saida', 'estorno_entrada', 'estorno_saida')
+        AND COALESCE(m.quantidade, 0) > 0
         AND m.produto_id IN (SELECT DISTINCT produto_id FROM itens_inventario WHERE inventario_id = ?)
-      ORDER BY datetime(m.data_movimentacao) DESC
-      LIMIT 50
-    `).all(refInicio, docRef, invId) as any[];
+      ORDER BY datetime(m.data_movimentacao) DESC, m.id DESC
+      LIMIT ? OFFSET ?
+    `).all(refInicio, docRef, invId, limitParam, offsetParam) as any[];
+
+    let requisicoesAbertasNaoEfetivas = 0;
+    const reqRow = db.prepare(`
+      SELECT COUNT(DISTINCT r.id) as total
+      FROM requisicoes r
+      JOIN itens_requisicao ir ON ir.requisicao_id = r.id
+      WHERE r.status IN ('pendente', 'aguardando_atendimento', 'em_separacao')
+        AND datetime(r.data_solicitacao) >= datetime(?)
+        AND ir.produto_id IN (SELECT DISTINCT produto_id FROM itens_inventario WHERE inventario_id = ?)
+    `).get(refInicio, invId) as any;
+    requisicoesAbertasNaoEfetivas = Number(reqRow?.total || 0);
+
+    const itensRaw = db.prepare(`
+      SELECT ii.*, p.codigo as produto_codigo, p.nome as produto_nome,
+             COALESCE(ii.numero_lote, le.numero_lote, 'S/ LOTE') as numero_lote,
+             COALESCE(ii.data_validade, le.data_validade) as data_validade
+      FROM itens_inventario ii
+      JOIN produtos p ON ii.produto_id = p.id
+      LEFT JOIN lotes_estoque le ON ii.lote_id = le.id
+      WHERE ii.inventario_id = ?
+      ORDER BY ii.id ASC
+    `).all(invId) as any[];
+
+    const dupCheck = inspectDbDuplicateInvItems(itensRaw);
+    const countedSet = metaRead.meta ? new Set(metaRead.meta.counted_keys) : null;
+    const ambigValidadeSet = buildAmbiguousLotValidadeSet(itensRaw);
+
+    let itensSemComprovacao = 0;
+    if (!countedSet) {
+      itensSemComprovacao = itensRaw.length;
+    } else {
+      for (const it of itensRaw) {
+        const lotKey = `${Number(it.produto_id)}::N:${normalizeLoteLabel(it.numero_lote)}`;
+        if (!isInvItemCounted(it, countedSet, { allowLegacyNoVal: !ambigValidadeSet.has(lotKey) })) {
+          // Contagem explicitamente rastreada: fora do set = "Não contado" (preservado)
+        }
+      }
+    }
 
     res.json({
       inventario_id: invId,
       finalizado: inv.finalizado,
+      zera_por_lote: inv.zera_por_lote === 1,
+      zera_nao_listados: inv.zera_nao_listados === 1,
+      rastreio_contagem_disponivel: metaRead.status === 'found',
+      itens_sem_comprovacao: itensSemComprovacao,
+      conflitos_duplicidade: dupCheck.conflitos,
+      duplicidades_identicas: dupCheck.duplicidadesIdenticas,
       movimentacoes_concorrentes: movConcorrentes,
-      total_concorrentes: movConcorrentes.length,
+      total_concorrentes: totalConcorrentes,
+      total_exibido: movConcorrentes.length,
+      limit_concorrentes: limitParam,
+      offset_concorrentes: offsetParam,
+      possui_mais_concorrentes: offsetParam + movConcorrentes.length < totalConcorrentes,
+      requisicoes_abertas_nao_efetivas: requisicoesAbertasNaoEfetivas,
     });
   } catch (err: any) {
     res.status(500).json({ error: 'Erro ao verificar pré-condições de fechamento: ' + err.message });
@@ -14457,18 +15243,27 @@ apiRouter.post('/inventarios/:id/fechar', (req, res) => {
 
   const areaSigla = String((req as any).areaSigla || 'ALM');
   const invId = Number(req.params.id);
-  const { contados_keys } = req.body || {};
+  const { contados_keys, confirmar_zeramento, confirmar_legado_sem_rastreio } = req.body || {};
 
+  let metaSnapshot: CentralMetaSnapshot | null = null;
   try {
     runInTransaction(() => {
-      executarFechamentoInventario(invId, user, {
+      const metaRes = executarFechamentoInventario(invId, user, {
         areaSigla,
         contados_keys: Array.isArray(contados_keys) ? contados_keys.map(String) : undefined,
+        confirmar_zeramento: strictBoolFlag(confirmar_zeramento),
+        confirmar_legado_sem_rastreio: strictBoolFlag(confirmar_legado_sem_rastreio),
       });
+      metaSnapshot = metaRes.snapshot;
     });
 
     res.json({ message: 'Inventário concluído e fechado com sucesso! Saldos ajustados atomicamente.' });
   } catch (err: any) {
+    rollbackCentralMeta(metaSnapshot);
+    if (err instanceof InvHttpError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code, ...(err.details || {}) });
+      return;
+    }
     res.status(400).json({ error: 'Erro ao finalizar inventário: ' + err.message });
   }
 });
@@ -14502,6 +15297,17 @@ apiRouter.get('/inventarios/:id/auditoria', (req, res) => {
       return;
     }
 
+    const metaRead = getInvDraftMetaStatus(areaSigla, invId);
+    if (metaRead.status === 'error') {
+      res.status(500).json({
+        error: 'Erro ao ler metadados de auditoria do inventário no banco central: ' + (metaRead.error || 'falha de leitura'),
+        code: 'INV_META_READ_ERROR',
+      });
+      return;
+    }
+    const meta = metaRead.meta;
+    const fullHistory = getInvFullSaveHistory(areaSigla, invId, meta);
+
     const docRef = `Inventário Nº ${inv.codigo}`;
     const movs = db.prepare(`
       SELECT
@@ -14523,7 +15329,21 @@ apiRouter.get('/inventarios/:id/auditoria', (req, res) => {
       ...classificarMovimentacaoKardex(m),
     }));
 
+    const limitParam = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
+    const offsetParam = Math.max(0, Number(req.query.offset || 0));
     const refInicio = inv.criado_em || `${inv.data} ${inv.hora || '00:00:00'}`;
+
+    const totalConcorrentesRow = db.prepare(`
+      SELECT COUNT(*) as total
+      FROM movimentacoes m
+      WHERE datetime(m.data_movimentacao) >= datetime(?)
+        AND COALESCE(m.documento_referencia, '') != ?
+        AND m.tipo IN ('entrada', 'saida', 'estorno_entrada', 'estorno_saida')
+        AND COALESCE(m.quantidade, 0) > 0
+        AND m.produto_id IN (SELECT DISTINCT produto_id FROM itens_inventario WHERE inventario_id = ?)
+    `).get(refInicio, docRef, invId) as any;
+    const totalConcorrentes = Number(totalConcorrentesRow?.total || 0);
+
     const movsConcorrentes = db.prepare(`
       SELECT
         m.id, m.tipo, m.motivo_diverso, m.quantidade, m.numero_lote, m.documento_referencia, m.data_movimentacao,
@@ -14534,20 +15354,34 @@ apiRouter.get('/inventarios/:id/auditoria', (req, res) => {
       LEFT JOIN usuarios u ON m.usuario_id = u.id
       WHERE datetime(m.data_movimentacao) >= datetime(?)
         AND COALESCE(m.documento_referencia, '') != ?
+        AND m.tipo IN ('entrada', 'saida', 'estorno_entrada', 'estorno_saida')
+        AND COALESCE(m.quantidade, 0) > 0
         AND m.produto_id IN (SELECT DISTINCT produto_id FROM itens_inventario WHERE inventario_id = ?)
-      ORDER BY datetime(m.data_movimentacao) DESC
-      LIMIT 100
-    `).all(refInicio, docRef, invId) as any[];
+      ORDER BY datetime(m.data_movimentacao) DESC, m.id DESC
+      LIMIT ? OFFSET ?
+    `).all(refInicio, docRef, invId, limitParam, offsetParam) as any[];
 
-    const meta = getInvDraftMeta(areaSigla, invId);
+    let requisicoesAbertasNaoEfetivas = 0;
+    const reqRow = db.prepare(`
+      SELECT COUNT(DISTINCT r.id) as total
+      FROM requisicoes r
+      JOIN itens_requisicao ir ON ir.requisicao_id = r.id
+      WHERE r.status IN ('pendente', 'aguardando_atendimento', 'em_separacao')
+        AND datetime(r.data_solicitacao) >= datetime(?)
+        AND ir.produto_id IN (SELECT DISTINCT produto_id FROM itens_inventario WHERE inventario_id = ?)
+    `).get(refInicio, invId) as any;
+    requisicoesAbertasNaoEfetivas = Number(reqRow?.total || 0);
 
     const limitacoesAuditoria: string[] = [
       'Limitação estrutural de schema (preservado sem alterações): a tabela itens_inventario não possui colunas nativas de usuario_id, data_hora_contagem ou flag contado por linha.',
     ];
     if (!meta) {
       limitacoesAuditoria.push(
-        'Inventário sem histórico complementar de salvamento automático/incremental (registro anterior à Etapa 2 ou criado sem rastreio individual). O operador de cada alteração individual e a data/hora por item não podem ser comprovados historicamente ("Não comprovada").'
+        'Inventário sem histórico complementar de salvamento automático/incremental (registro legado ou criado sem rastreio individual). O operador de cada alteração individual e a data/hora por item não podem ser comprovados historicamente ("Não comprovada").'
       );
+    }
+    if (fullHistory.incomplete && fullHistory.reason) {
+      limitacoesAuditoria.push(`Histórico de salvamentos incompleto: ${fullHistory.reason}`);
     }
     if (inv.finalizado === 1 && movsEnriched.length === 0) {
       limitacoesAuditoria.push(
@@ -14576,7 +15410,14 @@ apiRouter.get('/inventarios/:id/auditoria', (req, res) => {
       documento_referencia: docRef,
       movimentacoes_inventario: movsEnriched,
       movimentacoes_concorrentes: movsConcorrentes,
-      historico_salvamentos: meta?.save_history || [],
+      total_concorrentes: totalConcorrentes,
+      total_exibido: movsConcorrentes.length,
+      possui_mais_concorrentes: offsetParam + movsConcorrentes.length < totalConcorrentes,
+      requisicoes_abertas_nao_efetivas: requisicoesAbertasNaoEfetivas,
+      historico_salvamentos: fullHistory.events,
+      historico_total_eventos: fullHistory.events.length,
+      historico_incompleto: fullHistory.incomplete,
+      historico_primeiro_seq: fullHistory.firstSeq,
       rastreio_contagem_disponivel: Boolean(meta),
       total_itens_rastreados_contados: meta ? meta.counted_keys.length : null,
       limitacoes_auditoria: limitacoesAuditoria,
@@ -14602,6 +15443,16 @@ apiRouter.get('/inventarios/:id/conciliacao', (req, res) => {
       res.status(404).json({ error: 'Inventário não encontrado' });
       return;
     }
+
+    const metaRead = getInvDraftMetaStatus(areaSigla, invId);
+    if (metaRead.status === 'error') {
+      res.status(500).json({
+        error: 'Erro ao ler metadados de rastreio do inventário: ' + (metaRead.error || 'falha de leitura'),
+        code: 'INV_META_READ_ERROR',
+      });
+      return;
+    }
+    const meta = metaRead.meta;
 
     const docRef = `Inventário Nº ${inv.codigo}`;
     const itens = db.prepare(`
@@ -14633,24 +15484,27 @@ apiRouter.get('/inventarios/:id/conciliacao', (req, res) => {
       ORDER BY m.id ASC
     `).all(docRef) as any[];
 
-    const meta = getInvDraftMeta(areaSigla, invId);
     const countedSet = meta ? new Set(meta.counted_keys) : null;
+    const ambigValidadeSet = buildAmbiguousLotValidadeSet(itens);
 
-    // Agrupa movimentações por (produto_id + lote normalizado)
     const movsByKey = new Map<string, any[]>();
     const movIdsMatched = new Set<number>();
     for (const m of movs) {
-      const k = `${Number(m.produto_id)}::${normalizeLoteLabel(m.numero_lote)}`;
+      const valNorm = normalizeValidadeStr(m.data_validade);
+      const k = `${Number(m.produto_id)}::${normalizeLoteLabel(m.numero_lote)}::${valNorm}`;
+      const kNoVal = `${Number(m.produto_id)}::${normalizeLoteLabel(m.numero_lote)}`;
       if (!movsByKey.has(k)) movsByKey.set(k, []);
       movsByKey.get(k)!.push(m);
+      if (!valNorm) {
+        if (!movsByKey.has(kNoVal)) movsByKey.set(kNoVal, []);
+        movsByKey.get(kNoVal)!.push(m);
+      }
     }
 
-    // Conta ocorrências na grade para detectar eventual duplicidade de linhas em inventários legados
-    const itemKeyCount = new Map<string, number>();
-    for (const it of itens) {
-      const k = `${Number(it.produto_id)}::${normalizeLoteLabel(it.numero_lote)}`;
-      itemKeyCount.set(k, (itemKeyCount.get(k) || 0) + 1);
-    }
+    const dupInspection = inspectDbDuplicateInvItems(itens);
+    const dupRowIdSet = new Set<number>();
+    for (const c of dupInspection.conflitos) for (const id of c.row_ids) dupRowIdSet.add(id);
+    for (const d of dupInspection.duplicidadesIdenticas) for (const id of d.row_ids) dupRowIdSet.add(id);
 
     const linhas: any[] = [];
     const resumo: Record<string, number> = {
@@ -14666,8 +15520,10 @@ apiRouter.get('/inventarios/:id/conciliacao', (req, res) => {
 
     for (const it of itens) {
       const lotLabel = normalizeLoteLabel(it.numero_lote);
-      const k = `${Number(it.produto_id)}::${lotLabel}`;
-      const matchedMovs = movsByKey.get(k) || [];
+      const valNorm = normalizeValidadeStr(it.data_validade);
+      const k = `${Number(it.produto_id)}::${lotLabel}::${valNorm}`;
+      const kNoVal = `${Number(it.produto_id)}::${lotLabel}`;
+      const matchedMovs = movsByKey.get(k) || (!valNorm ? (movsByKey.get(kNoVal) || []) : []);
       for (const mm of matchedMovs) movIdsMatched.add(Number(mm.id));
 
       const qSis = round4(parseDecimal(it.quantidade_sistema, 0));
@@ -14686,8 +15542,9 @@ apiRouter.get('/inventarios/:id/conciliacao', (req, res) => {
       }
       const netMov = round4(somaEntradaMov - somaSaidaMov);
 
-      const contado = countedSet ? isInvItemCounted(it, countedSet) : null;
-      const dupLinhas = (itemKeyCount.get(k) || 0) > 1;
+      const lotKey = `${Number(it.produto_id)}::N:${lotLabel}`;
+      const contado = countedSet ? isInvItemCounted(it, countedSet, { allowLegacyNoVal: !ambigValidadeSet.has(lotKey) }) : null;
+      const dupLinhas = dupRowIdSet.has(Number(it.id));
 
       let statusConciliacao = 'DIVERGENCIA_QUANTIDADE_CONFERENCIA';
       let detalhe = '';
@@ -14695,8 +15552,11 @@ apiRouter.get('/inventarios/:id/conciliacao', (req, res) => {
       if (dupLinhas || matchedMovs.length > 1) {
         statusConciliacao = 'POSSIVEL_DUPLICIDADE';
         detalhe = dupLinhas
-          ? 'Linha duplicada no mesmo inventário para este produto/lote.'
+          ? 'Linha duplicada no mesmo inventário para este produto/lote/validade.'
           : `${matchedMovs.length} movimentações encontradas para o mesmo produto/lote neste inventário.`;
+      } else if (contado === null && matchedMovs.length === 0) {
+        statusConciliacao = Math.abs(dif) < 1e-6 ? 'CONFORMIDADE_SEM_AJUSTE' : 'DIVERGENCIA_QUANTIDADE_CONFERENCIA';
+        detalhe = 'Registro legado sem comprovação granular de contagem ("Não comprovada").';
       } else if (contado === false && matchedMovs.length === 0 && Math.abs(dif) < 1e-6) {
         statusConciliacao = 'NAO_CONTADO_SEM_MOVIMENTO';
         detalhe = 'Item não contado e sem ajuste no Kardex.';
@@ -14816,7 +15676,10 @@ apiRouter.delete('/inventarios/:id', (req, res) => {
   }
 
   if (existing.finalizado === 1) {
-    res.status(400).json({ error: 'Inventários finalizados não podem ser excluídos por exigência de auditoria e conformidade fiscal.' });
+    res.status(409).json({
+      error: 'Inventários finalizados não podem ser excluídos por exigência de auditoria e conformidade fiscal.',
+      code: 'INVENTARIO_JA_FINALIZADO',
+    });
     return;
   }
 
@@ -14825,10 +15688,12 @@ apiRouter.delete('/inventarios/:id', (req, res) => {
       db.prepare('DELETE FROM itens_inventario WHERE inventario_id = ?').run(invId);
       db.prepare('DELETE FROM inventarios_estoque WHERE id = ?').run(invId);
     });
-    try {
-      const central = getCentralDb();
-      central.prepare('DELETE FROM rascunhos_formularios WHERE UPPER(area_sigla) = UPPER(?) AND modulo = ?').run(areaSigla, `inv_meta_${invId}`);
-    } catch {}
+    const central = getCentralDb();
+    central.prepare('DELETE FROM rascunhos_formularios WHERE UPPER(area_sigla) = UPPER(?) AND (modulo = ? OR modulo LIKE ?)').run(
+      areaSigla,
+      `inv_meta_${invId}`,
+      `inv_meta_hist_${invId}_%`
+    );
     res.json({ message: 'Inventário em rascunho excluído com sucesso.' });
   } catch (err: any) {
     res.status(500).json({ error: 'Erro ao excluir inventário: ' + err.message });
