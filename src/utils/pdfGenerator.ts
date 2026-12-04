@@ -2444,15 +2444,40 @@ export async function generateDashboardBIPDF(params: {
 // ============================================================================
 // 9. KARDEX INDIVIDUAL OU GERAL (PDF / IMPRESSÃO DIRETA)
 // ============================================================================
+export const KARDEX_PDF_COLUNAS_DEFAULT = [
+  'data_hora',
+  'categoria',
+  'operacao',
+  'documento',
+  'lote_validade',
+  'cc_fornecedor',
+  'operador',
+  'entrada',
+  'saida',
+  'saldo_apos',
+];
+
 export async function generateKardexPDF(params: {
   kardexData?: any;
   kardexGeralData?: any;
   modo: 'individual' | 'geral';
   currentUser?: Usuario | null;
   activeUnidade?: EmpresaUnidade | null;
+  filtrosDescricao?: string[];
+  colunasSelecionadas?: string[];
   mode?: PdfOutputMode;
 }): Promise<PdfGeneratedDocument> {
-  const { kardexData, kardexGeralData, modo, currentUser, activeUnidade, mode = 'print' } = params;
+  const {
+    kardexData,
+    kardexGeralData,
+    modo,
+    currentUser,
+    activeUnidade,
+    filtrosDescricao = [],
+    colunasSelecionadas,
+    mode = 'print',
+  } = params;
+
   const doc = new jsPDF({
     orientation: 'landscape',
     unit: 'mm',
@@ -2464,75 +2489,187 @@ export async function generateKardexPDF(params: {
   const areaSigla = currentUser?.area_sigla || 'ALM';
   const protocolo = `KARDEX-${Date.now()}`;
 
+  const periodoObj = modo === 'individual' ? kardexData?.periodo : kardexGeralData?.periodo;
+  const periodoStr = periodoObj
+    ? `${String(periodoObj.data_inicio || '').split('-').reverse().join('/')} a ${String(periodoObj.data_fim || '').split('-').reverse().join('/')}`
+    : 'Período não informado';
+
   let currentY = await drawInstitutionalHeader(doc, {
     titulo,
-    subtitulo: `Relatório oficial de movimentações e saldo — Área: ${areaSigla}`,
+    subtitulo: `Relatório oficial auditado de movimentações e saldos — Área: ${areaSigla} • Período: ${periodoStr}`,
     protocolo,
     activeUnidade,
     currentUser,
   });
 
-  if (modo === 'individual' && kardexData) {
-    const prod = kardexData.produto;
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.text(`Produto: ${prod.codigo} - ${prod.nome} (UND: ${prod.unidade_medida})`, 12, currentY);
-    currentY += 5;
+  if (filtrosDescricao.length > 0) {
+    doc.setFillColor(241, 245, 249);
+    doc.rect(12, currentY - 1, pageWidth - 24, 6.5, 'F');
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(51, 65, 85);
+    const filtrosLine = `Filtros aplicados: ${filtrosDescricao.join(' | ')}`;
+    const splitF = doc.splitTextToSize(filtrosLine, pageWidth - 28);
+    doc.text(splitF[0], 14, currentY + 3.2);
+    currentY += 8;
+  }
 
-    const rows = (kardexData.movimentacoes || []).map((m: any) => [
-      formatDataHoraBrasilia(m.data_movimentacao),
-      m.motivo_diverso || m.tipo,
-      m.documento_referencia || '—',
-      m.numero_lote || 'S/LOTE',
-      m.data_validade ? m.data_validade.slice(0, 10).split('-').reverse().join('/') : '—',
-      m.entrada > 0 ? `+${m.entrada}` : '—',
-      m.saida > 0 ? `-${m.saida}` : '—',
-      String(m.saldo_apos),
-      m.usuario_nome || '—',
-    ]);
+  const colsAtivas = Array.isArray(colunasSelecionadas) && colunasSelecionadas.length > 0
+    ? colunasSelecionadas
+    : KARDEX_PDF_COLUNAS_DEFAULT;
+
+  const formatNumK = (n: any) => {
+    const v = Number(n || 0);
+    return Number.isInteger(v) ? String(v) : v.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 4 });
+  };
+
+  if (modo === 'individual' && kardexData) {
+    const prod = kardexData.produto || {};
+    const totGeral = kardexData.totais_gerais || {
+      saldo_inicial: kardexData.saldo_inicial ?? 0,
+      total_entradas: kardexData.total_entradas ?? 0,
+      total_saidas: kardexData.total_saidas ?? 0,
+      saldo_final: kardexData.saldo_final ?? 0,
+    };
+    const totFilt = kardexData.totais_filtrados;
+    const filtrosAtivos = Boolean(kardexData.filtros_ativos);
 
     autoTable(doc, {
       startY: currentY,
-      head: [['Data / Hora', 'Operação', 'Doc. Ref.', 'Lote', 'Validade', 'Entrada', 'Saída', 'Saldo Pós', 'Operador']],
-      body: rows.length > 0 ? rows : [['—', 'Nenhuma movimentação no período', '—', '—', '—', '—', '—', '—', '—']],
+      body: [
+        [
+          'Produto:',
+          `${prod.codigo || ''} - ${prod.nome || ''} (${prod.unidade_medida || ''})`,
+          'Saldo Atual Cadastro:',
+          `${formatNumK(prod.quantidade_atual)} ${prod.unidade_medida || ''}`,
+        ],
+        [
+          'Saldo Anterior Real:',
+          `${formatNumK(totGeral.saldo_inicial)} ${prod.unidade_medida || ''}`,
+          'Entradas / Saídas Reais:',
+          `+${formatNumK(totGeral.total_entradas)} / -${formatNumK(totGeral.total_saidas)} | Saldo Final Real: ${formatNumK(totGeral.saldo_final)}`,
+        ],
+        ...(filtrosAtivos && totFilt
+          ? [[
+              'Recorte Filtrado:',
+              `${totFilt.quantidade_movimentos || 0} movimento(s) exibido(s)`,
+              'Entradas / Saídas Filtradas:',
+              `+${formatNumK(totFilt.total_entradas)} / -${formatNumK(totFilt.total_saidas)} (Saldo pós histórico preservado)`,
+            ]]
+          : []),
+      ],
+      theme: 'grid',
+      margin: { left: 12, right: 12 },
+      styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
+      columnStyles: {
+        0: { fontStyle: 'bold', fillColor: [248, 250, 252], cellWidth: 34 },
+        2: { fontStyle: 'bold', fillColor: [248, 250, 252], cellWidth: 42 },
+      },
+    });
+
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 18) + 4;
+
+    const COL_META: Record<string, { header: string; value: (m: any) => string }> = {
+      data_hora: { header: 'Data / Hora', value: (m) => m.data_hora_formatada || formatDateTimeBrasilia(m.data_movimentacao) },
+      categoria: { header: 'Categoria', value: (m) => m.categoria_movimento_label || m.tipo || '—' },
+      operacao: { header: 'Operação / Motivo', value: (m) => `${m.motivo_diverso || m.tipo || '—'}${m.observacao ? ` (${m.observacao})` : ''}` },
+      documento: { header: 'Documento', value: (m) => m.documento_referencia || '—' },
+      lote_validade: {
+        header: 'Lote / Validade',
+        value: (m) => `${m.numero_lote || 'S/ LOTE'}${m.data_validade ? ` · Val: ${formatDateBrasilia(m.data_validade)}` : ''}`,
+      },
+      cc_fornecedor: { header: 'Centro Custo / Fornec.', value: (m) => m.centro_custo_nome || m.fornecedor_nome || '—' },
+      operador: { header: 'Operador', value: (m) => m.usuario_nome || 'Sistema' },
+      entrada: { header: 'Entrada (+)', value: (m) => (Number(m.entrada || 0) > 0 ? `+${formatNumK(m.entrada)}` : '—') },
+      saida: { header: 'Saída (-)', value: (m) => (Number(m.saida || 0) > 0 ? `-${formatNumK(m.saida)}` : '—') },
+      saldo_apos: { header: 'Saldo Pós Hist.', value: (m) => formatNumK(m.saldo_apos) },
+    };
+
+    const colsValid = colsAtivas.filter((c) => Boolean(COL_META[c]));
+    const headers = colsValid.map((c) => COL_META[c].header);
+    const rows = (kardexData.movimentacoes || []).map((m: any) => colsValid.map((c) => COL_META[c].value(m)));
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [headers],
+      body: rows.length > 0 ? rows : [headers.map((_, idx) => (idx === 1 ? 'Nenhuma movimentação encontrada para os filtros selecionados' : '—'))],
       theme: 'grid',
       margin: { left: 12, right: 12, bottom: 18 },
-      styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
+      styles: { fontSize: 7.2, cellPadding: 1.8, textColor: [30, 41, 59], overflow: 'linebreak' },
       headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: [248, 250, 252] },
     });
   } else if (modo === 'geral' && kardexGeralData) {
+    const resGeral = kardexGeralData.resumo_geral;
+    const resFilt = kardexGeralData.resumo_filtrado;
+    if (resGeral) {
+      autoTable(doc, {
+        startY: currentY,
+        body: [
+          [
+            'Produtos Listados:',
+            String(kardexGeralData.total_produtos ?? (kardexGeralData.produtos || []).length),
+            'Totais Reais dos Produtos:',
+            `Entradas: +${formatNumK(resGeral.total_entradas)} | Saídas: -${formatNumK(resGeral.total_saidas)} (${resGeral.quantidade_movimentos || 0} movs)`,
+          ],
+          ...(kardexGeralData.filtros_ativos && resFilt
+            ? [[
+                'Recorte Filtrado:',
+                `${resFilt.quantidade_movimentos || 0} mov(s) exibida(s)`,
+                'Totais Filtrados:',
+                `Entradas: +${formatNumK(resFilt.total_entradas)} | Saídas: -${formatNumK(resFilt.total_saidas)} (Saldo Pós real preservado)`,
+              ]]
+            : []),
+        ],
+        theme: 'grid',
+        margin: { left: 12, right: 12 },
+        styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
+        columnStyles: {
+          0: { fontStyle: 'bold', fillColor: [248, 250, 252], cellWidth: 34 },
+          2: { fontStyle: 'bold', fillColor: [248, 250, 252], cellWidth: 44 },
+        },
+      });
+      currentY = ((doc as any).lastAutoTable?.finalY || currentY + 14) + 4;
+    }
+
+    const COL_META_GERAL: Record<string, { header: string; value: (p: any, item: any, m: any) => string }> = {
+      data_hora: { header: 'Data / Hora', value: (_p, _i, m) => (m ? (m.data_hora_formatada || formatDateTimeBrasilia(m.data_movimentacao)) : '—') },
+      categoria: { header: 'Categoria', value: (_p, _i, m) => (m ? (m.categoria_movimento_label || m.tipo) : '—') },
+      operacao: { header: 'Operação / Motivo', value: (_p, _i, m) => (m ? (m.motivo_diverso || m.tipo || '—') : 'Sem movimentações') },
+      documento: { header: 'Documento', value: (_p, _i, m) => (m ? (m.documento_referencia || '—') : '—') },
+      lote_validade: { header: 'Lote / Validade', value: (_p, _i, m) => (m ? `${m.numero_lote || 'S/ LOTE'}${m.data_validade ? ` · ${formatDateBrasilia(m.data_validade)}` : ''}` : '—') },
+      cc_fornecedor: { header: 'CC / Fornec.', value: (_p, _i, m) => (m ? (m.centro_custo_nome || m.fornecedor_nome || '—') : '—') },
+      operador: { header: 'Operador', value: (_p, _i, m) => (m ? (m.usuario_nome || 'Sistema') : '—') },
+      entrada: { header: 'Entrada (+)', value: (_p, _i, m) => (m && Number(m.entrada || 0) > 0 ? `+${formatNumK(m.entrada)}` : '—') },
+      saida: { header: 'Saída (-)', value: (_p, _i, m) => (m && Number(m.saida || 0) > 0 ? `-${formatNumK(m.saida)}` : '—') },
+      saldo_apos: { header: 'Saldo Pós Hist.', value: (_p, item, m) => (m ? formatNumK(m.saldo_apos) : formatNumK(item.saldo_final)) },
+    };
+
+    const colsValid = colsAtivas.filter((c) => Boolean(COL_META_GERAL[c]));
+    const headers = ['Cód.', 'Produto', 'UND', 'Ini. / Final Real', ...colsValid.map((c) => COL_META_GERAL[c].header)];
+
     const rows: any[] = [];
     (kardexGeralData.produtos || []).forEach((item: any) => {
-      const p = item.produto;
-      if (item.movimentacoes.length === 0) {
-        rows.push([p.codigo, p.nome, p.unidade_medida, item.saldo_inicial, item.total_entradas, item.total_saidas, item.saldo_final, 'Sem movimentações', '—', '—', '—']);
+      const p = item.produto || {};
+      const saldosResumo = `${formatNumK(item.saldo_inicial)} / ${formatNumK(item.saldo_final)}`;
+      if (!item.movimentacoes || item.movimentacoes.length === 0) {
+        rows.push([p.codigo, p.nome, p.unidade_medida, saldosResumo, ...colsValid.map((c) => COL_META_GERAL[c].value(p, item, null))]);
       } else {
         item.movimentacoes.forEach((m: any) => {
-          rows.push([
-            p.codigo,
-            p.nome,
-            p.unidade_medida,
-            item.saldo_inicial,
-            formatDataHoraBrasilia(m.data_movimentacao),
-            m.motivo_diverso || m.tipo,
-            m.documento_referencia || '—',
-            m.numero_lote || 'S/LOTE',
-            m.entrada > 0 ? `+${m.entrada}` : `-${m.saida}`,
-            String(m.saldo_apos),
-            m.usuario_nome || '—',
-          ]);
+          rows.push([p.codigo, p.nome, p.unidade_medida, saldosResumo, ...colsValid.map((c) => COL_META_GERAL[c].value(p, item, m))]);
         });
       }
     });
 
     autoTable(doc, {
       startY: currentY,
-      head: [['Cód.', 'Produto', 'UND', 'Ini.', 'Data / Hora', 'Operação', 'Doc.', 'Lote', 'Qtd', 'Saldo', 'Operador']],
-      body: rows.length > 0 ? rows : [['—', 'Nenhum produto movimentado no período', '—', '—', '—', '—', '—', '—', '—', '—', '—']],
+      head: [headers],
+      body: rows.length > 0 ? rows : [headers.map((_, idx) => (idx === 1 ? 'Nenhum produto movimentado para os filtros selecionados' : '—'))],
       theme: 'grid',
       margin: { left: 12, right: 12, bottom: 18 },
-      styles: { fontSize: 7, cellPadding: 1.8, textColor: [30, 41, 59] },
+      styles: { fontSize: 6.8, cellPadding: 1.6, textColor: [30, 41, 59], overflow: 'linebreak' },
       headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: [248, 250, 252] },
     });
   }
 
@@ -2542,18 +2679,58 @@ export async function generateKardexPDF(params: {
 }
 
 // ============================================================================
-// 10. RELATÓRIO DE INVENTÁRIO DO ESTOQUE (PDF)
+// 10. RELATÓRIO DE INVENTÁRIO DO ESTOQUE (PDF — RESPEITA FILTROS E COLUNAS)
 // ============================================================================
+export const INVENTARIO_PDF_COLUNAS_DEFAULT = [
+  'codigo',
+  'produto',
+  'grupo',
+  'subgrupo',
+  'lote',
+  'validade',
+  'unidade',
+  'qtd_sistema',
+  'qtd_fisica',
+  'diferenca',
+  'situacao_contagem',
+];
+
 export async function generateInventarioRelatorioPDF(params: {
   inventario: any;
   itens: any[];
   currentUser?: Usuario | null;
   activeUnidade?: EmpresaUnidade | null;
+  colunasSelecionadas?: string[];
+  filtrosDescricao?: string[];
+  progressoResumo?: {
+    total?: number;
+    contados?: number;
+    naoContados?: number;
+    zeros?: number;
+    conformes?: number;
+    entradas?: number;
+    saidas?: number;
+  };
   mode?: PdfOutputMode;
 }): Promise<PdfGeneratedDocument> {
-  const { inventario, itens = [], currentUser, activeUnidade, mode = 'print' } = params;
+  const {
+    inventario,
+    itens = [],
+    currentUser,
+    activeUnidade,
+    colunasSelecionadas,
+    filtrosDescricao = [],
+    progressoResumo,
+    mode = 'print',
+  } = params;
+
+  const colsAtivas = Array.isArray(colunasSelecionadas) && colunasSelecionadas.length > 0
+    ? colunasSelecionadas
+    : INVENTARIO_PDF_COLUNAS_DEFAULT;
+
+  const orientation: 'portrait' | 'landscape' = colsAtivas.length > 7 ? 'landscape' : 'portrait';
   const doc = new jsPDF({
-    orientation: 'portrait',
+    orientation,
     unit: 'mm',
     format: 'a4',
   });
@@ -2570,49 +2747,91 @@ export async function generateInventarioRelatorioPDF(params: {
     currentUser,
   });
 
+  const resumoStr = progressoResumo
+    ? `Total: ${progressoResumo.total ?? itens.length} | Contados: ${progressoResumo.contados ?? '—'} (Zeros: ${progressoResumo.zeros ?? 0}) | Não contados: ${progressoResumo.naoContados ?? '—'} | Conformes: ${progressoResumo.conformes ?? 0} | Div(+): ${progressoResumo.entradas ?? 0} | Div(-): ${progressoResumo.saidas ?? 0}`
+    : `Itens exibidos neste relatório: ${itens.length}`;
+
   autoTable(doc, {
     startY: currentY,
     body: [
-      ['Código do Inventário:', inventario.codigo, 'Data / Hora:', `${inventario.data} ${inventario.hora || ''}`],
+      ['Código do Inventário:', inventario.codigo, 'Data / Hora:', `${inventario.data || ''} ${inventario.hora || ''}`],
       ['Centro de Custo:', `${inventario.centro_custo_codigo || ''} - ${inventario.centro_custo_nome || ''}`, 'Situação:', inventario.finalizado === 1 ? 'FINALIZADO' : 'RASCUNHO EM ABERTO'],
-      ['Responsável:', inventario.usuario_nome || currentUser?.nome || '—', 'Total de Itens:', String(itens.length)],
+      ['Responsável / Criador:', inventario.usuario_nome || currentUser?.nome || 'Não comprovada', 'Itens Exportados:', String(itens.length)],
+      ['Resumo de Conferência:', { content: resumoStr, colSpan: 3 }],
+      ...(filtrosDescricao.length > 0 ? [['Filtros Aplicados:', { content: filtrosDescricao.join(' | '), colSpan: 3 }]] : []),
       ['Observações:', { content: inventario.observacao || '—', colSpan: 3 }],
     ],
     theme: 'grid',
     margin: { left: 12, right: 12 },
-    styles: { fontSize: 8, cellPadding: 2.5, textColor: [30, 41, 59] },
-    columnStyles: { 0: { fontStyle: 'bold', fillColor: [248, 250, 252], cellWidth: 38 }, 2: { fontStyle: 'bold', fillColor: [248, 250, 252], cellWidth: 30 } },
+    styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
+    columnStyles: {
+      0: { fontStyle: 'bold', fillColor: [248, 250, 252], cellWidth: 38 },
+      2: { fontStyle: 'bold', fillColor: [248, 250, 252], cellWidth: 34 },
+    },
   });
 
-  currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 6;
+  currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 5;
 
+  const fmtQtd = (v: any) => {
+    const n = Number(v || 0);
+    return Number.isInteger(n) ? String(n) : n.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 4 });
+  };
+
+  const resolveSituacaoContagem = (it: any): string => {
+    const dif = Number(it.quantidade_fisica || 0) - Number(it.quantidade_sistema || 0);
+    const qFis = Number(it.quantidade_fisica || 0);
+    if (it.contado === false) return 'Não contado';
+    if (it.contado === null || it.contado === undefined) {
+      if (Math.abs(dif) < 1e-6) return 'Não comprovada (sem dif.)';
+      return dif > 0 ? 'Divergência (+)' : 'Divergência (-)';
+    }
+    if (qFis === 0) return dif < 0 ? 'Contado Zero (-)' : 'Contado Zero (=)';
+    if (Math.abs(dif) < 1e-6) return 'Contado Conforme';
+    return dif > 0 ? 'Divergência (+)' : 'Divergência (-)';
+  };
+
+  const COL_MAP: Record<string, { header: string; value: (it: any, dif: number) => string }> = {
+    codigo: { header: 'Código', value: (it) => it.produto_codigo || '—' },
+    produto: { header: 'Produto', value: (it) => it.produto_nome || '—' },
+    grupo: { header: 'Grupo', value: (it) => it.grupo_nome || '—' },
+    subgrupo: { header: 'Subgrupo', value: (it) => it.subgrupo_nome || '—' },
+    lote: { header: 'Lote', value: (it) => it.numero_lote || 'S/ LOTE' },
+    validade: { header: 'Validade', value: (it) => (it.data_validade ? String(it.data_validade).slice(0, 10).split('-').reverse().join('/') : '—') },
+    unidade: { header: 'UND', value: (it) => it.unidade_medida || '—' },
+    qtd_sistema: { header: 'Saldo Ref.', value: (it) => fmtQtd(it.quantidade_sistema) },
+    qtd_fisica: { header: 'Contagem Física', value: (it) => (it.contado === false ? '— (Não cont.)' : fmtQtd(it.quantidade_fisica)) },
+    diferenca: { header: 'Diferença', value: (it, dif) => (it.contado === false ? '0 (Preserv.)' : (dif > 0 ? `+${fmtQtd(dif)}` : fmtQtd(dif))) },
+    situacao_contagem: { header: 'Status Conferência', value: (it) => resolveSituacaoContagem(it) },
+  };
+
+  const validCols = colsAtivas.filter((c) => Boolean(COL_MAP[c]));
+  const headRow = validCols.map((c) => COL_MAP[c].header);
   const rows = itens.map((it: any) => {
     const dif = Number(it.quantidade_fisica || 0) - Number(it.quantidade_sistema || 0);
-    return [
-      it.produto_codigo || '—',
-      it.produto_nome || '—',
-      it.numero_lote || 'S/LOTE',
-      it.data_validade ? it.data_validade.slice(0, 10).split('-').reverse().join('/') : '—',
-      String(it.quantidade_sistema || 0),
-      String(it.quantidade_fisica || 0),
-      dif > 0 ? `+${dif}` : String(dif),
-    ];
+    return validCols.map((c) => COL_MAP[c].value(it, dif));
   });
 
   autoTable(doc, {
     startY: currentY,
-    head: [['Código', 'Produto', 'Lote', 'Validade', 'Qtd Sistema', 'Qtd Física', 'Diferença']],
-    body: rows.length > 0 ? rows : [['—', 'Nenhum item no inventário', '—', '—', '0', '0', '0']],
+    head: [headRow],
+    body: rows.length > 0 ? rows : [headRow.map((_, idx) => (idx === 1 ? 'Nenhum item encontrado para os filtros aplicados' : '—'))],
     theme: 'grid',
     margin: { left: 12, right: 12, bottom: 18 },
-    styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
+    styles: {
+      fontSize: validCols.length > 8 ? 6.8 : 7.3,
+      cellPadding: 1.6,
+      textColor: [30, 41, 59],
+      overflow: 'linebreak',
+    },
     headStyles: { fillColor: [13, 148, 136], textColor: [255, 255, 255], fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: [248, 250, 252] },
   });
 
   drawInstitutionalFooters(doc, protocolo);
-  const filename = `inventario_${inventario.codigo.toLowerCase()}_${Date.now()}.pdf`;
+  const filename = `inventario_${String(inventario.codigo || 'relatorio').toLowerCase()}_${Date.now()}.pdf`;
   return finalizeJsPDF(doc, filename, titulo, mode);
 }
+
 
 
 

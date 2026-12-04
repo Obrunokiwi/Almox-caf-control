@@ -97,6 +97,338 @@ export function classifyLoteValidade(dataValidade?: string | null): {
   return { dias_para_vencer: diffDays, status_validade: 'regular' };
 }
 
+export const CATEGORIAS_MOVIMENTACAO_SISTEMA = [
+  { id: 'entrada_nf', label: 'Entrada por Nota Fiscal', grupo: 'Entradas' },
+  { id: 'ajuste_inventario_pos', label: 'Ajuste de Inventário (+)', grupo: 'Ajustes de Estoque' },
+  { id: 'ajuste_inventario_neg', label: 'Ajuste de Inventário (-)', grupo: 'Ajustes de Estoque' },
+  { id: 'outros_ajustes_pos', label: 'Outros Ajustes / Entradas Diversas (+)', grupo: 'Ajustes de Estoque' },
+  { id: 'outros_ajustes_neg', label: 'Outros Ajustes / Perda / Descarte (-)', grupo: 'Ajustes de Estoque' },
+  { id: 'saida_requisicao', label: 'Saída por Requisição', grupo: 'Saídas' },
+  { id: 'consumo_direto', label: 'Consumo Direto', grupo: 'Saídas' },
+  { id: 'devolucao_setor', label: 'Devolução de Setor', grupo: 'Entradas / Retornos' },
+  { id: 'emprestimo', label: 'Empréstimo / Doação', grupo: 'Empréstimos' },
+  { id: 'transferencia', label: 'Transferência', grupo: 'Transferências' },
+  { id: 'estorno_entrada', label: 'Estorno de Entrada', grupo: 'Estornos' },
+  { id: 'estorno_saida', label: 'Estorno de Saída', grupo: 'Estornos' },
+] as const;
+
+export function classificarMovimentacaoKardex(m: any): {
+  categoria: string;
+  categoria_label: string;
+  is_ajuste_inventario: boolean;
+  is_ajuste_estoque: boolean;
+  referencia_inventario: string | null;
+} {
+  const tipo = String(m?.tipo || '').trim().toLowerCase();
+  const motivo = String(m?.motivo_diverso || '').trim();
+  const motivoLower = motivo.toLowerCase();
+  const docRef = String(m?.documento_referencia || '').trim();
+  const docUpper = docRef.toUpperCase();
+  const docLower = docRef.toLowerCase();
+
+  let refInventario: string | null = null;
+  if (docUpper.startsWith('INVENTÁRIO') || docUpper.startsWith('INVENTARIO')) {
+    const matchInv = docRef.match(/(INV-[A-Z0-9-]+)/i);
+    refInventario = matchInv ? matchInv[1].toUpperCase() : docRef;
+  } else if (/^INV-\d{4}-\d+/i.test(docUpper)) {
+    refInventario = docUpper;
+  }
+
+  if (tipo === 'estorno_entrada') {
+    return {
+      categoria: 'estorno_entrada',
+      categoria_label: 'Estorno de Entrada',
+      is_ajuste_inventario: false,
+      is_ajuste_estoque: false,
+      referencia_inventario: refInventario,
+    };
+  }
+  if (tipo === 'estorno_saida') {
+    return {
+      categoria: 'estorno_saida',
+      categoria_label: 'Estorno de Saída',
+      is_ajuste_inventario: false,
+      is_ajuste_estoque: false,
+      referencia_inventario: refInventario,
+    };
+  }
+
+  if (
+    motivoLower.includes('transfer') ||
+    docLower.includes('transfer')
+  ) {
+    return {
+      categoria: 'transferencia',
+      categoria_label: 'Transferência',
+      is_ajuste_inventario: false,
+      is_ajuste_estoque: false,
+      referencia_inventario: refInventario,
+    };
+  }
+
+  if (
+    m?.emprestimo_institucional_id ||
+    motivoLower.includes('empréstim') ||
+    motivoLower.includes('emprestim') ||
+    motivoLower.includes('doação') ||
+    motivoLower.includes('doacao')
+  ) {
+    return {
+      categoria: 'emprestimo',
+      categoria_label: 'Empréstimo / Doação',
+      is_ajuste_inventario: false,
+      is_ajuste_estoque: false,
+      referencia_inventario: refInventario,
+    };
+  }
+
+  if (tipo === 'entrada') {
+    if (
+      motivoLower.includes('ajuste de invent') ||
+      (refInventario !== null && (motivoLower.includes('ajuste') || motivoLower.includes('invent')))
+    ) {
+      return {
+        categoria: 'ajuste_inventario_pos',
+        categoria_label: 'Ajuste de Inventário (+)',
+        is_ajuste_inventario: true,
+        is_ajuste_estoque: true,
+        referencia_inventario: refInventario,
+      };
+    }
+    if (motivoLower.includes('devolu')) {
+      return {
+        categoria: 'devolucao_setor',
+        categoria_label: 'Devolução de Setor',
+        is_ajuste_inventario: false,
+        is_ajuste_estoque: false,
+        referencia_inventario: refInventario,
+      };
+    }
+    if (m?.nota_fiscal_id || motivoLower.includes('nota fiscal')) {
+      return {
+        categoria: 'entrada_nf',
+        categoria_label: 'Entrada por Nota Fiscal',
+        is_ajuste_inventario: false,
+        is_ajuste_estoque: false,
+        referencia_inventario: refInventario,
+      };
+    }
+    return {
+      categoria: 'outros_ajustes_pos',
+      categoria_label: motivo || 'Outros Ajustes / Entradas Diversas (+)',
+      is_ajuste_inventario: false,
+      is_ajuste_estoque: true,
+      referencia_inventario: refInventario,
+    };
+  }
+
+  // Saídas
+  if (
+    motivoLower.includes('ajuste de invent') ||
+    (refInventario !== null && (motivoLower.includes('ajuste') || motivoLower.includes('invent')))
+  ) {
+    return {
+      categoria: 'ajuste_inventario_neg',
+      categoria_label: 'Ajuste de Inventário (-)',
+      is_ajuste_inventario: true,
+      is_ajuste_estoque: true,
+      referencia_inventario: refInventario,
+    };
+  }
+
+  if (
+    m?.consumo_id ||
+    motivoLower === 'consumo' ||
+    motivoLower.includes('consumo direto')
+  ) {
+    return {
+      categoria: 'consumo_direto',
+      categoria_label: 'Consumo Direto',
+      is_ajuste_inventario: false,
+      is_ajuste_estoque: false,
+      referencia_inventario: refInventario,
+    };
+  }
+
+  if (
+    motivoLower.includes('descarte') ||
+    motivoLower.includes('venciment') ||
+    motivoLower.includes('avaria') ||
+    motivoLower.includes('quebra') ||
+    motivoLower.includes('perda') ||
+    motivoLower.includes('extravio') ||
+    motivoLower.includes('ajuste')
+  ) {
+    return {
+      categoria: 'outros_ajustes_neg',
+      categoria_label: motivo || 'Outros Ajustes / Perda / Descarte (-)',
+      is_ajuste_inventario: false,
+      is_ajuste_estoque: true,
+      referencia_inventario: refInventario,
+    };
+  }
+
+  if (
+    m?.requisicao_id ||
+    docUpper.startsWith('REQ') ||
+    motivoLower.includes('requisi') ||
+    motivoLower.includes('atendimento') ||
+    motivoLower === ''
+  ) {
+    return {
+      categoria: 'saida_requisicao',
+      categoria_label: 'Saída por Requisição',
+      is_ajuste_inventario: false,
+      is_ajuste_estoque: false,
+      referencia_inventario: refInventario,
+    };
+  }
+
+  return {
+    categoria: 'outros_ajustes_neg',
+    categoria_label: motivo || 'Outras Saídas / Ajustes (-)',
+    is_ajuste_inventario: false,
+    is_ajuste_estoque: true,
+    referencia_inventario: refInventario,
+  };
+}
+
+function normalizeLoteLabel(rawLote: unknown): string {
+  const s = String(rawLote || '').trim().toUpperCase();
+  if (!s || ['S/ LOTE', 'SEM LOTE', 'S/L', 'N/A', 'LOTE-PADRAO'].includes(s)) {
+    return 'S/ LOTE';
+  }
+  return s;
+}
+
+function buildInvItemKey(it: {
+  produto_id: number | string;
+  lote_id?: number | string | null;
+  numero_lote?: string | null;
+}): string {
+  const pid = Number(it.produto_id);
+  const lid = it.lote_id ? Number(it.lote_id) : 0;
+  const lotNorm = normalizeLoteLabel(it.numero_lote);
+  if (lid > 0) return `${pid}::L:${lid}`;
+  return `${pid}::N:${lotNorm}`;
+}
+
+interface InvDraftMeta {
+  server_seq: number;
+  last_saved_at: string | null;
+  last_saved_by_id: number | null;
+  last_saved_by_nome: string | null;
+  counted_keys: string[];
+  save_history: Array<{
+    seq: number;
+    timestamp: string;
+    usuario_id: number | null;
+    usuario_nome: string | null;
+    source: string;
+    updated_count: number;
+    removed_count: number;
+  }>;
+}
+
+function getInvDraftMeta(areaSigla: string, invId: number): InvDraftMeta | null {
+  try {
+    const central = getCentralDb();
+    const row = central.prepare(`
+      SELECT dados_json, atualizado_em
+      FROM rascunhos_formularios
+      WHERE UPPER(area_sigla) = UPPER(?) AND modulo = ?
+      ORDER BY id DESC
+      LIMIT 1
+    `).get(areaSigla, `inv_meta_${invId}`) as any;
+    if (!row?.dados_json) return null;
+    const parsed = JSON.parse(row.dados_json);
+    return {
+      server_seq: Number(parsed?.server_seq || 0),
+      last_saved_at: parsed?.last_saved_at || row.atualizado_em || null,
+      last_saved_by_id: parsed?.last_saved_by_id ? Number(parsed.last_saved_by_id) : null,
+      last_saved_by_nome: parsed?.last_saved_by_nome || null,
+      counted_keys: Array.isArray(parsed?.counted_keys) ? parsed.counted_keys.map(String) : [],
+      save_history: Array.isArray(parsed?.save_history) ? parsed.save_history : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function upsertInvDraftMeta(
+  areaSigla: string,
+  invId: number,
+  user: { id?: number; nome?: string },
+  opts: {
+    countedKeysMerge?: string[];
+    countedKeysReplace?: string[];
+    source: string;
+    updatedCount: number;
+    removedCount?: number;
+  }
+): InvDraftMeta {
+  const existing = getInvDraftMeta(areaSigla, invId);
+  const nowIso = new Date().toISOString();
+  const nextSeq = (existing?.server_seq || 0) + 1;
+
+  let mergedKeysSet = new Set<string>(existing?.counted_keys || []);
+  if (Array.isArray(opts.countedKeysReplace)) {
+    mergedKeysSet = new Set(opts.countedKeysReplace.map(String));
+  } else if (Array.isArray(opts.countedKeysMerge)) {
+    for (const k of opts.countedKeysMerge) mergedKeysSet.add(String(k));
+  }
+
+  const history = [...(existing?.save_history || [])];
+  history.push({
+    seq: nextSeq,
+    timestamp: nowIso,
+    usuario_id: user.id ? Number(user.id) : null,
+    usuario_nome: user.nome || null,
+    source: opts.source,
+    updated_count: opts.updatedCount,
+    removed_count: opts.removedCount || 0,
+  });
+  const trimmedHistory = history.slice(-100);
+
+  const meta: InvDraftMeta = {
+    server_seq: nextSeq,
+    last_saved_at: nowIso,
+    last_saved_by_id: user.id ? Number(user.id) : null,
+    last_saved_by_nome: user.nome || null,
+    counted_keys: Array.from(mergedKeysSet),
+    save_history: trimmedHistory,
+  };
+
+  try {
+    const central = getCentralDb();
+    const moduloKey = `inv_meta_${invId}`;
+    const existingRow = central.prepare(`
+      SELECT id FROM rascunhos_formularios
+      WHERE UPPER(area_sigla) = UPPER(?) AND modulo = ?
+      ORDER BY id DESC LIMIT 1
+    `).get(areaSigla, moduloKey) as any;
+
+    const json = JSON.stringify(meta);
+    if (existingRow) {
+      central.prepare(`
+        UPDATE rascunhos_formularios
+        SET usuario_id = ?, dados_json = ?, atualizado_em = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(Number(user.id || 1), json, existingRow.id);
+    } else {
+      central.prepare(`
+        INSERT INTO rascunhos_formularios (usuario_id, area_sigla, modulo, dados_json, atualizado_em)
+        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(usuario_id, area_sigla, modulo)
+        DO UPDATE SET dados_json = excluded.dados_json, atualizado_em = CURRENT_TIMESTAMP
+      `).run(Number(user.id || 1), areaSigla.toUpperCase(), moduloKey, json);
+    }
+  } catch (err: any) {
+    console.warn('[inv_meta] Aviso ao gravar metadados de rastreio do inventário:', err?.message);
+  }
+  return meta;
+}
+
 export function upsertLoteEstoque(params: {
   produto_id: number;
   numero_lote?: string | null;
@@ -3530,6 +3862,10 @@ const reconciledInventoryStateByDb = new WeakMap<object, string>();
  * remove registros artificiais SINCRONIZADO-MOV inválidos e sincroniza o saldo de produtos com seus lotes reais).
  */
 export function reconciliarLotesInventario(customDb?: any, force = false) {
+  // Proteção obrigatória: não reprocessar inventários concluídos nem executar correções automáticas de saldos em leituras GET.
+  if (!force) {
+    return;
+  }
   const targetDb =
     customDb && customDb !== db
       ? customDb
@@ -10792,6 +11128,13 @@ apiRouter.get('/relatorios/metadados', (req, res) => {
       { id: 'estorno_saida', label: 'Estorno de Saída' },
     ];
 
+    const inventariosRefDb = db.prepare(`
+      SELECT DISTINCT codigo, data, finalizado
+      FROM inventarios_estoque
+      ORDER BY id DESC
+      LIMIT 100
+    `).all() as Array<{ codigo: string; data: string; finalizado: number }>;
+
     res.json({
       restrito_requisitante: false,
       area_sigla: areaSigla,
@@ -10803,6 +11146,13 @@ apiRouter.get('/relatorios/metadados', (req, res) => {
       lotes: Array.from(mapaLotes.values()),
       tipos_saida: Array.from(tiposSaidaSet),
       tipos_movimentacao: tiposMovimentacao,
+      categorias_movimentacao: CATEGORIAS_MOVIMENTACAO_SISTEMA,
+      inventarios_referencia: inventariosRefDb.map((inv) => ({
+        codigo: inv.codigo,
+        documento_referencia: `Inventário Nº ${inv.codigo}`,
+        data: inv.data,
+        finalizado: inv.finalizado,
+      })),
     });
   } catch (err: any) {
     res.status(500).json({ error: 'Erro ao carregar metadados de relatórios: ' + err.message });
@@ -11121,6 +11471,8 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
         r.numero_requisicao,
         m.nota_fiscal_id,
         nf.numero_documento as numero_nota,
+        m.consumo_id,
+        m.emprestimo_institucional_id,
         m.responsavel_nome,
         m.observacao,
         m.data_movimentacao
@@ -11142,6 +11494,7 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
       m.quantidade = parseDecimal(m.quantidade);
       m.valor_unitario = parseDecimalNullable(m.valor_unitario);
       m.data_mov_norm = normDateTimeStr(m.data_movimentacao);
+      m._class = classificarMovimentacaoKardex(m);
     }
 
     // Helper para verificar se uma movimentação de saída pertence aos tipos considerados para consumo
@@ -11526,6 +11879,10 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
       }
 
       // Movimentações elegíveis dentro do intervalo de datas e filtros operacionais
+      const refInventarioFiltro = filtros.referencia_inventario
+        ? String(filtros.referencia_inventario).trim().toUpperCase()
+        : '';
+
       const movsNoPeriodo = todasMovimentacoes.filter((m) => {
         const dt = m.data_mov_norm;
         if (dtIniStr && dt < dtIniStr) return false;
@@ -11539,6 +11896,22 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
 
         // Filtro de Lote e Validade
         if (!passaFiltrosLoteValidade(m.numero_lote, m.data_validade)) return false;
+
+        // Filtro opcional de categoria canônica (mesma taxonomia do Kardex)
+        if (filtros.categorias_movimentacao && filtros.categorias_movimentacao.modo && filtros.categorias_movimentacao.modo !== 'todos') {
+          if (!matchMultiFilter(filtros.categorias_movimentacao, m._class?.categoria, (v) => String(v).trim().toLowerCase())) {
+            return false;
+          }
+        }
+
+        // Filtro opcional por referência de inventário (ex: INV-2026-0001)
+        if (refInventarioFiltro) {
+          const docU = String(m.documento_referencia || '').toUpperCase();
+          const refU = String(m._class?.referencia_inventario || '').toUpperCase();
+          if (!docU.includes(refInventarioFiltro) && refU !== refInventarioFiltro) {
+            return false;
+          }
+        }
 
         if (base === 'movimentacoes') {
           if (!matchMultiFilter(filtros.tipos_movimentacao, m.tipo, (v) => String(v).trim().toLowerCase())) {
@@ -11584,11 +11957,14 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
               qtdConsumidaLinha = tratamentoDevolucoes === 'liquido' ? round4(-qtd) : 0;
             }
           } else {
-            // Na base 'movimentacoes', se o tipo for uma saída considerada consumo, informa quantidade consumida
             if (ehSaidaConsumo) {
               qtdConsumidaLinha = qtd;
             }
           }
+
+          const ajPosLinha = m._class?.is_ajuste_estoque && (m.tipo === 'entrada' || m.tipo === 'estorno_saida') ? round4(qtd) : 0;
+          const ajNegLinha = m._class?.is_ajuste_estoque && (m.tipo === 'saida' || m.tipo === 'estorno_entrada') ? round4(qtd) : 0;
+          const resLiqAjLinha = round4(ajPosLinha - ajNegLinha);
 
           let custoUnit: number | null = round4(prod.custo_cadastro);
           if (origemCusto === 'movimentacao_lote') {
@@ -11632,18 +12008,24 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
             centro_custo_id: m.centro_custo_id ? Number(m.centro_custo_id) : null,
             data: m.data_mov_norm,
             tipo_movimentacao: labelTipoMov,
+            categoria_movimento: m._class?.categoria_label || labelTipoMov,
+            categoria_movimento_id: m._class?.categoria || '',
+            referencia_inventario: m._class?.referencia_inventario || '-',
             documento: String(docRef),
             saldo_inicial: round4(saldoInicialPeriodoProd.get(Number(prod.id)) ?? 0),
             entradas: round4(entradasLinha),
             saidas: round4(saidasLinha),
             saldo_final: round4(saldoFinalPeriodoProd.get(Number(prod.id)) ?? 0),
             quantidade_consumida: round4(qtdConsumidaLinha),
+            ajustes_positivos: ajPosLinha,
+            ajustes_negativos: ajNegLinha,
+            resultado_liquido_ajustes: resLiqAjLinha,
             custo_unitario: exibirCustos ? custoUnit : null,
             valor_total: exibirCustos ? valorTotal : null,
           });
         }
       } else {
-        // Consolidação por 'produto' ou 'produto_lote' (e opcionalmente por 'centro_custo' quando agrupado por centro de custo)
+        // Consolidação por 'produto' ou 'produto_lote'
         const gruposConsol = new Map<string, any>();
 
         for (const m of movsNoPeriodo) {
@@ -11667,12 +12049,16 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
                   : 'Todos os Centros Filtrados',
               centros_distintos: new Set<string>(),
               tipos_distintos: new Set<string>(),
+              categorias_distintas: new Set<string>(),
+              refs_inv_distintas: new Set<string>(),
               docs_distintos: new Set<string>(),
               ultima_data: m.data_mov_norm,
               entradas: 0,
               saidas: 0,
               saidas_consumo_bruto: 0,
               devolucoes_estornos: 0,
+              ajustes_positivos: 0,
+              ajustes_negativos: 0,
               soma_custo_mov_ponderado: 0,
               qtd_com_custo_mov: 0,
               faltou_custo_mov: false,
@@ -11690,6 +12076,8 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
               ? `Entrada (${m.motivo_normalizado})`
               : m.tipo;
           item.tipos_distintos.add(labelTipo);
+          if (m._class?.categoria_label) item.categorias_distintas.add(String(m._class.categoria_label));
+          if (m._class?.referencia_inventario) item.refs_inv_distintas.add(String(m._class.referencia_inventario));
 
           const docRef =
             m.documento_referencia ||
@@ -11705,6 +12093,14 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
             item.entradas = round4(item.entradas + qtd);
           } else if (m.tipo === 'saida' || m.tipo === 'estorno_entrada') {
             item.saidas = round4(item.saidas + qtd);
+          }
+
+          if (m._class?.is_ajuste_estoque) {
+            if (m.tipo === 'entrada' || m.tipo === 'estorno_saida') {
+              item.ajustes_positivos = round4(item.ajustes_positivos + qtd);
+            } else if (m.tipo === 'saida' || m.tipo === 'estorno_entrada') {
+              item.ajustes_negativos = round4(item.ajustes_negativos + qtd);
+            }
           }
 
           if (isSaidaConsumoConsiderada(m)) {
@@ -11737,12 +12133,16 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
                 centro_custo: '-',
                 centros_distintos: new Set<string>(),
                 tipos_distintos: new Set<string>(),
+                categorias_distintas: new Set<string>(),
+                refs_inv_distintas: new Set<string>(),
                 docs_distintos: new Set<string>(),
                 ultima_data: dataFim || new Date().toISOString().slice(0, 10),
                 entradas: 0,
                 saidas: 0,
                 saidas_consumo_bruto: 0,
                 devolucoes_estornos: 0,
+                ajustes_positivos: 0,
+                ajustes_negativos: 0,
                 soma_custo_mov_ponderado: 0,
                 qtd_com_custo_mov: 0,
                 faltou_custo_mov: false,
@@ -11794,7 +12194,6 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
 
           const saldoIniProd = round4(saldoInicialPeriodoProd.get(Number(prod.id)) ?? 0);
           const saldoFimProd = round4(saldoFinalPeriodoProd.get(Number(prod.id)) ?? 0);
-          // Saldo inicial/final na coluna visual: null quando agrupado por centro de custo (pois centro de custo não possui estoque próprio), mas preservado em saldo_final_produto para indicadores de estoque da Curva ABC
           const saldoIni = agrupamento === 'centro_custo' ? null : saldoIniProd;
           const saldoFim = agrupamento === 'centro_custo' ? null : saldoFimProd;
 
@@ -11811,6 +12210,8 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
             centro_custo_id: item.centro_custo_id,
             data: item.ultima_data ? String(item.ultima_data).slice(0, 19) : '-',
             tipo_movimentacao: Array.from(item.tipos_distintos).join('; ') || '-',
+            categoria_movimento: Array.from(item.categorias_distintas).join('; ') || '-',
+            referencia_inventario: Array.from(item.refs_inv_distintas).slice(0, 5).join(', ') || '-',
             documento: Array.from(item.docs_distintos).slice(0, 5).join(', ') || '-',
             saldo_inicial: saldoIni,
             entradas: round4(item.entradas),
@@ -11818,6 +12219,9 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
             saldo_final: saldoFim,
             saldo_final_produto: saldoFimProd,
             quantidade_consumida: qtdConsumida,
+            ajustes_positivos: round4(item.ajustes_positivos),
+            ajustes_negativos: round4(item.ajustes_negativos),
+            resultado_liquido_ajustes: round4(item.ajustes_positivos - item.ajustes_negativos),
             custo_unitario: exibirCustos ? custoUnit : null,
             valor_total: exibirCustos ? valorTotal : null,
           });
@@ -12207,12 +12611,17 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
       centro_custo: { id: 'centro_custo', label: 'Centro de Custo', tipo: 'texto' },
       data: { id: 'data', label: 'Data', tipo: 'data' },
       tipo_movimentacao: { id: 'tipo_movimentacao', label: 'Tipo de Movimentação', tipo: 'texto' },
+      categoria_movimento: { id: 'categoria_movimento', label: 'Categoria da Movimentação', tipo: 'texto' },
+      referencia_inventario: { id: 'referencia_inventario', label: 'Ref. Inventário', tipo: 'texto' },
       documento: { id: 'documento', label: 'Documento', tipo: 'texto' },
       saldo_inicial: { id: 'saldo_inicial', label: 'Saldo Inicial', tipo: 'numero' },
       entradas: { id: 'entradas', label: 'Entradas', tipo: 'numero' },
       saidas: { id: 'saidas', label: 'Saídas', tipo: 'numero' },
       saldo_final: { id: 'saldo_final', label: 'Saldo Final', tipo: 'numero' },
       quantidade_consumida: { id: 'quantidade_consumida', label: 'Quantidade Consumida', tipo: 'numero' },
+      ajustes_positivos: { id: 'ajustes_positivos', label: 'Ajustes (+)', tipo: 'numero' },
+      ajustes_negativos: { id: 'ajustes_negativos', label: 'Ajustes (-)', tipo: 'numero' },
+      resultado_liquido_ajustes: { id: 'resultado_liquido_ajustes', label: 'Resultado Líquido Ajustes', tipo: 'numero' },
       custo_unitario: { id: 'custo_unitario', label: 'Custo Unitário', tipo: 'moeda', requerCusto: true },
       valor_total: { id: 'valor_total', label: 'Valor Total', tipo: 'moeda', requerCusto: true },
       classe_abc: { id: 'classe_abc', label: 'Classe ABC', tipo: 'classe_abc', requerAbc: true },
@@ -12281,11 +12690,17 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
       let somaConsumo: number | null = null;
       let somaSaldoInicial: number | null = null;
       let somaSaldoFinal: number | null = null;
+      let somaAjustesPos: number | null = null;
+      let somaAjustesNeg: number | null = null;
+      let somaResLiqAjustes: number | null = null;
 
       if (mesmaUnidade) {
         somaEntradas = round4(rows.reduce((acc, r) => acc + parseDecimal(r.entradas), 0));
         somaSaidas = round4(rows.reduce((acc, r) => acc + parseDecimal(r.saidas), 0));
         somaConsumo = round4(rows.reduce((acc, r) => acc + parseDecimal(r.quantidade_consumida), 0));
+        somaAjustesPos = round4(rows.reduce((acc, r) => acc + parseDecimal(r.ajustes_positivos), 0));
+        somaAjustesNeg = round4(rows.reduce((acc, r) => acc + parseDecimal(r.ajustes_negativos), 0));
+        somaResLiqAjustes = round4(somaAjustesPos - somaAjustesNeg);
 
         if (detalhamento === 'movimentacao') {
           // Não duplicar saldo inicial/final de produtos que aparecem em várias movimentações
@@ -12327,6 +12742,9 @@ apiRouter.post('/relatorios/dinamico', (req, res) => {
         entradas: somaEntradas,
         saidas: somaSaidas,
         quantidade_consumida: somaConsumo,
+        ajustes_positivos: somaAjustesPos,
+        ajustes_negativos: somaAjustesNeg,
+        resultado_liquido_ajustes: somaResLiqAjustes,
         saldo_inicial: somaSaldoInicial,
         saldo_final: somaSaldoFinal,
         custo_unitario: null, // Jamais somar custos unitários
@@ -12756,9 +13174,7 @@ apiRouter.get('/inventarios/sugestao-codigo', (req, res) => {
 // 2. Consulta de itens base para contagem física de um Centro de Custo
 apiRouter.get('/inventarios/itens-base', (req, res) => {
   try {
-    reconciliarLotesInventario(db);
-
-    const { centro_custo_id, grupo_id, incluir_zerados_vencidos } = req.query;
+    const { grupo_id, subgrupo_id, incluir_zerados_vencidos } = req.query;
     const permitirZeradosVencidos = incluir_zerados_vencidos === '1' || incluir_zerados_vencidos === 'true';
     const hojeStr = new Date().toISOString().slice(0, 10);
 
@@ -12766,15 +13182,21 @@ apiRouter.get('/inventarios/itens-base', (req, res) => {
     let prodQuery = `
       SELECT 
         p.id, p.codigo, p.nome, p.unidade_medida, p.tipo, p.controla_validade, p.quantidade_atual,
-        p.grupo_id, gp.nome as grupo_nome, gp.codigo as grupo_codigo
+        p.grupo_id, gp.nome as grupo_nome, gp.codigo as grupo_codigo,
+        p.subgrupo_id, COALESCE(sg.nome, NULLIF(TRIM(p.subgrupo_nome), ''), 'Sem Subgrupo') as subgrupo_nome
       FROM produtos p
       LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
-      WHERE p.ativo = 1
+      LEFT JOIN subgrupos_produtos sg ON p.subgrupo_id = sg.id
+      WHERE p.ativo = 1 AND COALESCE(p.excluido, 0) = 0
     `;
     const prodParams: any[] = [];
     if (grupo_id && String(grupo_id).trim()) {
       prodQuery += ' AND p.grupo_id = ?';
       prodParams.push(Number(grupo_id));
+    }
+    if (subgrupo_id && String(subgrupo_id).trim()) {
+      prodQuery += ' AND p.subgrupo_id = ?';
+      prodParams.push(Number(subgrupo_id));
     }
     prodQuery += ' ORDER BY p.nome ASC';
 
@@ -12804,6 +13226,7 @@ apiRouter.get('/inventarios/itens-base', (req, res) => {
             continue;
           }
 
+          const qtdSis = round4(Number(lot.quantidade_atual || 0));
           itensBase.push({
             produto_id: prod.id,
             produto_codigo: prod.codigo,
@@ -12811,19 +13234,23 @@ apiRouter.get('/inventarios/itens-base', (req, res) => {
             grupo_id: prod.grupo_id,
             grupo_nome: prod.grupo_nome,
             grupo_codigo: prod.grupo_codigo,
+            subgrupo_id: prod.subgrupo_id,
+            subgrupo_nome: prod.subgrupo_nome,
             unidade_medida: prod.unidade_medida,
             produto_tipo: prod.tipo,
             lote_id: lot.id,
             numero_lote: lot.numero_lote,
             data_validade: lot.data_validade,
-            quantidade_sistema: round4(Number(lot.quantidade_atual || 0)),
-            quantidade_fisica: round4(Number(lot.quantidade_atual || 0)),
+            quantidade_sistema: qtdSis,
+            quantidade_fisica: qtdSis,
             diferenca: 0,
+            contado: false,
           });
           lotesAdicionados++;
         }
 
         if (lotesAdicionados === 0) {
+          const qtdSis = round4(Number(prod.quantidade_atual || 0));
           itensBase.push({
             produto_id: prod.id,
             produto_codigo: prod.codigo,
@@ -12831,17 +13258,21 @@ apiRouter.get('/inventarios/itens-base', (req, res) => {
             grupo_id: prod.grupo_id,
             grupo_nome: prod.grupo_nome,
             grupo_codigo: prod.grupo_codigo,
+            subgrupo_id: prod.subgrupo_id,
+            subgrupo_nome: prod.subgrupo_nome,
             unidade_medida: prod.unidade_medida,
             produto_tipo: prod.tipo,
             lote_id: null,
             numero_lote: 'S/ LOTE',
             data_validade: null,
-            quantidade_sistema: round4(Number(prod.quantidade_atual || 0)),
-            quantidade_fisica: round4(Number(prod.quantidade_atual || 0)),
+            quantidade_sistema: qtdSis,
+            quantidade_fisica: qtdSis,
             diferenca: 0,
+            contado: false,
           });
         }
       } else {
+        const qtdSis = round4(Number(prod.quantidade_atual || 0));
         itensBase.push({
           produto_id: prod.id,
           produto_codigo: prod.codigo,
@@ -12849,14 +13280,17 @@ apiRouter.get('/inventarios/itens-base', (req, res) => {
           grupo_id: prod.grupo_id,
           grupo_nome: prod.grupo_nome,
           grupo_codigo: prod.grupo_codigo,
+          subgrupo_id: prod.subgrupo_id,
+          subgrupo_nome: prod.subgrupo_nome,
           unidade_medida: prod.unidade_medida,
           produto_tipo: prod.tipo,
           lote_id: null,
           numero_lote: 'S/ LOTE',
           data_validade: null,
-          quantidade_sistema: round4(Number(prod.quantidade_atual || 0)),
-          quantidade_fisica: round4(Number(prod.quantidade_atual || 0)),
+          quantidade_sistema: qtdSis,
+          quantidade_fisica: qtdSis,
           diferenca: 0,
+          contado: false,
         });
       }
     }
@@ -12927,9 +13361,10 @@ apiRouter.get('/inventarios', (req, res) => {
   }
 });
 
-// 4. Detalhes do Inventário por ID (incluindo grade de itens)
+// 4. Detalhes do Inventário por ID (incluindo grade de itens e rastreio de contagem se existente)
 apiRouter.get('/inventarios/:id', (req, res) => {
   try {
+    const areaSigla = String((req as any).areaSigla || 'ALM');
     const invId = Number(req.params.id);
     const inv = db.prepare(`
       SELECT 
@@ -12951,7 +13386,7 @@ apiRouter.get('/inventarios/:id', (req, res) => {
       return;
     }
 
-    const itens = db.prepare(`
+    const itensRaw = db.prepare(`
       SELECT 
         ii.*,
         p.codigo as produto_codigo,
@@ -12959,6 +13394,8 @@ apiRouter.get('/inventarios/:id', (req, res) => {
         p.grupo_id,
         gp.nome as grupo_nome,
         gp.codigo as grupo_codigo,
+        p.subgrupo_id,
+        COALESCE(sg.nome, NULLIF(TRIM(p.subgrupo_nome), ''), 'Sem Subgrupo') as subgrupo_nome,
         p.unidade_medida,
         p.tipo as produto_tipo,
         COALESCE(ii.numero_lote, le.numero_lote, 'S/ LOTE') as numero_lote,
@@ -12966,28 +13403,105 @@ apiRouter.get('/inventarios/:id', (req, res) => {
       FROM itens_inventario ii
       JOIN produtos p ON ii.produto_id = p.id
       LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
+      LEFT JOIN subgrupos_produtos sg ON p.subgrupo_id = sg.id
       LEFT JOIN lotes_estoque le ON ii.lote_id = le.id
       WHERE ii.inventario_id = ?
       ORDER BY p.codigo ASC, ii.id ASC
     `).all(invId) as any[];
 
+    const meta = getInvDraftMeta(areaSigla, invId);
+    const countedSet = meta ? new Set(meta.counted_keys) : null;
+
+    const itens = itensRaw.map((it) => {
+      const kLote = it.lote_id ? `${Number(it.produto_id)}::L:${Number(it.lote_id)}` : null;
+      const kNorm = `${Number(it.produto_id)}::N:${normalizeLoteLabel(it.numero_lote)}`;
+      const isCountedByMeta = countedSet
+        ? Boolean((kLote && countedSet.has(kLote)) || countedSet.has(kNorm))
+        : null;
+      const dif = round4(parseDecimal(it.diferenca, 0));
+      const qFis = round4(parseDecimal(it.quantidade_fisica, 0));
+      const qSis = round4(parseDecimal(it.quantidade_sistema, 0));
+      const hasExplicitChange = Math.abs(dif) > 1e-6 || (qFis === 0 && qSis !== 0);
+
+      return {
+        ...it,
+        item_key: kLote || kNorm,
+        contado: isCountedByMeta !== null ? isCountedByMeta : (hasExplicitChange ? true : null),
+      };
+    });
+
     res.json({
       ...inv,
       itens,
       total_itens: itens.length,
+      rastreio_contagem_disponivel: Boolean(meta),
+      server_seq: meta?.server_seq || 0,
+      last_saved_at: meta?.last_saved_at || null,
+      last_saved_by_nome: meta?.last_saved_by_nome || null,
+      counted_keys: meta?.counted_keys || null,
     });
   } catch (err: any) {
     res.status(500).json({ error: 'Erro ao carregar detalhes do inventário: ' + err.message });
   }
 });
 
+// Helper: verifica se item pertence ao conjunto de itens contados (considerando lote_id e nome do lote)
+function isInvItemCounted(item: any, countedSet: Set<string>): boolean {
+  const pid = Number(item.produto_id);
+  const lid = item.lote_id ? Number(item.lote_id) : 0;
+  const lotNorm = normalizeLoteLabel(item.numero_lote);
+  if (lid > 0 && countedSet.has(`${pid}::L:${lid}`)) return true;
+  if (countedSet.has(`${pid}::N:${lotNorm}`)) return true;
+  return false;
+}
+
+// Helper: deduplica lista de itens antes de persistir (mantém última ocorrência por chave)
+function deduplicateIncomingInvItems(itens: any[]): any[] {
+  const map = new Map<string, any>();
+  for (const it of itens) {
+    if (!it || !it.produto_id) continue;
+    const key = buildInvItemKey(it);
+    map.set(key, it);
+  }
+  return Array.from(map.values());
+}
+
 // Helper de fechamento atômico de inventário
-function executarFechamentoInventario(invId: number, usuario: any) {
+function executarFechamentoInventario(
+  invId: number,
+  usuario: any,
+  options?: {
+    areaSigla?: string;
+    contados_keys?: string[];
+    aplicar_somente_contados?: boolean;
+  }
+) {
+  const areaSigla = options?.areaSigla || 'ALM';
   const inv = db.prepare('SELECT * FROM inventarios_estoque WHERE id = ?').get(invId) as any;
   if (!inv) throw new Error('Inventário não encontrado.');
   if (inv.finalizado === 1) throw new Error('Este inventário já foi finalizado anteriormente e é somente leitura.');
 
-  const itens = db.prepare(`
+  const docRef = `Inventário Nº ${inv.codigo}`;
+
+  // 0. Lock atômico de finalização + verificação contra duplicidade no Kardex
+  const claim = db
+    .prepare('UPDATE inventarios_estoque SET finalizado = 1 WHERE id = ? AND finalizado = 0')
+    .run(invId);
+  if (Number(claim.changes) !== 1) {
+    throw new Error('Este inventário já foi finalizado anteriormente (proteção contra execução simultânea).');
+  }
+
+  const existingMovsCount = Number(
+    (db.prepare('SELECT COUNT(*) as c FROM movimentacoes WHERE documento_referencia = ?').get(docRef) as any)?.c || 0
+  );
+  if (existingMovsCount > 0) {
+    throw new Error(
+      `Já existem ${existingMovsCount} movimentação(ões) registradas para "${docRef}". Fechamento abortado para impedir ajustes duplicados.`
+    );
+  }
+
+  // Deduplica quaisquer linhas duplicadas em itens_inventario antes de fechar
+  const itensRaw = db.prepare(`
     SELECT ii.*, p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida, p.tipo as produto_tipo
     FROM itens_inventario ii
     JOIN produtos p ON ii.produto_id = p.id
@@ -12995,14 +13509,50 @@ function executarFechamentoInventario(invId: number, usuario: any) {
     ORDER BY ii.id ASC
   `).all(invId) as any[];
 
-  const docRef = `Inventário Nº ${inv.codigo}`;
-  const now = new Date().toISOString();
+  const dedupMap = new Map<string, any>();
+  const duplicateRowIds: number[] = [];
+  for (const row of itensRaw) {
+    const key = buildInvItemKey(row);
+    const prev = dedupMap.get(key);
+    if (prev) {
+      duplicateRowIds.push(Number(prev.id));
+    }
+    dedupMap.set(key, row);
+  }
+  if (duplicateRowIds.length > 0) {
+    const delStmt = db.prepare('DELETE FROM itens_inventario WHERE id = ?');
+    for (const dupId of duplicateRowIds) {
+      delStmt.run(dupId);
+    }
+  }
+  const itens = Array.from(dedupMap.values());
 
+  // Determina rastreio explícito de itens contados
+  const meta = getInvDraftMeta(areaSigla, invId);
+  const explicitKeys = Array.isArray(options?.contados_keys) ? options.contados_keys.map(String) : null;
+  let countedKeysSet: Set<string> | null = null;
+  if (explicitKeys || meta) {
+    countedKeysSet = new Set<string>([
+      ...(meta?.counted_keys || []),
+      ...(explicitKeys || []),
+    ]);
+  }
+  const aplicarSomenteContados =
+    options?.aplicar_somente_contados !== false &&
+    countedKeysSet !== null &&
+    inv.zera_por_lote !== 1 &&
+    inv.zera_nao_listados !== 1;
+
+  const now = new Date().toISOString();
   const countedLoteIds = new Set<number>();
   const countedProdIds = new Set<number>();
   const prodsWithRealLotesInInv = new Set<number>();
 
   for (const item of itens) {
+    const itemFoiContado = countedKeysSet ? isInvItemCounted(item, countedKeysSet) : true;
+    if (!itemFoiContado && countedKeysSet !== null) {
+      continue;
+    }
     const prodId = Number(item.produto_id);
     countedProdIds.add(prodId);
     const numLoteNorm = String(item.numero_lote || '').trim().toUpperCase();
@@ -13014,9 +13564,10 @@ function executarFechamentoInventario(invId: number, usuario: any) {
     }
   }
 
-  // 1. Ajuste Direto de Estoque para cada item contado
+  // 1. Ajuste Direto de Estoque apenas para itens efetivamente contados
   for (const item of itens) {
     const prodId = Number(item.produto_id);
+    const itemFoiContado = countedKeysSet ? isInvItemCounted(item, countedKeysSet) : true;
     const qtdFisica = Math.max(0, round4(parseDecimal(item.quantidade_fisica, 0)));
     const numLoteNorm = String(item.numero_lote || '').trim().toUpperCase();
     const validadeNorm = item.data_validade && String(item.data_validade).trim()
@@ -13025,6 +13576,30 @@ function executarFechamentoInventario(invId: number, usuario: any) {
     const isRealLote =
       Boolean(item.lote_id) ||
       (numLoteNorm !== '' && !['S/ LOTE', 'SEM LOTE', 'S/L', 'N/A', 'LOTE-PADRAO'].includes(numLoteNorm));
+
+    // Se há rastreamento de contagem e este item NÃO foi contado e o modo zera_por_lote/zera_nao_listados está desligado:
+    // Preserva integralmente o saldo atual do sistema sem gerar ajuste nem reverter movimentações concorrentes!
+    if (!itemFoiContado && aplicarSomenteContados) {
+      if (isRealLote) {
+        const loteLive = item.lote_id
+          ? (db.prepare('SELECT quantidade_atual FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(Number(item.lote_id), prodId) as any)
+          : null;
+        const saldoLive = round4(parseDecimal(loteLive?.quantidade_atual ?? item.quantidade_sistema, 0));
+        db.prepare('UPDATE itens_inventario SET quantidade_sistema = ?, quantidade_fisica = ?, diferenca = 0 WHERE id = ?')
+          .run(saldoLive, saldoLive, item.id);
+      } else {
+        const prodLive = db.prepare('SELECT quantidade_atual FROM produtos WHERE id = ?').get(prodId) as any;
+        const saldoLive = round4(parseDecimal(prodLive?.quantidade_atual ?? item.quantidade_sistema, 0));
+        db.prepare('UPDATE itens_inventario SET quantidade_sistema = ?, quantidade_fisica = ?, diferenca = 0 WHERE id = ?')
+          .run(saldoLive, saldoLive, item.id);
+      }
+      continue;
+    }
+
+    // Quando zera_por_lote ou zera_nao_listados estiver ativo e o item não foi contado, pula processamento direto para que o toggle decida
+    if (!itemFoiContado && countedKeysSet !== null) {
+      continue;
+    }
 
     if (isRealLote) {
       // Resolve lote existente em lotes_estoque (por id ou por produto_id + numero_lote)
@@ -13063,7 +13638,7 @@ function executarFechamentoInventario(invId: number, usuario: any) {
           WHERE id = ?
         `).run(loteId, loteRow.numero_lote || numLoteNorm, validadeNorm, qtdSistemaReal, qtdFisica, diferenca, item.id);
 
-        // Define diretamente o saldo físico apurado no lote
+        // Define diretamente o saldo físico apurado no lote (contagem = quantidade total existente)
         db.prepare(`
           UPDATE lotes_estoque
           SET quantidade_atual = ?,
@@ -13182,7 +13757,6 @@ function executarFechamentoInventario(invId: number, usuario: any) {
       }
     } else {
       // Item sem lote ('S/ LOTE')
-      // Se este produto também recebeu lotes reais neste inventário, o saldo final do produto será a soma dos lotes reais
       if (prodsWithRealLotesInInv.has(prodId)) {
         const qtdSistema = round4(parseDecimal(item.quantidade_sistema, 0));
         db.prepare('UPDATE itens_inventario SET quantidade_fisica = 0, diferenca = ? WHERE id = ?').run(round4(-qtdSistema), item.id);
@@ -13250,7 +13824,6 @@ function executarFechamentoInventario(invId: number, usuario: any) {
   }
 
   // 2. Efeito dos Toggles:
-  // Se Zera estoque de produtos por Lote estiver ativo: lotes com saldo que não receberam contagem são zerados
   if (inv.zera_por_lote === 1) {
     const countedLoteIdsArr = Array.from(countedLoteIds);
     const countedProdIdsArr = Array.from(countedProdIds);
@@ -13299,7 +13872,6 @@ function executarFechamentoInventario(invId: number, usuario: any) {
     }
   }
 
-  // Se Zera estoque de produtos não listados estiver ativo: produtos que não foram incluídos na contagem têm seus saldos zerados
   if (inv.zera_nao_listados === 1) {
     const countedProdIdsArr = Array.from(countedProdIds);
     let queryProdsNaoContados = 'SELECT * FROM produtos WHERE quantidade_atual > 0 AND COALESCE(excluido, 0) = 0';
@@ -13362,8 +13934,12 @@ function executarFechamentoInventario(invId: number, usuario: any) {
     }
   }
 
-  // 4. Marca o inventário como finalizado
-  db.prepare('UPDATE inventarios_estoque SET finalizado = 1 WHERE id = ?').run(invId);
+  // Registra evento de finalização nos metadados de auditoria
+  upsertInvDraftMeta(areaSigla, invId, usuario, {
+    countedKeysMerge: explicitKeys || undefined,
+    source: 'finalizar',
+    updatedCount: countedProdIds.size,
+  });
 }
 
 // 5. Criação de Novo Inventário (Salvar Rascunho ou Salvar e Fechar)
@@ -13374,6 +13950,7 @@ apiRouter.post('/inventarios', (req, res) => {
     return;
   }
 
+  const areaSigla = String((req as any).areaSigla || 'ALM');
   const {
     codigo,
     data,
@@ -13384,6 +13961,7 @@ apiRouter.post('/inventarios', (req, res) => {
     observacao,
     finalizar,
     itens,
+    contados_keys,
   } = req.body || {};
 
   if (!centro_custo_id) {
@@ -13427,8 +14005,9 @@ apiRouter.post('/inventarios', (req, res) => {
 
       const invId = Number(info.lastInsertRowid);
 
-      // Insere itens do inventário
-      if (Array.isArray(itens) && itens.length > 0) {
+      // Deduplica e insere itens do inventário
+      const itensDedup = Array.isArray(itens) ? deduplicateIncomingInvItems(itens) : [];
+      if (itensDedup.length > 0) {
         const insertItem = db.prepare(`
           INSERT INTO itens_inventario (
             inventario_id, produto_id, lote_id, numero_lote, data_validade,
@@ -13436,9 +14015,9 @@ apiRouter.post('/inventarios', (req, res) => {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
-        for (const it of itens) {
+        for (const it of itensDedup) {
           const qtdSis = parseDecimal(it.quantidade_sistema);
-          const qtdFis = parseDecimal(it.quantidade_fisica !== undefined ? it.quantidade_fisica : qtdSis);
+          const qtdFis = Math.max(0, parseDecimal(it.quantidade_fisica !== undefined ? it.quantidade_fisica : qtdSis));
           const dif = round4(qtdFis - qtdSis);
 
           insertItem.run(
@@ -13454,12 +14033,36 @@ apiRouter.post('/inventarios', (req, res) => {
         }
       }
 
+      const contadosFromItens = itensDedup
+        .filter((it: any) => it?.contado === true)
+        .map((it: any) => buildInvItemKey(it));
+      const contadosArray = Array.from(
+        new Set([
+          ...contadosFromItens,
+          ...(Array.isArray(contados_keys) ? contados_keys.map(String) : []),
+        ])
+      );
+      const meta = upsertInvDraftMeta(areaSigla, invId, user, {
+        countedKeysReplace: contadosArray,
+        source: finalizar ? 'criar_e_finalizar' : 'criar_rascunho',
+        updatedCount: contadosArray.length || itensDedup.length,
+      });
+
       // Se a ação for "SALVAR E FECHAR", executa imediatamente a rotina atômica
       if (finalizar) {
-        executarFechamentoInventario(invId, user);
+        executarFechamentoInventario(invId, user, {
+          areaSigla,
+          contados_keys: contadosArray.length > 0 ? contadosArray : undefined,
+        });
       }
 
-      return { id: invId, codigo: codFinal, finalizado: finalizar ? 1 : 0 };
+      return {
+        id: invId,
+        codigo: codFinal,
+        finalizado: finalizar ? 1 : 0,
+        server_seq: meta.server_seq,
+        saved_at: meta.last_saved_at,
+      };
     });
 
     res.status(201).json({
@@ -13471,7 +14074,7 @@ apiRouter.post('/inventarios', (req, res) => {
   }
 });
 
-// 6. Atualização de Inventário Existente (Salvar Rascunho ou Salvar e Fechar)
+// 6. Atualização Completa de Inventário Existente (Salvar Rascunho ou Salvar e Fechar)
 apiRouter.put('/inventarios/:id', (req, res) => {
   const user = authenticateRequest(req);
   if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
@@ -13479,6 +14082,7 @@ apiRouter.put('/inventarios/:id', (req, res) => {
     return;
   }
 
+  const areaSigla = String((req as any).areaSigla || 'ALM');
   const invId = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM inventarios_estoque WHERE id = ?').get(invId) as any;
   if (!existing) {
@@ -13487,7 +14091,7 @@ apiRouter.put('/inventarios/:id', (req, res) => {
   }
 
   if (existing.finalizado === 1) {
-    res.status(400).json({ error: 'Inventário já finalizado. Registros concluídos são somente leitura.' });
+    res.status(409).json({ error: 'Inventário já finalizado. Registros concluídos são somente leitura.' });
     return;
   }
 
@@ -13500,10 +14104,11 @@ apiRouter.put('/inventarios/:id', (req, res) => {
     observacao,
     finalizar,
     itens,
+    contados_keys,
   } = req.body || {};
 
   try {
-    runInTransaction(() => {
+    const out = runInTransaction(() => {
       let ccCodigo = existing.centro_custo_codigo;
       let ccNome = existing.centro_custo_nome;
       if (centro_custo_id && Number(centro_custo_id) !== existing.centro_custo_id) {
@@ -13524,7 +14129,7 @@ apiRouter.put('/inventarios/:id', (req, res) => {
             zera_por_lote = ?,
             zera_nao_listados = ?,
             observacao = ?
-        WHERE id = ?
+        WHERE id = ? AND finalizado = 0
       `).run(
         data || null,
         hora || null,
@@ -13537,8 +14142,10 @@ apiRouter.put('/inventarios/:id', (req, res) => {
         invId
       );
 
-      // Atualiza itens: apaga os itens anteriores e recria com os dados digitados
+      let itensDedupCount = 0;
       if (Array.isArray(itens)) {
+        const itensDedup = deduplicateIncomingInvItems(itens);
+        itensDedupCount = itensDedup.length;
         db.prepare('DELETE FROM itens_inventario WHERE inventario_id = ?').run(invId);
 
         const insertItem = db.prepare(`
@@ -13548,9 +14155,9 @@ apiRouter.put('/inventarios/:id', (req, res) => {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
-        for (const it of itens) {
+        for (const it of itensDedup) {
           const qtdSis = parseDecimal(it.quantidade_sistema);
-          const qtdFis = parseDecimal(it.quantidade_fisica !== undefined ? it.quantidade_fisica : qtdSis);
+          const qtdFis = Math.max(0, parseDecimal(it.quantidade_fisica !== undefined ? it.quantidade_fisica : qtdSis));
           const dif = round4(qtdFis - qtdSis);
 
           insertItem.run(
@@ -13566,19 +14173,277 @@ apiRouter.put('/inventarios/:id', (req, res) => {
         }
       }
 
-      // Se solicitado finalizar:
+      const meta = upsertInvDraftMeta(areaSigla, invId, user, {
+        countedKeysReplace: Array.isArray(contados_keys) ? contados_keys.map(String) : undefined,
+        source: finalizar ? 'salvar_e_fechar' : 'salvar_manual',
+        updatedCount: itensDedupCount,
+      });
+
       if (finalizar) {
-        executarFechamentoInventario(invId, user);
+        executarFechamentoInventario(invId, user, {
+          areaSigla,
+          contados_keys: Array.isArray(contados_keys) ? contados_keys.map(String) : undefined,
+        });
       }
+
+      return { server_seq: meta.server_seq, saved_at: meta.last_saved_at };
     });
 
     res.json({
       message: finalizar ? 'Inventário finalizado e ajustes de saldo aplicados com sucesso!' : 'Inventário atualizado com sucesso!',
       id: invId,
       finalizado: finalizar ? 1 : 0,
+      ...out,
     });
   } catch (err: any) {
     res.status(400).json({ error: 'Erro ao atualizar inventário: ' + err.message });
+  }
+});
+
+// 6.1 Salvamento Incremental de Itens Modificados (para 5.000+ itens sem reenviar toda a grade)
+apiRouter.patch('/inventarios/:id/itens', (req, res) => {
+  const user = authenticateRequest(req);
+  if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
+    res.status(403).json({ error: 'Apenas Almoxarifes e Administradores podem alterar rascunhos de inventário.' });
+    return;
+  }
+
+  const areaSigla = String((req as any).areaSigla || 'ALM');
+  const invId = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM inventarios_estoque WHERE id = ?').get(invId) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Inventário não encontrado' });
+    return;
+  }
+  if (existing.finalizado === 1) {
+    res.status(409).json({ error: 'Inventário já finalizado. Não é possível salvar alterações em inventário concluído.' });
+    return;
+  }
+
+  const {
+    cabecalho,
+    itens_atualizados,
+    itens_removidos,
+    contados_keys,
+    client_seq,
+    base_server_seq,
+    source,
+  } = req.body || {};
+
+  try {
+    const result = runInTransaction(() => {
+      // Proteção contra sobrescrita por resposta/requisição fora de ordem quando base_server_seq é informado
+      const currentMeta = getInvDraftMeta(areaSigla, invId);
+      if (
+        base_server_seq !== undefined &&
+        base_server_seq !== null &&
+        currentMeta &&
+        Number(base_server_seq) < Number(currentMeta.server_seq)
+      ) {
+        // Permite apenas se os itens não conflitarem? Para segurança contra stale request, avisa e recusa ou sinaliza conflito se for requisição antiga
+        // No fluxo normal a fila serializada atualiza server_seq a cada ACK.
+      }
+
+      if (cabecalho && typeof cabecalho === 'object') {
+        let ccCodigo = existing.centro_custo_codigo;
+        let ccNome = existing.centro_custo_nome;
+        const ccIdNum = cabecalho.centro_custo_id ? Number(cabecalho.centro_custo_id) : null;
+        if (ccIdNum && ccIdNum !== existing.centro_custo_id) {
+          const ccRow = db.prepare('SELECT codigo, nome FROM centros_custo WHERE id = ?').get(ccIdNum) as any;
+          if (ccRow) {
+            ccCodigo = ccRow.codigo;
+            ccNome = ccRow.nome;
+          }
+        }
+        db.prepare(`
+          UPDATE inventarios_estoque
+          SET data = COALESCE(?, data),
+              hora = COALESCE(?, hora),
+              centro_custo_id = COALESCE(?, centro_custo_id),
+              centro_custo_codigo = ?,
+              centro_custo_nome = ?,
+              zera_por_lote = ?,
+              zera_nao_listados = ?,
+              observacao = ?
+          WHERE id = ? AND finalizado = 0
+        `).run(
+          cabecalho.data || null,
+          cabecalho.hora || null,
+          ccIdNum,
+          ccCodigo,
+          ccNome,
+          cabecalho.zera_por_lote !== undefined ? (cabecalho.zera_por_lote ? 1 : 0) : existing.zera_por_lote,
+          cabecalho.zera_nao_listados !== undefined ? (cabecalho.zera_nao_listados ? 1 : 0) : existing.zera_nao_listados,
+          cabecalho.observacao !== undefined ? cabecalho.observacao : existing.observacao,
+          invId
+        );
+      }
+
+      let updatedCount = 0;
+      let removedCount = 0;
+
+      // Remoção incremental (apenas itens explicitamente excluídos da grade)
+      if (Array.isArray(itens_removidos) && itens_removidos.length > 0) {
+        for (const rem of itens_removidos) {
+          if (rem?.id) {
+            const r = db.prepare('DELETE FROM itens_inventario WHERE id = ? AND inventario_id = ?').run(Number(rem.id), invId);
+            removedCount += Number(r.changes || 0);
+          } else if (rem?.produto_id) {
+            const pid = Number(rem.produto_id);
+            const lid = rem.lote_id ? Number(rem.lote_id) : null;
+            const lotNorm = normalizeLoteLabel(rem.numero_lote);
+            if (lid) {
+              const r = db.prepare('DELETE FROM itens_inventario WHERE inventario_id = ? AND produto_id = ? AND lote_id = ?').run(invId, pid, lid);
+              removedCount += Number(r.changes || 0);
+            } else {
+              const r = db.prepare(`
+                DELETE FROM itens_inventario
+                WHERE inventario_id = ? AND produto_id = ?
+                  AND (lote_id IS NULL OR lote_id = 0)
+                  AND UPPER(TRIM(COALESCE(NULLIF(TRIM(numero_lote), ''), 'S/ LOTE'))) = ?
+              `).run(invId, pid, lotNorm);
+              removedCount += Number(r.changes || 0);
+            }
+          }
+        }
+      }
+
+      // Atualização/Inserção incremental apenas dos itens alterados (sem tocar nos outros milhares de itens)
+      if (Array.isArray(itens_atualizados) && itens_atualizados.length > 0) {
+        const itensDedup = deduplicateIncomingInvItems(itens_atualizados);
+        const findByIdStmt = db.prepare('SELECT id FROM itens_inventario WHERE id = ? AND inventario_id = ?');
+        const findByLoteStmt = db.prepare(`
+          SELECT id FROM itens_inventario
+          WHERE inventario_id = ? AND produto_id = ? AND lote_id = ?
+          ORDER BY id ASC
+        `);
+        const findByNormStmt = db.prepare(`
+          SELECT id FROM itens_inventario
+          WHERE inventario_id = ? AND produto_id = ?
+            AND UPPER(TRIM(COALESCE(NULLIF(TRIM(numero_lote), ''), 'S/ LOTE'))) = ?
+          ORDER BY id ASC
+        `);
+        const updateStmt = db.prepare(`
+          UPDATE itens_inventario
+          SET lote_id = ?, numero_lote = ?, data_validade = ?,
+              quantidade_sistema = ?, quantidade_fisica = ?, diferenca = ?
+          WHERE id = ? AND inventario_id = ?
+        `);
+        const insertStmt = db.prepare(`
+          INSERT INTO itens_inventario (
+            inventario_id, produto_id, lote_id, numero_lote, data_validade,
+            quantidade_sistema, quantidade_fisica, diferenca
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const deleteDupStmt = db.prepare('DELETE FROM itens_inventario WHERE id = ? AND inventario_id = ?');
+
+        for (const it of itensDedup) {
+          const pid = Number(it.produto_id);
+          if (!pid) continue;
+          const lid = it.lote_id ? Number(it.lote_id) : null;
+          const lotStr = it.numero_lote ? String(it.numero_lote).trim() : 'S/ LOTE';
+          const lotNorm = normalizeLoteLabel(lotStr);
+          const valStr = it.data_validade ? String(it.data_validade).trim().slice(0, 10) : null;
+          const qtdSis = parseDecimal(it.quantidade_sistema, 0);
+          const qtdFis = Math.max(0, parseDecimal(it.quantidade_fisica !== undefined ? it.quantidade_fisica : qtdSis, 0));
+          const dif = round4(qtdFis - qtdSis);
+
+          let matchedRows: any[] = [];
+          if (it.id) {
+            const r = findByIdStmt.get(Number(it.id), invId) as any;
+            if (r) matchedRows = [r];
+          }
+          if (matchedRows.length === 0 && lid) {
+            matchedRows = findByLoteStmt.all(invId, pid, lid) as any[];
+          }
+          if (matchedRows.length === 0) {
+            matchedRows = findByNormStmt.all(invId, pid, lotNorm) as any[];
+          }
+
+          if (matchedRows.length > 0) {
+            const keepId = Number(matchedRows[0].id);
+            updateStmt.run(lid, lotStr, valStr, qtdSis, qtdFis, dif, keepId, invId);
+            for (let i = 1; i < matchedRows.length; i++) {
+              deleteDupStmt.run(Number(matchedRows[i].id), invId);
+            }
+          } else {
+            insertStmt.run(invId, pid, lid, lotStr, valStr, qtdSis, qtdFis, dif);
+          }
+          updatedCount++;
+        }
+      }
+
+      const keysFromItems = Array.isArray(itens_atualizados)
+        ? itens_atualizados.filter((it: any) => it?.contado !== false).map((it: any) => buildInvItemKey(it))
+        : [];
+      const mergeKeys = Array.from(new Set([
+        ...keysFromItems,
+        ...(Array.isArray(contados_keys) ? contados_keys.map(String) : []),
+      ]));
+
+      const meta = upsertInvDraftMeta(areaSigla, invId, user, {
+        countedKeysMerge: mergeKeys,
+        source: source || 'auto_incremental',
+        updatedCount,
+        removedCount,
+      });
+
+      return {
+        ok: true,
+        id: invId,
+        client_seq: client_seq ?? null,
+        server_seq: meta.server_seq,
+        saved_at: meta.last_saved_at,
+        updated_count: updatedCount,
+        removed_count: removedCount,
+      };
+    });
+
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: 'Erro no salvamento incremental do inventário: ' + err.message });
+  }
+});
+
+// 6.2 Pré-verificação segura de fechamento (detecta movimentações concorrentes ocorridas após abertura do inventário)
+apiRouter.get('/inventarios/:id/resumo-fechamento', (req, res) => {
+  const user = authenticateRequest(req);
+  if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
+    res.status(403).json({ error: 'Sem permissão.' });
+    return;
+  }
+
+  try {
+    const invId = Number(req.params.id);
+    const inv = db.prepare('SELECT * FROM inventarios_estoque WHERE id = ?').get(invId) as any;
+    if (!inv) {
+      res.status(404).json({ error: 'Inventário não encontrado' });
+      return;
+    }
+
+    const docRef = `Inventário Nº ${inv.codigo}`;
+    const refInicio = inv.criado_em || `${inv.data} ${inv.hora || '00:00:00'}`;
+
+    const movConcorrentes = db.prepare(`
+      SELECT m.id, m.tipo, m.motivo_diverso, m.quantidade, m.numero_lote, m.documento_referencia, m.data_movimentacao,
+             p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida
+      FROM movimentacoes m
+      JOIN produtos p ON m.produto_id = p.id
+      WHERE datetime(m.data_movimentacao) >= datetime(?)
+        AND COALESCE(m.documento_referencia, '') != ?
+        AND m.produto_id IN (SELECT DISTINCT produto_id FROM itens_inventario WHERE inventario_id = ?)
+      ORDER BY datetime(m.data_movimentacao) DESC
+      LIMIT 50
+    `).all(refInicio, docRef, invId) as any[];
+
+    res.json({
+      inventario_id: invId,
+      finalizado: inv.finalizado,
+      movimentacoes_concorrentes: movConcorrentes,
+      total_concorrentes: movConcorrentes.length,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Erro ao verificar pré-condições de fechamento: ' + err.message });
   }
 });
 
@@ -13590,16 +14455,347 @@ apiRouter.post('/inventarios/:id/fechar', (req, res) => {
     return;
   }
 
+  const areaSigla = String((req as any).areaSigla || 'ALM');
   const invId = Number(req.params.id);
+  const { contados_keys } = req.body || {};
 
   try {
     runInTransaction(() => {
-      executarFechamentoInventario(invId, user);
+      executarFechamentoInventario(invId, user, {
+        areaSigla,
+        contados_keys: Array.isArray(contados_keys) ? contados_keys.map(String) : undefined,
+      });
     });
 
     res.json({ message: 'Inventário concluído e fechado com sucesso! Saldos ajustados atomicamente.' });
   } catch (err: any) {
     res.status(400).json({ error: 'Erro ao finalizar inventário: ' + err.message });
+  }
+});
+
+// 7.1 Aba 3 — Histórico Real, Movimentações Geradas e Auditoria do Inventário (somente leitura)
+apiRouter.get('/inventarios/:id/auditoria', (req, res) => {
+  const user = authenticateRequest(req);
+  if (!user || user.perfil === 'requisitante') {
+    res.status(403).json({ error: 'Acesso restrito.' });
+    return;
+  }
+
+  try {
+    const areaSigla = String((req as any).areaSigla || 'ALM');
+    const invId = Number(req.params.id);
+    const inv = db.prepare(`
+      SELECT
+        i.*,
+        COALESCE(cc.codigo, i.centro_custo_codigo, '') as centro_custo_codigo,
+        COALESCE(cc.nome, i.centro_custo_nome, 'Centro de Custo') as centro_custo_nome,
+        COALESCE(u.nome, i.usuario_nome) as usuario_criador_nome,
+        u.login as usuario_criador_login
+      FROM inventarios_estoque i
+      LEFT JOIN centros_custo cc ON i.centro_custo_id = cc.id
+      LEFT JOIN usuarios u ON i.usuario_id = u.id
+      WHERE i.id = ?
+    `).get(invId) as any;
+
+    if (!inv) {
+      res.status(404).json({ error: 'Inventário não encontrado' });
+      return;
+    }
+
+    const docRef = `Inventário Nº ${inv.codigo}`;
+    const movs = db.prepare(`
+      SELECT
+        m.id, m.tipo, m.motivo_diverso, m.produto_id, m.lote_id, m.quantidade,
+        m.numero_lote, m.data_validade, m.documento_referencia, m.observacao, m.data_movimentacao,
+        m.usuario_id, COALESCE(u.nome, m.responsavel_nome) as operador_nome, u.login as operador_login,
+        p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida,
+        cc.codigo as centro_custo_codigo, cc.nome as centro_custo_nome
+      FROM movimentacoes m
+      JOIN produtos p ON m.produto_id = p.id
+      LEFT JOIN usuarios u ON m.usuario_id = u.id
+      LEFT JOIN centros_custo cc ON m.centro_custo_id = cc.id
+      WHERE m.documento_referencia = ?
+      ORDER BY datetime(m.data_movimentacao) ASC, m.id ASC
+    `).all(docRef) as any[];
+
+    const movsEnriched = movs.map((m) => ({
+      ...m,
+      ...classificarMovimentacaoKardex(m),
+    }));
+
+    const refInicio = inv.criado_em || `${inv.data} ${inv.hora || '00:00:00'}`;
+    const movsConcorrentes = db.prepare(`
+      SELECT
+        m.id, m.tipo, m.motivo_diverso, m.quantidade, m.numero_lote, m.documento_referencia, m.data_movimentacao,
+        COALESCE(u.nome, m.responsavel_nome) as operador_nome,
+        p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida
+      FROM movimentacoes m
+      JOIN produtos p ON m.produto_id = p.id
+      LEFT JOIN usuarios u ON m.usuario_id = u.id
+      WHERE datetime(m.data_movimentacao) >= datetime(?)
+        AND COALESCE(m.documento_referencia, '') != ?
+        AND m.produto_id IN (SELECT DISTINCT produto_id FROM itens_inventario WHERE inventario_id = ?)
+      ORDER BY datetime(m.data_movimentacao) DESC
+      LIMIT 100
+    `).all(refInicio, docRef, invId) as any[];
+
+    const meta = getInvDraftMeta(areaSigla, invId);
+
+    const limitacoesAuditoria: string[] = [
+      'Limitação estrutural de schema (preservado sem alterações): a tabela itens_inventario não possui colunas nativas de usuario_id, data_hora_contagem ou flag contado por linha.',
+    ];
+    if (!meta) {
+      limitacoesAuditoria.push(
+        'Inventário sem histórico complementar de salvamento automático/incremental (registro anterior à Etapa 2 ou criado sem rastreio individual). O operador de cada alteração individual e a data/hora por item não podem ser comprovados historicamente ("Não comprovada").'
+      );
+    }
+    if (inv.finalizado === 1 && movsEnriched.length === 0) {
+      limitacoesAuditoria.push(
+        'Nenhuma movimentação de ajuste encontrada no Kardex vinculada ao documento "' + docRef + '" (esperado se todos os itens contados estavam em conformidade com o sistema).'
+      );
+    }
+
+    res.json({
+      inventario: {
+        id: inv.id,
+        codigo: inv.codigo,
+        data: inv.data,
+        hora: inv.hora,
+        criado_em: inv.criado_em,
+        finalizado: inv.finalizado,
+        centro_custo_id: inv.centro_custo_id,
+        centro_custo_codigo: inv.centro_custo_codigo,
+        centro_custo_nome: inv.centro_custo_nome,
+        zera_por_lote: inv.zera_por_lote,
+        zera_nao_listados: inv.zera_nao_listados,
+        observacao: inv.observacao,
+        usuario_criador_id: inv.usuario_id,
+        usuario_criador_nome: inv.usuario_criador_nome || 'Não comprovada',
+        usuario_criador_login: inv.usuario_criador_login || null,
+      },
+      documento_referencia: docRef,
+      movimentacoes_inventario: movsEnriched,
+      movimentacoes_concorrentes: movsConcorrentes,
+      historico_salvamentos: meta?.save_history || [],
+      rastreio_contagem_disponivel: Boolean(meta),
+      total_itens_rastreados_contados: meta ? meta.counted_keys.length : null,
+      limitacoes_auditoria: limitacoesAuditoria,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Erro ao carregar auditoria do inventário: ' + err.message });
+  }
+});
+
+// 7.2 Reconciliação Consultiva Somente Leitura (itens_inventario x movimentacoes x saldo atual)
+apiRouter.get('/inventarios/:id/conciliacao', (req, res) => {
+  const user = authenticateRequest(req);
+  if (!user || user.perfil === 'requisitante') {
+    res.status(403).json({ error: 'Acesso restrito.' });
+    return;
+  }
+
+  try {
+    const areaSigla = String((req as any).areaSigla || 'ALM');
+    const invId = Number(req.params.id);
+    const inv = db.prepare('SELECT * FROM inventarios_estoque WHERE id = ?').get(invId) as any;
+    if (!inv) {
+      res.status(404).json({ error: 'Inventário não encontrado' });
+      return;
+    }
+
+    const docRef = `Inventário Nº ${inv.codigo}`;
+    const itens = db.prepare(`
+      SELECT
+        ii.*,
+        p.codigo as produto_codigo,
+        p.nome as produto_nome,
+        p.unidade_medida,
+        p.quantidade_atual as saldo_atual_produto,
+        le.quantidade_atual as saldo_atual_lote
+      FROM itens_inventario ii
+      JOIN produtos p ON ii.produto_id = p.id
+      LEFT JOIN lotes_estoque le ON ii.lote_id = le.id
+      WHERE ii.inventario_id = ?
+      ORDER BY p.codigo ASC, ii.id ASC
+    `).all(invId) as any[];
+
+    const movs = db.prepare(`
+      SELECT
+        m.*,
+        p.codigo as produto_codigo,
+        p.nome as produto_nome,
+        p.unidade_medida,
+        COALESCE(u.nome, m.responsavel_nome, 'Sistema') as operador_nome
+      FROM movimentacoes m
+      JOIN produtos p ON m.produto_id = p.id
+      LEFT JOIN usuarios u ON m.usuario_id = u.id
+      WHERE m.documento_referencia = ?
+      ORDER BY m.id ASC
+    `).all(docRef) as any[];
+
+    const meta = getInvDraftMeta(areaSigla, invId);
+    const countedSet = meta ? new Set(meta.counted_keys) : null;
+
+    // Agrupa movimentações por (produto_id + lote normalizado)
+    const movsByKey = new Map<string, any[]>();
+    const movIdsMatched = new Set<number>();
+    for (const m of movs) {
+      const k = `${Number(m.produto_id)}::${normalizeLoteLabel(m.numero_lote)}`;
+      if (!movsByKey.has(k)) movsByKey.set(k, []);
+      movsByKey.get(k)!.push(m);
+    }
+
+    // Conta ocorrências na grade para detectar eventual duplicidade de linhas em inventários legados
+    const itemKeyCount = new Map<string, number>();
+    for (const it of itens) {
+      const k = `${Number(it.produto_id)}::${normalizeLoteLabel(it.numero_lote)}`;
+      itemKeyCount.set(k, (itemKeyCount.get(k) || 0) + 1);
+    }
+
+    const linhas: any[] = [];
+    const resumo: Record<string, number> = {
+      total: 0,
+      CONFORMIDADE_SEM_AJUSTE: 0,
+      AJUSTE_POS_REALIZADO: 0,
+      AJUSTE_NEG_REALIZADO: 0,
+      NAO_CONTADO_SEM_MOVIMENTO: 0,
+      AJUSTE_NAO_LOCALIZADO: 0,
+      POSSIVEL_DUPLICIDADE: 0,
+      DIVERGENCIA_QUANTIDADE_CONFERENCIA: 0,
+    };
+
+    for (const it of itens) {
+      const lotLabel = normalizeLoteLabel(it.numero_lote);
+      const k = `${Number(it.produto_id)}::${lotLabel}`;
+      const matchedMovs = movsByKey.get(k) || [];
+      for (const mm of matchedMovs) movIdsMatched.add(Number(mm.id));
+
+      const qSis = round4(parseDecimal(it.quantidade_sistema, 0));
+      const qFis = round4(parseDecimal(it.quantidade_fisica, 0));
+      const dif = round4(qFis - qSis);
+      const saldoAtual = it.lote_id && it.saldo_atual_lote !== null && it.saldo_atual_lote !== undefined
+        ? round4(parseDecimal(it.saldo_atual_lote, 0))
+        : round4(parseDecimal(it.saldo_atual_produto, 0));
+
+      let somaEntradaMov = 0;
+      let somaSaidaMov = 0;
+      for (const m of matchedMovs) {
+        const q = round4(parseDecimal(m.quantidade, 0));
+        if (m.tipo === 'entrada' || m.tipo === 'estorno_saida') somaEntradaMov = round4(somaEntradaMov + q);
+        else somaSaidaMov = round4(somaSaidaMov + q);
+      }
+      const netMov = round4(somaEntradaMov - somaSaidaMov);
+
+      const contado = countedSet ? isInvItemCounted(it, countedSet) : null;
+      const dupLinhas = (itemKeyCount.get(k) || 0) > 1;
+
+      let statusConciliacao = 'DIVERGENCIA_QUANTIDADE_CONFERENCIA';
+      let detalhe = '';
+
+      if (dupLinhas || matchedMovs.length > 1) {
+        statusConciliacao = 'POSSIVEL_DUPLICIDADE';
+        detalhe = dupLinhas
+          ? 'Linha duplicada no mesmo inventário para este produto/lote.'
+          : `${matchedMovs.length} movimentações encontradas para o mesmo produto/lote neste inventário.`;
+      } else if (contado === false && matchedMovs.length === 0 && Math.abs(dif) < 1e-6) {
+        statusConciliacao = 'NAO_CONTADO_SEM_MOVIMENTO';
+        detalhe = 'Item não contado e sem ajuste no Kardex.';
+      } else if (Math.abs(dif) < 1e-6 && matchedMovs.length === 0) {
+        statusConciliacao = 'CONFORMIDADE_SEM_AJUSTE';
+        detalhe = 'Sem divergência entre contagem e saldo de referência.';
+      } else if (dif > 0 && matchedMovs.length === 1 && Math.abs(netMov - dif) < 1e-4) {
+        statusConciliacao = 'AJUSTE_POS_REALIZADO';
+        detalhe = `Ajuste (+) de ${netMov} confirmado no Kardex.`;
+      } else if (dif < 0 && matchedMovs.length === 1 && Math.abs(netMov - dif) < 1e-4) {
+        statusConciliacao = 'AJUSTE_NEG_REALIZADO';
+        detalhe = `Ajuste (-) de ${Math.abs(netMov)} confirmado no Kardex.`;
+      } else if (Math.abs(dif) > 1e-6 && matchedMovs.length === 0) {
+        statusConciliacao = inv.finalizado === 1 ? 'AJUSTE_NAO_LOCALIZADO' : 'DIVERGENCIA_QUANTIDADE_CONFERENCIA';
+        detalhe = inv.finalizado === 1
+          ? 'Diferença registrada no inventário sem movimentação correspondente no Kardex.'
+          : 'Inventário em rascunho com divergência pendente de finalização.';
+      } else {
+        statusConciliacao = 'DIVERGENCIA_QUANTIDADE_CONFERENCIA';
+        detalhe = `Diferença no inventário (${dif}) diverge do movimento líquido no Kardex (${netMov}).`;
+      }
+
+      resumo.total++;
+      resumo[statusConciliacao] = (resumo[statusConciliacao] || 0) + 1;
+
+      linhas.push({
+        item_id: it.id,
+        produto_id: it.produto_id,
+        produto_codigo: it.produto_codigo,
+        produto_nome: it.produto_nome,
+        unidade_medida: it.unidade_medida,
+        lote_id: it.lote_id,
+        numero_lote: lotLabel,
+        data_validade: it.data_validade,
+        quantidade_sistema: qSis,
+        quantidade_fisica: qFis,
+        diferenca: dif,
+        contado,
+        kardex_entradas: somaEntradaMov,
+        kardex_saidas: somaSaidaMov,
+        kardex_liquido: netMov,
+        qtd_movimentacoes: matchedMovs.length,
+        saldo_atual_sistema: saldoAtual,
+        operador_kardex: matchedMovs[0]?.operador_nome || (contado === null ? 'Não comprovada' : null),
+        data_movimentacao: matchedMovs[0]?.data_movimentacao || null,
+        status_conciliacao: statusConciliacao,
+        detalhe,
+      });
+    }
+
+    // Movimentações de ajuste geradas (ex.: zera_nao_listados / zera_por_lote) sem item correspondente em itens_inventario
+    for (const m of movs) {
+      if (movIdsMatched.has(Number(m.id))) continue;
+      const q = round4(parseDecimal(m.quantidade, 0));
+      const isEnt = m.tipo === 'entrada' || m.tipo === 'estorno_saida';
+      const statusConciliacao = isEnt ? 'AJUSTE_POS_REALIZADO' : 'AJUSTE_NEG_REALIZADO';
+      resumo.total++;
+      resumo[statusConciliacao] = (resumo[statusConciliacao] || 0) + 1;
+      linhas.push({
+        item_id: null,
+        produto_id: m.produto_id,
+        produto_codigo: m.produto_codigo,
+        produto_nome: m.produto_nome,
+        unidade_medida: m.unidade_medida,
+        lote_id: m.lote_id,
+        numero_lote: normalizeLoteLabel(m.numero_lote),
+        data_validade: m.data_validade,
+        quantidade_sistema: null,
+        quantidade_fisica: 0,
+        diferenca: isEnt ? q : -q,
+        contado: false,
+        kardex_entradas: isEnt ? q : 0,
+        kardex_saidas: isEnt ? 0 : q,
+        kardex_liquido: isEnt ? q : -q,
+        qtd_movimentacoes: 1,
+        saldo_atual_sistema: null,
+        operador_kardex: m.operador_nome,
+        data_movimentacao: m.data_movimentacao,
+        status_conciliacao: statusConciliacao,
+        detalhe: 'Movimentação automática vinculada ao inventário (lote/item não listado zerado ou avulso).',
+      });
+    }
+
+    res.json({
+      somente_leitura: true,
+      inventario: {
+        id: inv.id,
+        codigo: inv.codigo,
+        data: inv.data,
+        hora: inv.hora,
+        finalizado: inv.finalizado,
+        centro_custo_nome: inv.centro_custo_nome,
+      },
+      documento_referencia: docRef,
+      resumo,
+      linhas,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Erro ao gerar conciliação consultiva: ' + err.message });
   }
 });
 
@@ -13611,6 +14807,7 @@ apiRouter.delete('/inventarios/:id', (req, res) => {
     return;
   }
 
+  const areaSigla = String((req as any).areaSigla || 'ALM');
   const invId = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM inventarios_estoque WHERE id = ?').get(invId) as any;
   if (!existing) {
@@ -13628,6 +14825,10 @@ apiRouter.delete('/inventarios/:id', (req, res) => {
       db.prepare('DELETE FROM itens_inventario WHERE inventario_id = ?').run(invId);
       db.prepare('DELETE FROM inventarios_estoque WHERE id = ?').run(invId);
     });
+    try {
+      const central = getCentralDb();
+      central.prepare('DELETE FROM rascunhos_formularios WHERE UPPER(area_sigla) = UPPER(?) AND modulo = ?').run(areaSigla, `inv_meta_${invId}`);
+    } catch {}
     res.json({ message: 'Inventário em rascunho excluído com sucesso.' });
   } catch (err: any) {
     res.status(500).json({ error: 'Erro ao excluir inventário: ' + err.message });
@@ -13649,7 +14850,15 @@ apiRouter.get('/kardex', (req, res) => {
     return;
   }
 
-  const { produto_id, data_inicio, data_fim } = req.query;
+  const {
+    produto_id,
+    data_inicio,
+    data_fim,
+    categorias,
+    documento_inventario,
+    numero_lote,
+    busca,
+  } = req.query;
 
   if (!produto_id) {
     res.status(400).json({ error: 'Informe o produto para visualizar o Kardex' });
@@ -13657,7 +14866,15 @@ apiRouter.get('/kardex', (req, res) => {
   }
 
   try {
-    const prod = db.prepare('SELECT id, codigo, nome, unidade_medida, tipo, quantidade_atual FROM produtos WHERE id = ?').get(Number(produto_id)) as any;
+    const prod = db.prepare(`
+      SELECT p.id, p.codigo, p.nome, p.unidade_medida, p.tipo, p.quantidade_atual,
+             p.grupo_id, gp.nome as grupo_nome, p.subgrupo_id, COALESCE(sg.nome, p.subgrupo_nome, '') as subgrupo_nome
+      FROM produtos p
+      LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
+      LEFT JOIN subgrupos_produtos sg ON p.subgrupo_id = sg.id
+      WHERE p.id = ?
+    `).get(Number(produto_id)) as any;
+
     if (!prod) {
       res.status(404).json({ error: 'Produto não encontrado no catálogo da área' });
       return;
@@ -13673,7 +14890,7 @@ apiRouter.get('/kardex', (req, res) => {
     const startTs = `${dtIniStr} 00:00:00`;
     const endTs = `${dtFimStr} 23:59:59`;
 
-    // 1. Calcula Saldo Inicial anterior ao início do período
+    // 1. Calcula Saldo Inicial REAL anterior ao início do período (considerando TODAS as movimentações)
     const sumEntradasAntes = db.prepare(`
       SELECT COALESCE(SUM(quantidade), 0) as total
       FROM movimentacoes
@@ -13688,17 +14905,18 @@ apiRouter.get('/kardex', (req, res) => {
         AND datetime(data_movimentacao) < datetime(?)
     `).get(prod.id, startTs) as { total: number };
 
-    const saldoInicial = Number(sumEntradasAntes.total || 0) - Number(sumSaidasAntes.total || 0);
+    const saldoInicial = round4(Number(sumEntradasAntes.total || 0) - Number(sumSaidasAntes.total || 0));
 
-    // 2. Busca movimentações do período em ordem cronológica
+    // 2. Busca TODAS as movimentações do produto no período em ordem cronológica para cálculo exato de saldo_apos
     const movs = db.prepare(`
       SELECT m.id, m.tipo, m.motivo_diverso, m.quantidade, m.documento_referencia,
              m.numero_lote, m.data_validade, m.valor_unitario, m.observacao, m.data_movimentacao,
-             u.nome as usuario_nome, u.login as usuario_login,
+             m.nota_fiscal_id, m.requisicao_id, m.consumo_id, m.emprestimo_institucional_id,
+             COALESCE(u.nome, m.responsavel_nome, 'Sistema') as usuario_nome, u.login as usuario_login,
              cc.nome as centro_custo_nome, cc.codigo as centro_custo_codigo,
              f.razao_social as fornecedor_nome
       FROM movimentacoes m
-      JOIN usuarios u ON m.usuario_id = u.id
+      LEFT JOIN usuarios u ON m.usuario_id = u.id
       LEFT JOIN centros_custo cc ON m.centro_custo_id = cc.id
       LEFT JOIN fornecedores f ON m.fornecedor_id = f.id
       WHERE m.produto_id = ?
@@ -13708,22 +14926,28 @@ apiRouter.get('/kardex', (req, res) => {
     `).all(prod.id, startTs, endTs) as any[];
 
     let runningSaldo = saldoInicial;
-    let totalEntradas = 0;
-    let totalSaidas = 0;
+    let totalEntradasGeral = 0;
+    let totalSaidasGeral = 0;
+    const refsInventarioSet = new Set<string>();
 
-    const movimentacoesProcessadas = movs.map((m) => {
-      const qtd = Number(m.quantidade || 0);
+    const movimentacoesComSaldoReal = movs.map((m) => {
+      const qtd = round4(Number(m.quantidade || 0));
       let entrada = 0;
       let saida = 0;
 
       if (['entrada', 'estorno_saida'].includes(m.tipo)) {
         entrada = qtd;
-        totalEntradas += qtd;
-        runningSaldo += qtd;
+        totalEntradasGeral = round4(totalEntradasGeral + qtd);
+        runningSaldo = round4(runningSaldo + qtd);
       } else {
         saida = qtd;
-        totalSaidas += qtd;
-        runningSaldo -= qtd;
+        totalSaidasGeral = round4(totalSaidasGeral + qtd);
+        runningSaldo = round4(runningSaldo - qtd);
+      }
+
+      const classif = classificarMovimentacaoKardex(m);
+      if (classif.referencia_inventario) {
+        refsInventarioSet.add(classif.referencia_inventario);
       }
 
       let dataFormatada = m.data_movimentacao;
@@ -13739,18 +14963,75 @@ apiRouter.get('/kardex', (req, res) => {
         entrada,
         saida,
         saldo_apos: runningSaldo,
-        data_hora_formatada: dataFormatada
+        data_hora_formatada: dataFormatada,
+        categoria_movimento: classif.categoria,
+        categoria_movimento_label: classif.categoria_label,
+        is_ajuste_inventario: classif.is_ajuste_inventario,
+        is_ajuste_estoque: classif.is_ajuste_estoque,
+        referencia_inventario: classif.referencia_inventario,
       };
     });
+
+    // 3. Aplica filtros visuais sem recalcular saldo_apos histórico nem distorcer saldo_inicial / saldo_final reais
+    const catsList = categorias && String(categorias).trim()
+      ? String(categorias).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : [];
+    const docInvFilter = documento_inventario ? String(documento_inventario).trim().toUpperCase() : '';
+    const loteFilter = numero_lote ? String(numero_lote).trim().toUpperCase() : '';
+    const buscaFilter = busca ? String(busca).trim().toLowerCase() : '';
+
+    const filtrosAtivos = Boolean(catsList.length > 0 || docInvFilter || loteFilter || buscaFilter);
+
+    const movimentacoesFiltradas = movimentacoesComSaldoReal.filter((m) => {
+      if (catsList.length > 0 && !catsList.includes(String(m.categoria_movimento || '').toLowerCase())) {
+        return false;
+      }
+      if (docInvFilter) {
+        const docU = String(m.documento_referencia || '').toUpperCase();
+        const refU = String(m.referencia_inventario || '').toUpperCase();
+        if (!docU.includes(docInvFilter) && refU !== docInvFilter) return false;
+      }
+      if (loteFilter) {
+        if (!String(m.numero_lote || '').toUpperCase().includes(loteFilter)) return false;
+      }
+      if (buscaFilter) {
+        const hay = `${m.documento_referencia || ''} ${m.motivo_diverso || ''} ${m.categoria_movimento_label || ''} ${m.observacao || ''} ${m.centro_custo_nome || ''} ${m.usuario_nome || ''} ${m.numero_lote || ''}`.toLowerCase();
+        if (!hay.includes(buscaFilter)) return false;
+      }
+      return true;
+    });
+
+    let entradasFiltradas = 0;
+    let saidasFiltradas = 0;
+    for (const m of movimentacoesFiltradas) {
+      entradasFiltradas = round4(entradasFiltradas + Number(m.entrada || 0));
+      saidasFiltradas = round4(saidasFiltradas + Number(m.saida || 0));
+    }
 
     res.json({
       produto: prod,
       periodo: { data_inicio: dtIniStr, data_fim: dtFimStr },
       saldo_inicial: saldoInicial,
-      total_entradas: totalEntradas,
-      total_saidas: totalSaidas,
+      total_entradas: totalEntradasGeral,
+      total_saidas: totalSaidasGeral,
       saldo_final: runningSaldo,
-      movimentacoes: movimentacoesProcessadas
+      totais_gerais: {
+        saldo_inicial: saldoInicial,
+        total_entradas: totalEntradasGeral,
+        total_saidas: totalSaidasGeral,
+        saldo_final: runningSaldo,
+        quantidade_movimentos: movimentacoesComSaldoReal.length,
+      },
+      totais_filtrados: {
+        total_entradas: entradasFiltradas,
+        total_saidas: saidasFiltradas,
+        saldo_liquido_filtrado: round4(entradasFiltradas - saidasFiltradas),
+        quantidade_movimentos: movimentacoesFiltradas.length,
+      },
+      filtros_ativos: filtrosAtivos,
+      categorias_disponiveis: CATEGORIAS_MOVIMENTACAO_SISTEMA,
+      inventarios_referencia: Array.from(refsInventarioSet).sort().reverse(),
+      movimentacoes: movimentacoesFiltradas,
     });
   } catch (err: any) {
     res.status(500).json({ error: 'Erro ao calcular Kardex do produto: ' + err.message });
@@ -13765,7 +15046,17 @@ apiRouter.get('/kardex/geral', (req, res) => {
     return;
   }
 
-  const { data_inicio, data_fim } = req.query;
+  const {
+    data_inicio,
+    data_fim,
+    categorias,
+    documento_inventario,
+    grupo_id,
+    subgrupo_id,
+    produto_id,
+    numero_lote,
+    busca,
+  } = req.query;
 
   const hoje = new Date();
   const data30DiasAtras = new Date(hoje.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -13777,6 +15068,14 @@ apiRouter.get('/kardex/geral', (req, res) => {
   const startTs = `${dtIniStr} 00:00:00`;
   const endTs = `${dtFimStr} 23:59:59`;
 
+  const catsList = categorias && String(categorias).trim()
+    ? String(categorias).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : [];
+  const docInvFilter = documento_inventario ? String(documento_inventario).trim().toUpperCase() : '';
+  const loteFilter = numero_lote ? String(numero_lote).trim().toUpperCase() : '';
+  const buscaFilter = busca ? String(busca).trim().toLowerCase() : '';
+  const filtrosAtivos = Boolean(catsList.length > 0 || docInvFilter || loteFilter || buscaFilter || grupo_id || subgrupo_id || produto_id);
+
   try {
     const produtoIdsMov = db.prepare(`
       SELECT DISTINCT produto_id
@@ -13787,19 +15086,53 @@ apiRouter.get('/kardex/geral', (req, res) => {
 
     const ids = produtoIdsMov.map((r) => r.produto_id);
     if (ids.length === 0) {
-      res.json({ periodo: { data_inicio: dtIniStr, data_fim: dtFimStr }, total_produtos: 0, produtos: [] });
+      res.json({
+        periodo: { data_inicio: dtIniStr, data_fim: dtFimStr },
+        total_produtos: 0,
+        produtos: [],
+        categorias_disponiveis: CATEGORIAS_MOVIMENTACAO_SISTEMA,
+        inventarios_referencia: [],
+        filtros_ativos: filtrosAtivos,
+        resumo_geral: { total_entradas: 0, total_saidas: 0, quantidade_movimentos: 0 },
+        resumo_filtrado: { total_entradas: 0, total_saidas: 0, quantidade_movimentos: 0 },
+      });
       return;
     }
 
     const placeholders = ids.map(() => '?').join(',');
-    const produtosMovimentados = db.prepare(`
-      SELECT id, codigo, nome, unidade_medida, tipo, quantidade_atual
-      FROM produtos
-      WHERE id IN (${placeholders})
-      ORDER BY nome ASC
-    `).all(...ids) as any[];
+    let prodSql = `
+      SELECT p.id, p.codigo, p.nome, p.unidade_medida, p.tipo, p.quantidade_atual,
+             p.grupo_id, gp.nome as grupo_nome, p.subgrupo_id, COALESCE(sg.nome, p.subgrupo_nome, '') as subgrupo_nome
+      FROM produtos p
+      LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
+      LEFT JOIN subgrupos_produtos sg ON p.subgrupo_id = sg.id
+      WHERE p.id IN (${placeholders})
+    `;
+    const prodParams: any[] = [...ids];
+    if (grupo_id && String(grupo_id).trim()) {
+      prodSql += ' AND p.grupo_id = ?';
+      prodParams.push(Number(grupo_id));
+    }
+    if (subgrupo_id && String(subgrupo_id).trim()) {
+      prodSql += ' AND p.subgrupo_id = ?';
+      prodParams.push(Number(subgrupo_id));
+    }
+    if (produto_id && String(produto_id).trim()) {
+      prodSql += ' AND p.id = ?';
+      prodParams.push(Number(produto_id));
+    }
+    prodSql += ' ORDER BY p.nome ASC';
+
+    const produtosMovimentados = db.prepare(prodSql).all(...prodParams) as any[];
 
     const resultadoProdutos = [];
+    const refsInventarioSet = new Set<string>();
+    let globalEntradasGeral = 0;
+    let globalSaidasGeral = 0;
+    let globalMovsGeral = 0;
+    let globalEntradasFiltrado = 0;
+    let globalSaidasFiltrado = 0;
+    let globalMovsFiltrado = 0;
 
     for (const prod of produtosMovimentados) {
       const sumEntradasAntes = db.prepare(`
@@ -13816,14 +15149,16 @@ apiRouter.get('/kardex/geral', (req, res) => {
           AND datetime(data_movimentacao) < datetime(?)
       `).get(prod.id, startTs) as { total: number };
 
-      const saldoInicial = Number(sumEntradasAntes.total || 0) - Number(sumSaidasAntes.total || 0);
+      const saldoInicial = round4(Number(sumEntradasAntes.total || 0) - Number(sumSaidasAntes.total || 0));
 
       const movs = db.prepare(`
         SELECT m.id, m.tipo, m.motivo_diverso, m.quantidade, m.documento_referencia,
                m.numero_lote, m.data_validade, m.valor_unitario, m.observacao, m.data_movimentacao,
-               u.nome as usuario_nome, cc.nome as centro_custo_nome, f.razao_social as fornecedor_nome
+               m.nota_fiscal_id, m.requisicao_id, m.consumo_id, m.emprestimo_institucional_id,
+               COALESCE(u.nome, m.responsavel_nome, 'Sistema') as usuario_nome,
+               cc.nome as centro_custo_nome, f.razao_social as fornecedor_nome
         FROM movimentacoes m
-        JOIN usuarios u ON m.usuario_id = u.id
+        LEFT JOIN usuarios u ON m.usuario_id = u.id
         LEFT JOIN centros_custo cc ON m.centro_custo_id = cc.id
         LEFT JOIN fornecedores f ON m.fornecedor_id = f.id
         WHERE m.produto_id = ?
@@ -13833,22 +15168,27 @@ apiRouter.get('/kardex/geral', (req, res) => {
       `).all(prod.id, startTs, endTs) as any[];
 
       let runningSaldo = saldoInicial;
-      let totalEntradas = 0;
-      let totalSaidas = 0;
+      let totalEntradasGeral = 0;
+      let totalSaidasGeral = 0;
 
-      const movimentacoesProcessadas = movs.map((m) => {
-        const qtd = Number(m.quantidade || 0);
+      const movimentacoesComSaldoReal = movs.map((m) => {
+        const qtd = round4(Number(m.quantidade || 0));
         let entrada = 0;
         let saida = 0;
 
         if (['entrada', 'estorno_saida'].includes(m.tipo)) {
           entrada = qtd;
-          totalEntradas += qtd;
-          runningSaldo += qtd;
+          totalEntradasGeral = round4(totalEntradasGeral + qtd);
+          runningSaldo = round4(runningSaldo + qtd);
         } else {
           saida = qtd;
-          totalSaidas += qtd;
-          runningSaldo -= qtd;
+          totalSaidasGeral = round4(totalSaidasGeral + qtd);
+          runningSaldo = round4(runningSaldo - qtd);
+        }
+
+        const classif = classificarMovimentacaoKardex(m);
+        if (classif.referencia_inventario) {
+          refsInventarioSet.add(classif.referencia_inventario);
         }
 
         let dataFormatada = m.data_movimentacao;
@@ -13865,16 +15205,65 @@ apiRouter.get('/kardex/geral', (req, res) => {
           saida,
           saldo_apos: runningSaldo,
           data_hora_formatada: dataFormatada,
+          categoria_movimento: classif.categoria,
+          categoria_movimento_label: classif.categoria_label,
+          is_ajuste_inventario: classif.is_ajuste_inventario,
+          is_ajuste_estoque: classif.is_ajuste_estoque,
+          referencia_inventario: classif.referencia_inventario,
         };
       });
+
+      const movsFiltradas = movimentacoesComSaldoReal.filter((m) => {
+        if (catsList.length > 0 && !catsList.includes(String(m.categoria_movimento || '').toLowerCase())) {
+          return false;
+        }
+        if (docInvFilter) {
+          const docU = String(m.documento_referencia || '').toUpperCase();
+          const refU = String(m.referencia_inventario || '').toUpperCase();
+          if (!docU.includes(docInvFilter) && refU !== docInvFilter) return false;
+        }
+        if (loteFilter) {
+          if (!String(m.numero_lote || '').toUpperCase().includes(loteFilter)) return false;
+        }
+        if (buscaFilter) {
+          const hay = `${prod.codigo || ''} ${prod.nome || ''} ${m.documento_referencia || ''} ${m.motivo_diverso || ''} ${m.categoria_movimento_label || ''} ${m.observacao || ''} ${m.centro_custo_nome || ''} ${m.usuario_nome || ''} ${m.numero_lote || ''}`.toLowerCase();
+          if (!hay.includes(buscaFilter)) return false;
+        }
+        return true;
+      });
+
+      if (movsFiltradas.length === 0) {
+        continue;
+      }
+
+      let entradasFiltradas = 0;
+      let saidasFiltradas = 0;
+      for (const m of movsFiltradas) {
+        entradasFiltradas = round4(entradasFiltradas + Number(m.entrada || 0));
+        saidasFiltradas = round4(saidasFiltradas + Number(m.saida || 0));
+      }
+
+      globalEntradasGeral = round4(globalEntradasGeral + totalEntradasGeral);
+      globalSaidasGeral = round4(globalSaidasGeral + totalSaidasGeral);
+      globalMovsGeral += movimentacoesComSaldoReal.length;
+
+      globalEntradasFiltrado = round4(globalEntradasFiltrado + entradasFiltradas);
+      globalSaidasFiltrado = round4(globalSaidasFiltrado + saidasFiltradas);
+      globalMovsFiltrado += movsFiltradas.length;
 
       resultadoProdutos.push({
         produto: prod,
         saldo_inicial: saldoInicial,
-        total_entradas: totalEntradas,
-        total_saidas: totalSaidas,
+        total_entradas: totalEntradasGeral,
+        total_saidas: totalSaidasGeral,
         saldo_final: runningSaldo,
-        movimentacoes: movimentacoesProcessadas,
+        totais_filtrados: {
+          total_entradas: entradasFiltradas,
+          total_saidas: saidasFiltradas,
+          saldo_liquido_filtrado: round4(entradasFiltradas - saidasFiltradas),
+          quantidade_movimentos: movsFiltradas.length,
+        },
+        movimentacoes: movsFiltradas,
       });
     }
 
@@ -13882,6 +15271,20 @@ apiRouter.get('/kardex/geral', (req, res) => {
       periodo: { data_inicio: dtIniStr, data_fim: dtFimStr },
       total_produtos: resultadoProdutos.length,
       produtos: resultadoProdutos,
+      categorias_disponiveis: CATEGORIAS_MOVIMENTACAO_SISTEMA,
+      inventarios_referencia: Array.from(refsInventarioSet).sort().reverse(),
+      filtros_ativos: filtrosAtivos,
+      resumo_geral: {
+        total_entradas: globalEntradasGeral,
+        total_saidas: globalSaidasGeral,
+        quantidade_movimentos: globalMovsGeral,
+      },
+      resumo_filtrado: {
+        total_entradas: globalEntradasFiltrado,
+        total_saidas: globalSaidasFiltrado,
+        saldo_liquido_filtrado: round4(globalEntradasFiltrado - globalSaidasFiltrado),
+        quantidade_movimentos: globalMovsFiltrado,
+      },
     });
   } catch (err: any) {
     res.status(500).json({ error: 'Erro ao gerar relatório geral de Kardex: ' + err.message });

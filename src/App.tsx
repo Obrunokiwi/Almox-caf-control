@@ -659,6 +659,7 @@ export default function App() {
                 <KardexView
                   produtos={produtos}
                   currentUser={currentUser}
+                  activeUnidade={activeUnidade}
                   onVoltar={handleReturnToGrid}
                   onNavigate={(tab) => setCurrentTab(tab)}
                 />

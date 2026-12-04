@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Boxes,
   ClipboardCheck,
@@ -23,10 +23,22 @@ import {
   TrendingUp,
   TrendingDown,
   Equal,
-  Sparkles,
   Lock,
-  Brush
+  Brush,
+  Columns,
+  ArrowUp,
+  ArrowDown,
+  Printer,
+  FileSpreadsheet,
+  WifiOff,
+  AlertTriangle,
+  RefreshCw,
+  Check,
+  ShieldAlert,
+  History,
+  ChevronDown,
 } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import type {
   Usuario,
   EmpresaUnidade,
@@ -34,13 +46,17 @@ import type {
   Produto,
   InventarioEstoque,
   ItemInventario,
-  GrupoProduto
+  GrupoProduto,
+  SubgrupoProduto,
 } from '../types/index.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import { CentroCustoAlertBanner } from './CentroCustoAlertBanner.tsx';
 import { SearchableSelect, type SearchableOption } from './SearchableSelect.tsx';
 import { round4, parseDecimal } from '../utils/numberUtils.ts';
-import { generateInventarioRelatorioPDF } from '../utils/pdfGenerator.ts';
+import {
+  generateInventarioRelatorioPDF,
+  INVENTARIO_PDF_COLUNAS_DEFAULT,
+} from '../utils/pdfGenerator.ts';
 
 interface InventarioViewProps {
   currentUser: Usuario;
@@ -50,6 +66,64 @@ interface InventarioViewProps {
   onRefresh?: () => void;
   onVoltar?: () => void;
   onNavigate?: (tab: string) => void;
+}
+
+type StatusItemFiltro =
+  | 'CONFORME'
+  | 'DIVERGENCIA_POS'
+  | 'DIVERGENCIA_NEG'
+  | 'CONTAGEM_ZERO'
+  | 'NAO_CONTADO'
+  | 'PENDENTE_ENVIO';
+
+const STATUS_ITENS_OPCOES: Array<{ id: StatusItemFiltro; label: string }> = [
+  { id: 'CONFORME', label: 'Contado Conforme (=)' },
+  { id: 'DIVERGENCIA_POS', label: 'Divergência (+)' },
+  { id: 'DIVERGENCIA_NEG', label: 'Divergência (-)' },
+  { id: 'CONTAGEM_ZERO', label: 'Contagem Zero (= 0)' },
+  { id: 'NAO_CONTADO', label: 'Não Contado' },
+  { id: 'PENDENTE_ENVIO', label: 'Pendente de Salvamento' },
+];
+
+const INV_COLUNAS_CATALOGO: Array<{ id: string; label: string }> = [
+  { id: 'codigo', label: 'Código Interno' },
+  { id: 'produto', label: 'Descrição do Produto' },
+  { id: 'grupo', label: 'Grupo' },
+  { id: 'subgrupo', label: 'Subgrupo' },
+  { id: 'lote', label: 'Lote' },
+  { id: 'validade', label: 'Validade' },
+  { id: 'unidade', label: 'Unidade' },
+  { id: 'qtd_sistema', label: 'Saldo Ref. Sistema' },
+  { id: 'qtd_fisica', label: 'Contagem Física' },
+  { id: 'diferenca', label: 'Diferença (Ajuste)' },
+  { id: 'situacao_contagem', label: 'Status Conferência' },
+];
+
+function normalizeLoteStr(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return 'S/ LOTE';
+  const up = s.toUpperCase();
+  if (up === 'SEM LOTE' || up === 'S/ LOTE' || up === 'S/L' || up === 'N/A' || up === 'LOTE-PADRAO') {
+    return 'S/ LOTE';
+  }
+  return up;
+}
+
+function getCanonicalItemKey(it: { produto_id: number; lote_id?: number | null; numero_lote?: string | null }): string {
+  const pid = Number(it.produto_id);
+  if (it.lote_id && Number(it.lote_id) > 0) {
+    return `${pid}::L:${Number(it.lote_id)}`;
+  }
+  return `${pid}::N:${normalizeLoteStr(it.numero_lote)}`;
+}
+
+function getAllCandidateKeys(it: { produto_id: number; lote_id?: number | null; numero_lote?: string | null }): string[] {
+  const pid = Number(it.produto_id);
+  const norm = `${pid}::N:${normalizeLoteStr(it.numero_lote)}`;
+  if (it.lote_id && Number(it.lote_id) > 0) {
+    return [`${pid}::L:${Number(it.lote_id)}`, norm];
+  }
+  return [norm];
 }
 
 export const InventarioView: React.FC<InventarioViewProps> = ({
@@ -63,17 +137,32 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 }) => {
   const { toast } = useToast();
 
-  // Helper para headers autenticados com token e sigla da área ativa
+  const areaSigla = useMemo(
+    () =>
+      sessionStorage.getItem('multi_almox_area_sigla') ||
+      localStorage.getItem('multi_almox_area_sigla') ||
+      currentUser?.area_sigla ||
+      'ALM',
+    [currentUser?.area_sigla]
+  );
+
   const getAuthHeaders = useCallback(() => {
-    const token = sessionStorage.getItem('multi_almox_token') || localStorage.getItem('multi_almox_token') || localStorage.getItem('token') || `user:${currentUser?.id || 1}`;
-    const areaSigla = sessionStorage.getItem('multi_almox_area_sigla') || localStorage.getItem('multi_almox_area_sigla') || currentUser?.area_sigla || 'ALM';
+    const token =
+      sessionStorage.getItem('multi_almox_token') ||
+      localStorage.getItem('multi_almox_token') ||
+      localStorage.getItem('token') ||
+      `user:${currentUser?.id || 1}`;
+    const sig =
+      sessionStorage.getItem('multi_almox_area_sigla') ||
+      localStorage.getItem('multi_almox_area_sigla') ||
+      currentUser?.area_sigla ||
+      'ALM';
     return {
-      'Authorization': token.startsWith('user:') ? token : `Bearer ${token}`,
-      'X-Area-Sigla': areaSigla,
+      Authorization: token.startsWith('user:') ? token : `Bearer ${token}`,
+      'X-Area-Sigla': sig,
     };
   }, [currentUser?.id, currentUser?.area_sigla]);
 
-  // Modo da tela: 'consulta' (lista) | 'cadastro' (formulário de contagem)
   const [viewMode, setViewMode] = useState<'consulta' | 'cadastro'>('consulta');
   const [formMode, setFormMode] = useState<'create' | 'edit' | 'view'>('create');
 
@@ -83,13 +172,15 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const [inventarios, setInventarios] = useState<InventarioEstoque[]>([]);
   const [isLoading, setIsLoading] = useState(false);
 
-  // Filtros da Consulta
   const [filtroCodigo, setFiltroCodigo] = useState('');
   const [filtroDataInicio, setFiltroDataInicio] = useState('');
   const [filtroDataFim, setFiltroDataFim] = useState('');
   const [filtroFinalizado, setFiltroFinalizado] = useState<'TODOS' | 'SIM' | 'NAO'>('TODOS');
   const [filtroCentroCustoId, setFiltroCentroCustoId] = useState<string>('');
   const [isFilterOpen, setIsFilterOpen] = useState(false);
+
+  const [confirmDeleteInvId, setConfirmDeleteInvId] = useState<number | null>(null);
+  const [confirmVoltarOpen, setConfirmVoltarOpen] = useState(false);
 
   const activeFiltersCount = useMemo(() => {
     let count = 0;
@@ -101,31 +192,25 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     return count;
   }, [filtroCodigo, filtroDataInicio, filtroDataFim, filtroFinalizado, filtroCentroCustoId]);
 
-  const handleLimparFiltros = () => {
-    setFiltroCodigo('');
-    setFiltroDataInicio('');
-    setFiltroDataFim('');
-    setFiltroFinalizado('TODOS');
-    setFiltroCentroCustoId('');
-    setCurrentPage(1);
-    carregarInventarios();
-  };
-
-  // Paginação da Consulta
   const [currentPage, setCurrentPage] = useState(1);
   const pageSize = 10;
 
   // =========================================================================
-  // 2. ESTADOS DA TELA DE CADASTRO / EDIÇÃO
+  // 2. ESTADOS DA TELA DE CADASTRO / EDIÇÃO + FILA INCREMENTAL E RASCUNHO LOCAL
   // =========================================================================
   const [activeTab, setActiveTab] = useState<'dados_principais' | 'itens' | 'auditoria'>('dados_principais');
   const [editingInvId, setEditingInvId] = useState<number | null>(null);
 
-  // Estados de Salvamento Automático e Indicadores
-  const [saveStatus, setSaveStatus] = useState<'salvo' | 'salvando' | 'pendente' | 'erro'>('salvo');
+  const [saveStatus, setSaveStatus] = useState<'salvo' | 'salvando' | 'pendente' | 'offline' | 'erro'>('salvo');
+  const [saveErrorDetail, setSaveErrorDetail] = useState<string | null>(null);
   const [lastSavedTime, setLastSavedTime] = useState<string>('');
+  const [serverSeq, setServerSeq] = useState<number>(0);
+  const [pendingDirtyCount, setPendingDirtyCount] = useState<number>(0);
+  const [isOnline, setIsOnline] = useState<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  const [rastreioContagemDisponivel, setRastreioContagemDisponivel] = useState<boolean>(true);
+  const [localRecoveryOffer, setLocalRecoveryOffer] = useState<any | null>(null);
 
-  // Campos do Cabeçalho
+  // Cabeçalho
   const [formCodigo, setFormCodigo] = useState('');
   const [formData, setFormData] = useState('');
   const [formHora, setFormHora] = useState('');
@@ -138,103 +223,415 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const [formObservacao, setFormObservacao] = useState('');
   const [formFinalizado, setFormFinalizado] = useState<number>(0);
 
-  // Grade de Itens
+  // Grade de Itens e Rastreio de Contagem
   const [grupos, setGrupos] = useState<GrupoProduto[]>([]);
+  const [subgrupos, setSubgrupos] = useState<SubgrupoProduto[]>([]);
   const [formItens, setFormItens] = useState<ItemInventario[]>([]);
+  const [countedKeys, setCountedKeys] = useState<Set<string>>(new Set());
   const [rawContagens, setRawContagens] = useState<Record<string, string>>({});
+
+  // Filtros combináveis da Grade de Itens
   const [filtroItensBusca, setFiltroItensBusca] = useState('');
   const [filtroItensGrupo, setFiltroItensGrupo] = useState<string>('todos');
-  const [filtroItensDiferenca, setFiltroItensDiferenca] = useState<'todos' | 'com_diferenca' | 'entradas' | 'saidas' | 'iguais'>('todos');
+  const [filtroItensSubgrupo, setFiltroItensSubgrupo] = useState<string>('todos');
+  const [filtroItensLote, setFiltroItensLote] = useState<string>('');
+  const [filtroItensValIni, setFiltroItensValIni] = useState<string>('');
+  const [filtroItensValFim, setFiltroItensValFim] = useState<string>('');
+  const [filtroStatusMulti, setFiltroStatusMulti] = useState<StatusItemFiltro[]>([]);
+  const [isStatusDropdownOpen, setIsStatusDropdownOpen] = useState(false);
 
-  // Chave estável única por item na contagem
-  const getItemKey = (it: ItemInventario) =>
-    `${it.produto_id}-${it.lote_id || 'sem_lote'}-${it.numero_lote || ''}`;
+  // Paginação interna da Grade (suporte fluido a 5.000+ linhas na tela)
+  const [itensPage, setItensPage] = useState<number>(1);
+  const [itensPageSize, setItensPageSize] = useState<number>(100);
 
-  // Auto-save com debounce (1.5s) e rascunho em localStorage para inventários em aberto
-  useEffect(() => {
-    if (viewMode !== 'cadastro' || !editingInvId || formFinalizado === 1) return;
+  // Colunas personalizáveis da Grade & PDF/XLSX
+  const [invColunasOrdem, setInvColunasOrdem] = useState<string[]>(INVENTARIO_PDF_COLUNAS_DEFAULT);
+  const [invColunasVisiveis, setInvColunasVisiveis] = useState<Set<string>>(new Set(INVENTARIO_PDF_COLUNAS_DEFAULT));
+  const [isInvColunasOpen, setIsInvColunasOpen] = useState(false);
 
-    setSaveStatus('pendente');
-    const timer = setTimeout(async () => {
-      try {
-        setSaveStatus('salvando');
-        const payload = {
-          codigo: formCodigo,
-          data: formData,
-          hora: formHora,
-          empresa_id: formEmpresaId,
-          centro_custo_id: Number(formCentroCustoId || 0),
-          zera_por_lote: formZeraPorLote ? 1 : 0,
-          zera_nao_listados: formZeraNaoListados ? 1 : 0,
-          observacao: formObservacao,
-          finalizar: false,
-          itens: formItens.map((it) => ({
-            produto_id: it.produto_id,
-            lote_id: it.lote_id || null,
-            numero_lote: it.numero_lote || null,
-            data_validade: it.data_validade || null,
-            quantidade_sistema: it.quantidade_sistema,
-            quantidade_fisica: it.quantidade_fisica,
-            diferenca: it.quantidade_fisica - it.quantidade_sistema,
-          })),
-        };
+  // Auditoria & Conciliação Consultiva (Aba 3)
+  const [auditoriaData, setAuditoriaData] = useState<any | null>(null);
+  const [conciliacaoData, setConciliacaoData] = useState<any | null>(null);
+  const [loadingAuditoria, setLoadingAuditoria] = useState(false);
+  const [filtroConciliacaoStatus, setFiltroConciliacaoStatus] = useState<string>('TODOS');
+  const [filtroConciliacaoBusca, setFiltroConciliacaoBusca] = useState<string>('');
 
-        localStorage.setItem(`inventario_draft_${editingInvId}`, JSON.stringify(payload));
-
-        const res = await fetch(`/api/inventarios/${editingInvId}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            ...getAuthHeaders(),
-          },
-          body: JSON.stringify(payload),
-        });
-
-        if (res.ok) {
-          setSaveStatus('salvo');
-          setLastSavedTime(new Date().toLocaleTimeString('pt-BR'));
-        } else {
-          setSaveStatus('erro');
-        }
-      } catch {
-        setSaveStatus('erro');
-      }
-    }, 1500);
-
-    return () => clearTimeout(timer);
-  }, [formItens, formCentroCustoId, formObservacao, formZeraPorLote, formZeraNaoListados, editingInvId, formFinalizado, viewMode, formCodigo, formData, formHora, formEmpresaId, getAuthHeaders]);
-
-  // Carrega lista oficial de grupos de produtos para filtragem no inventário
-  useEffect(() => {
-    const token = sessionStorage.getItem('multi_almox_token') || localStorage.getItem('multi_almox_token');
-    const areaSigla = sessionStorage.getItem('multi_almox_area_sigla') || localStorage.getItem('multi_almox_area_sigla') || currentUser?.area_sigla || 'ALM';
-    fetch('/api/grupos-produtos', {
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'X-Area-Sigla': areaSigla,
-      },
-    })
-      .then((r) => r.json())
-      .then((data) => {
-        if (Array.isArray(data)) setGrupos(data);
-      })
-      .catch(() => {});
-  }, [currentUser?.area_sigla]);
-
-  // Modal para Adição Manual de Produto/Lote
+  // Modal Adição Manual + Fechamento
   const [isAddManualModalOpen, setIsAddManualModalOpen] = useState(false);
   const [manualProdutoId, setManualProdutoId] = useState<number | ''>('');
   const [manualNumeroLote, setManualNumeroLote] = useState('');
   const [manualDataValidade, setManualDataValidade] = useState('');
   const [manualQuantidadeFisica, setManualQuantidadeFisica] = useState<number | ''>(0);
 
-  // Modal de Confirmação para Salvar e Fechar
   const [isConfirmFecharModalOpen, setIsConfirmFecharModalOpen] = useState(false);
+  const [resumoFechamentoData, setResumoFechamentoData] = useState<any | null>(null);
+  const [loadingResumoFechamento, setLoadingResumoFechamento] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
+  // Refs críticos para salvamento incremental serializado e proteção contra corrida/hidratação
+  const isHydratingRef = useRef<boolean>(false);
+  const dirtyItemsMapRef = useRef<Map<string, ItemInventario>>(new Map());
+  const removedItemsRef = useRef<Array<{ id?: number; produto_id: number; lote_id?: number | null; numero_lote?: string | null }>>([]);
+  const dirtyHeaderRef = useRef<boolean>(false);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isWorkerRunningRef = useRef<boolean>(false);
+  const pendingResyncRef = useRef<boolean>(false);
+  const clientSeqRef = useRef<number>(0);
+  const serverSeqRef = useRef<number>(0);
+  const countedKeysRef = useRef<Set<string>>(new Set());
+  const formItensRef = useRef<ItemInventario[]>([]);
+  const editingInvIdRef = useRef<number | null>(null);
+  const headerSnapshotRef = useRef<any>({});
 
+  useEffect(() => {
+    formItensRef.current = formItens;
+  }, [formItens]);
 
-  // Carrega listagem de inventários do servidor
+  useEffect(() => {
+    countedKeysRef.current = countedKeys;
+  }, [countedKeys]);
+
+  useEffect(() => {
+    editingInvIdRef.current = editingInvId;
+  }, [editingInvId]);
+
+  useEffect(() => {
+    headerSnapshotRef.current = {
+      codigo: formCodigo,
+      data: formData,
+      hora: formHora,
+      empresa_id: formEmpresaId,
+      centro_custo_id: formCentroCustoId,
+      zera_por_lote: formZeraPorLote ? 1 : 0,
+      zera_nao_listados: formZeraNaoListados ? 1 : 0,
+      observacao: formObservacao,
+    };
+  }, [formCodigo, formData, formHora, formEmpresaId, formCentroCustoId, formZeraPorLote, formZeraNaoListados, formObservacao]);
+
+  const getDraftStorageKey = useCallback(
+    (invId: number | null) =>
+      `inv_draft_v2:${currentUser?.id || '0'}:${areaSigla}:${activeUnidade?.id || currentUser?.empresa_id || 1}:${invId ?? 'new'}`,
+    [currentUser?.id, currentUser?.empresa_id, areaSigla, activeUnidade?.id]
+  );
+
+  const persistLocalDraft = useCallback(
+    (invId: number | null) => {
+      if (formFinalizado === 1) return;
+      try {
+        const key = getDraftStorageKey(invId);
+        const dirtyArr = Array.from(dirtyItemsMapRef.current.values());
+        if (dirtyArr.length === 0 && removedItemsRef.current.length === 0 && !dirtyHeaderRef.current) {
+          localStorage.removeItem(key);
+          return;
+        }
+        localStorage.setItem(
+          key,
+          JSON.stringify({
+            updatedAt: new Date().toISOString(),
+            serverSeq: serverSeqRef.current,
+            cabecalho: headerSnapshotRef.current,
+            dirtyItems: dirtyArr,
+            removedItems: removedItemsRef.current,
+            countedKeys: Array.from(countedKeysRef.current),
+          })
+        );
+      } catch {
+        // Ignora quota exceeded sem travar a digitação
+      }
+    },
+    [formFinalizado, getDraftStorageKey]
+  );
+
+  const clearLocalDraft = useCallback(
+    (invId: number | null) => {
+      try {
+        localStorage.removeItem(getDraftStorageKey(invId));
+        localStorage.removeItem(`inventario_draft_${invId}`);
+      } catch {}
+    },
+    [getDraftStorageKey]
+  );
+
+  const isItemCounted = useCallback(
+    (it: ItemInventario): boolean | null => {
+      const candidates = getAllCandidateKeys(it);
+      if (candidates.some((k) => countedKeys.has(k))) return true;
+      if ((it as any).contado === true) return true;
+      if ((it as any).contado === false) return false;
+      if (!rastreioContagemDisponivel) {
+        const dif = Number(it.quantidade_fisica || 0) - Number(it.quantidade_sistema || 0);
+        if (Math.abs(dif) > 1e-6) return true;
+        return null; // Legado sem rastreio de conformidade individual -> Não comprovada
+      }
+      return false;
+    },
+    [countedKeys, rastreioContagemDisponivel]
+  );
+
+  // Worker serializado de salvamento incremental (garante ordem estrita e zero perda em 5.000+ itens)
+  const flushPendingChanges = useCallback(
+    async (source: 'auto_incremental' | 'blur' | 'manual' | 'fechar' = 'auto_incremental'): Promise<boolean> => {
+      if (formFinalizado === 1 || viewMode !== 'cadastro') return true;
+      if (isHydratingRef.current) return true;
+
+      if (isWorkerRunningRef.current) {
+        pendingResyncRef.current = true;
+        return true;
+      }
+
+      const dirtyEntries = Array.from(dirtyItemsMapRef.current.entries());
+      const removedList = [...removedItemsRef.current];
+      const headerDirty = dirtyHeaderRef.current;
+
+      if (dirtyEntries.length === 0 && removedList.length === 0 && !headerDirty) {
+        setPendingDirtyCount(0);
+        return true;
+      }
+
+      const hdr = headerSnapshotRef.current;
+      if (!hdr.centro_custo_id) {
+        setSaveStatus('pendente');
+        setSaveErrorDetail('Selecione o Centro de Custo para sincronizar no servidor (backup local ativo).');
+        persistLocalDraft(editingInvIdRef.current);
+        return false;
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setIsOnline(false);
+        setSaveStatus('offline');
+        setSaveErrorDetail('Sem conexão de rede — alterações mantidas na fila local.');
+        persistLocalDraft(editingInvIdRef.current);
+        return false;
+      }
+
+      isWorkerRunningRef.current = true;
+      setSaveStatus('salvando');
+      setSaveErrorDetail(null);
+
+      try {
+        let currentInvId = editingInvIdRef.current;
+        const currentCountedArr = Array.from(countedKeysRef.current);
+        clientSeqRef.current += 1;
+        const thisClientSeq = clientSeqRef.current;
+
+        if (!currentInvId) {
+          // Primeira gravação no servidor: cria rascunho completo via POST e limpa fila inicial
+          const fullPayload = {
+            ...hdr,
+            centro_custo_id: Number(hdr.centro_custo_id),
+            finalizar: false,
+            contados_keys: currentCountedArr,
+            itens: formItensRef.current.map((it) => ({
+              produto_id: it.produto_id,
+              lote_id: it.lote_id || null,
+              numero_lote: it.numero_lote || null,
+              data_validade: it.data_validade || null,
+              quantidade_sistema: it.quantidade_sistema,
+              quantidade_fisica: it.quantidade_fisica,
+              diferenca: round4(it.quantidade_fisica - it.quantidade_sistema),
+            })),
+          };
+
+          const res = await fetch('/api/inventarios', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+            body: JSON.stringify(fullPayload),
+          });
+
+          const data = await res.json().catch(() => ({}));
+          if (res.status === 401) {
+            setSaveStatus('erro');
+            setSaveErrorDetail('Sessão expirada (401). Seu rascunho permanece seguro no armazenamento local.');
+            persistLocalDraft(null);
+            return false;
+          }
+          if (!res.ok || !data.id) {
+            setSaveStatus('erro');
+            setSaveErrorDetail(data.error || 'Falha ao criar rascunho no servidor.');
+            persistLocalDraft(null);
+            return false;
+          }
+
+          clearLocalDraft(null);
+          currentInvId = Number(data.id);
+          editingInvIdRef.current = currentInvId;
+          setEditingInvId(currentInvId);
+          setFormMode('edit');
+
+          for (const [k] of dirtyEntries) {
+            const currentRefItem = dirtyItemsMapRef.current.get(k);
+            const sentItem = dirtyEntries.find(([ek]) => ek === k)?.[1];
+            if (currentRefItem && sentItem && currentRefItem.quantidade_fisica === sentItem.quantidade_fisica) {
+              dirtyItemsMapRef.current.delete(k);
+            }
+          }
+          removedItemsRef.current = removedItemsRef.current.slice(removedList.length);
+          if (headerDirty) dirtyHeaderRef.current = false;
+
+          const newSeq = Number(data.server_seq || 1);
+          serverSeqRef.current = newSeq;
+          setServerSeq(newSeq);
+          setLastSavedTime(new Date().toLocaleTimeString('pt-BR'));
+        } else {
+          // Salvamento incremental ultra-rápido: envia SOMENTE itens modificados e removidos
+          const patchPayload = {
+            cabecalho: headerDirty ? {
+              data: hdr.data,
+              hora: hdr.hora,
+              centro_custo_id: Number(hdr.centro_custo_id),
+              zera_por_lote: hdr.zera_por_lote,
+              zera_nao_listados: hdr.zera_nao_listados,
+              observacao: hdr.observacao,
+            } : undefined,
+            itens_atualizados: dirtyEntries.map(([k, it]) => ({
+              id: it.id || undefined,
+              produto_id: it.produto_id,
+              lote_id: it.lote_id || null,
+              numero_lote: it.numero_lote || null,
+              data_validade: it.data_validade || null,
+              quantidade_sistema: it.quantidade_sistema,
+              quantidade_fisica: it.quantidade_fisica,
+              contado: countedKeysRef.current.has(k) || getAllCandidateKeys(it).some((ck) => countedKeysRef.current.has(ck)),
+            })),
+            itens_removidos: removedList,
+            contados_keys: currentCountedArr,
+            client_seq: thisClientSeq,
+            base_server_seq: serverSeqRef.current,
+            source,
+          };
+
+          const res = await fetch(`/api/inventarios/${currentInvId}/itens`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+            body: JSON.stringify(patchPayload),
+          });
+
+          const data = await res.json().catch(() => ({}));
+          if (res.status === 401) {
+            setSaveStatus('erro');
+            setSaveErrorDetail('Sessão expirada (401). Seu rascunho permanece seguro no armazenamento local.');
+            persistLocalDraft(currentInvId);
+            return false;
+          }
+          if (!res.ok) {
+            setSaveStatus('erro');
+            setSaveErrorDetail(data.error || 'Erro ao sincronizar itens com o servidor.');
+            persistLocalDraft(currentInvId);
+            return false;
+          }
+
+          for (const [k, sentItem] of dirtyEntries) {
+            const latestItem = dirtyItemsMapRef.current.get(k);
+            if (latestItem && latestItem.quantidade_fisica === sentItem.quantidade_fisica && latestItem.numero_lote === sentItem.numero_lote) {
+              dirtyItemsMapRef.current.delete(k);
+            }
+          }
+          removedItemsRef.current = removedItemsRef.current.slice(removedList.length);
+          if (headerDirty) dirtyHeaderRef.current = false;
+
+          const newSeq = Number(data.server_seq || serverSeqRef.current + 1);
+          serverSeqRef.current = newSeq;
+          setServerSeq(newSeq);
+          setLastSavedTime(new Date().toLocaleTimeString('pt-BR'));
+        }
+
+        const remaining = dirtyItemsMapRef.current.size + removedItemsRef.current.length;
+        setPendingDirtyCount(remaining);
+
+        if (remaining === 0 && !dirtyHeaderRef.current) {
+          setSaveStatus('salvo');
+          clearLocalDraft(currentInvId);
+        } else {
+          setSaveStatus('pendente');
+          persistLocalDraft(currentInvId);
+        }
+
+        return true;
+      } catch (err: any) {
+        setSaveStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'erro');
+        setSaveErrorDetail(err?.message || 'Falha de comunicação ao salvar alterações.');
+        persistLocalDraft(editingInvIdRef.current);
+        return false;
+      } finally {
+        isWorkerRunningRef.current = false;
+        if (pendingResyncRef.current) {
+          pendingResyncRef.current = false;
+          setTimeout(() => {
+            flushPendingChanges('auto_incremental');
+          }, 120);
+        }
+      }
+    },
+    [formFinalizado, viewMode, getAuthHeaders, persistLocalDraft, clearLocalDraft]
+  );
+
+  const scheduleIncrementalSave = useCallback(
+    (delayMs = 800, source: 'auto_incremental' | 'blur' = 'auto_incremental') => {
+      if (isHydratingRef.current || formFinalizado === 1) return;
+      const pendingTotal = dirtyItemsMapRef.current.size + removedItemsRef.current.length;
+      setPendingDirtyCount(pendingTotal);
+      setSaveStatus(isOnline ? 'pendente' : 'offline');
+      persistLocalDraft(editingInvIdRef.current);
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = setTimeout(() => {
+        flushPendingChanges(source);
+      }, delayMs);
+    },
+    [formFinalizado, isOnline, persistLocalDraft, flushPendingChanges]
+  );
+
+  // Monitoramento de rede (Online/Offline) e Proteção de saída (beforeunload)
+  useEffect(() => {
+    const onOnline = () => {
+      setIsOnline(true);
+      if (viewMode === 'cadastro' && formFinalizado === 0) {
+        toast.info('Conexão Restabelecida', 'Sincronizando alterações pendentes do inventário...');
+        flushPendingChanges('auto_incremental');
+      }
+    };
+    const onOffline = () => {
+      setIsOnline(false);
+      if (viewMode === 'cadastro' && formFinalizado === 0) {
+        setSaveStatus('offline');
+        persistLocalDraft(editingInvIdRef.current);
+        toast.warning('Modo Offline', 'Sem conexão — suas contagens estão salvas localmente e serão enviadas ao reconectar.');
+      }
+    };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (
+        viewMode === 'cadastro' &&
+        formFinalizado === 0 &&
+        (pendingDirtyCount > 0 || saveStatus === 'pendente' || saveStatus === 'salvando' || saveStatus === 'offline' || saveStatus === 'erro')
+      ) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, [viewMode, formFinalizado, pendingDirtyCount, saveStatus, flushPendingChanges, persistLocalDraft, toast]);
+
+  // Carrega grupos e subgrupos da área ativa
+  useEffect(() => {
+    const headers = getAuthHeaders();
+    fetch('/api/grupos-produtos', { headers })
+      .then((r) => r.json())
+      .then((data) => { if (Array.isArray(data)) setGrupos(data); })
+      .catch(() => {});
+    fetch('/api/subgrupos-produtos', { headers })
+      .then((r) => r.json())
+      .then((data) => { if (Array.isArray(data)) setSubgrupos(data); })
+      .catch(() => {});
+  }, [getAuthHeaders]);
+
+  // Carrega listagem de inventários
   const carregarInventarios = useCallback(async () => {
     setIsLoading(true);
     try {
@@ -266,43 +663,67 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     carregarInventarios();
   }, [carregarInventarios]);
 
-  // Paginação dos resultados
-  const totalPages = Math.ceil(inventarios.length / pageSize) || 1;
-  const paginatedInventarios = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
-    return inventarios.slice(start, start + pageSize);
-  }, [inventarios, currentPage, pageSize]);
+  const handleLimparFiltros = () => {
+    setFiltroCodigo('');
+    setFiltroDataInicio('');
+    setFiltroDataFim('');
+    setFiltroFinalizado('TODOS');
+    setFiltroCentroCustoId('');
+    setCurrentPage(1);
+    carregarInventarios();
+  };
 
-  // Carrega sugestão de código e pré-carrega itens base ao criar novo inventário
+  const resetFormBuffers = () => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    dirtyItemsMapRef.current.clear();
+    removedItemsRef.current = [];
+    dirtyHeaderRef.current = false;
+    setPendingDirtyCount(0);
+    setSaveErrorDetail(null);
+    setLocalRecoveryOffer(null);
+    setRawContagens({});
+    setItensPage(1);
+    setFiltroItensBusca('');
+    setFiltroItensGrupo('todos');
+    setFiltroItensSubgrupo('todos');
+    setFiltroItensLote('');
+    setFiltroItensValIni('');
+    setFiltroItensValFim('');
+    setFiltroStatusMulti([]);
+  };
+
+  // Criar Novo Inventário
   const handleNovoInventario = async () => {
+    isHydratingRef.current = true;
+    resetFormBuffers();
+
     setViewMode('cadastro');
     setFormMode('create');
     setEditingInvId(null);
+    editingInvIdRef.current = null;
     setActiveTab('dados_principais');
 
     const hoje = new Date();
-    const dataStr = hoje.toISOString().slice(0, 10);
-    const horaStr = hoje.toTimeString().slice(0, 8);
-
-    setFormData(dataStr);
-    setFormHora(horaStr);
+    setFormData(hoje.toISOString().slice(0, 10));
+    setFormHora(hoje.toTimeString().slice(0, 8));
     setFormEmpresaId(activeUnidade?.id || currentUser.empresa_id || 1);
     setFormEmpresaNome(activeUnidade ? `${activeUnidade.codigo} - ${activeUnidade.nome}` : '001 - Almoxarifado Central');
-
-    // Centro de Custo deve começar sempre em branco para forçar a escolha consciente do usuário
     setFormCentroCustoId('');
-
     setFormZeraPorLote(false);
     setFormZeraNaoListados(false);
     setFormIncluirZeradosVencidos(false);
     setFormObservacao('');
     setFormFinalizado(0);
+    setRastreioContagemDisponivel(true);
+    setCountedKeys(new Set());
+    countedKeysRef.current = new Set();
+    setServerSeq(0);
+    serverSeqRef.current = 0;
+    setLastSavedTime('');
+    setSaveStatus('salvo');
 
-    // Obtém sugestão de código do backend
     try {
-      const codRes = await fetch('/api/inventarios/sugestao-codigo', {
-        headers: getAuthHeaders(),
-      });
+      const codRes = await fetch('/api/inventarios/sugestao-codigo', { headers: getAuthHeaders() });
       if (codRes.ok) {
         const codData = await codRes.json();
         setFormCodigo(codData.codigo);
@@ -313,7 +734,6 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       setFormCodigo(`INV-${hoje.getFullYear()}-0001`);
     }
 
-    // Carrega itens base de produtos e lotes (por padrão, filtra zerados e vencidos)
     try {
       const itemsRes = await fetch('/api/inventarios/itens-base?incluir_zerados_vencidos=0', {
         headers: getAuthHeaders(),
@@ -327,33 +747,84 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     } catch {
       setFormItens([]);
     }
+
+    try {
+      const rawLocal = localStorage.getItem(getDraftStorageKey(null));
+      if (rawLocal) {
+        const parsed = JSON.parse(rawLocal);
+        if (parsed && Array.isArray(parsed.dirtyItems) && parsed.dirtyItems.length > 0) {
+          setLocalRecoveryOffer(parsed);
+        }
+      }
+    } catch {}
+
+    requestAnimationFrame(() => {
+      isHydratingRef.current = false;
+    });
   };
 
   const handleToggleIncluirZeradosVencidos = async (incluir: boolean) => {
     setFormIncluirZeradosVencidos(incluir);
     if (formFinalizado === 1) return;
     try {
-      const res = await fetch(`/api/inventarios/itens-base?incluir_zerados_vencidos=${incluir ? '1' : '0'}${formCentroCustoId ? `&centro_custo_id=${formCentroCustoId}` : ''}`, {
-        headers: getAuthHeaders(),
-      });
+      const res = await fetch(
+        `/api/inventarios/itens-base?incluir_zerados_vencidos=${incluir ? '1' : '0'}${formCentroCustoId ? `&centro_custo_id=${formCentroCustoId}` : ''}`,
+        { headers: getAuthHeaders() }
+      );
       if (res.ok) {
-        const data = await res.json();
-        setFormItens(data);
-        if (incluir) {
-          toast.info('Filtro do Inventário', 'Medicamentos e insumos zerados e com validade vencida foram incluídos na recontagem.');
-        } else {
-          toast.info('Filtro do Inventário', 'Medicamentos e insumos zerados e com validade vencida foram ignorados por padrão.');
+        const baseList: ItemInventario[] = await res.json();
+        // Preserva contagens já digitadas caso o usuário alterne este filtro no meio da conferência
+        const currentByKey = new Map<string, ItemInventario>();
+        for (const it of formItensRef.current) {
+          currentByKey.set(getCanonicalItemKey(it), it);
         }
+        const merged = baseList.map((b) => {
+          const prev = currentByKey.get(getCanonicalItemKey(b));
+          return prev ? prev : b;
+        });
+        setFormItens(merged);
+        toast.info(
+          'Filtro do Inventário',
+          incluir
+            ? 'Itens zerados e com validade vencida foram incluídos na grade.'
+            : 'Itens zerados e com validade vencida ocultados por padrão.'
+        );
       }
     } catch {
-      toast.error('Erro', 'Falha ao recarregar lista de itens para recontagem.');
+      toast.error('Erro', 'Falha ao recarregar lista de itens.');
     }
   };
 
-  // Abre inventário existente para visualização ou edição
+  // Carrega Aba 3 Auditoria & Conciliação
+  const carregarAuditoriaEConciliacao = useCallback(
+    async (invId: number) => {
+      setLoadingAuditoria(true);
+      try {
+        const [audRes, concRes] = await Promise.all([
+          fetch(`/api/inventarios/${invId}/auditoria`, { headers: getAuthHeaders() }),
+          fetch(`/api/inventarios/${invId}/conciliacao`, { headers: getAuthHeaders() }),
+        ]);
+        if (audRes.ok) setAuditoriaData(await audRes.json());
+        if (concRes.ok) setConciliacaoData(await concRes.json());
+      } catch {
+        toast.error('Auditoria', 'Erro ao carregar dados de auditoria e conciliação.');
+      } finally {
+        setLoadingAuditoria(false);
+      }
+    },
+    [getAuthHeaders, toast]
+  );
+
+  // Abre Inventário Existente
   const handleAbrirInventario = async (inv: InventarioEstoque) => {
+    isHydratingRef.current = true;
+    resetFormBuffers();
+    setAuditoriaData(null);
+    setConciliacaoData(null);
+
     setViewMode('cadastro');
     setEditingInvId(inv.id);
+    editingInvIdRef.current = inv.id;
     setFormMode(inv.finalizado === 1 ? 'view' : 'edit');
     setActiveTab('dados_principais');
 
@@ -369,21 +840,120 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     setFormFinalizado(inv.finalizado);
 
     try {
-      const res = await fetch(`/api/inventarios/${inv.id}`, {
-        headers: getAuthHeaders(),
-      });
+      const res = await fetch(`/api/inventarios/${inv.id}`, { headers: getAuthHeaders() });
       if (res.ok) {
         const data = await res.json();
-        setFormItens(data.itens || []);
+        const items: ItemInventario[] = Array.isArray(data.itens) ? data.itens : [];
+        setFormItens(items);
+        setRastreioContagemDisponivel(Boolean(data.rastreio_contagem_disponivel));
+        const seqVal = Number(data.server_seq || 0);
+        setServerSeq(seqVal);
+        serverSeqRef.current = seqVal;
+        setLastSavedTime(data.last_saved_at ? new Date(data.last_saved_at).toLocaleTimeString('pt-BR') : '');
+        setSaveStatus('salvo');
+
+        const cSet = new Set<string>();
+        if (Array.isArray(data.counted_keys)) {
+          data.counted_keys.forEach((k: string) => cSet.add(String(k)));
+        }
+        items.forEach((it: any) => {
+          if (it.contado === true) {
+            getAllCandidateKeys(it).forEach((k) => cSet.add(k));
+          }
+        });
+        setCountedKeys(cSet);
+        countedKeysRef.current = cSet;
+
+        // Verifica rascunho local pendente apenas se o inventário ainda estiver em aberto
+        if (inv.finalizado === 0) {
+          try {
+            const rawLocal = localStorage.getItem(getDraftStorageKey(inv.id));
+            if (rawLocal) {
+              const parsed = JSON.parse(rawLocal);
+              const serverTs = data.last_saved_at ? new Date(data.last_saved_at).getTime() : 0;
+              const localTs = parsed?.updatedAt ? new Date(parsed.updatedAt).getTime() : 0;
+              const hasChanges = (Array.isArray(parsed?.dirtyItems) && parsed.dirtyItems.length > 0) ||
+                (Array.isArray(parsed?.removedItems) && parsed.removedItems.length > 0) ||
+                localTs > serverTs;
+              if (hasChanges) {
+                setLocalRecoveryOffer(parsed);
+              }
+            }
+          } catch {}
+        }
       }
     } catch {
       toast.error('Erro', 'Não foi possível carregar os itens deste inventário.');
     }
+
+    requestAnimationFrame(() => {
+      isHydratingRef.current = false;
+    });
   };
 
-  // Atualização direta da contagem física digitada (suporta inteiros e decimais com vírgula ou ponto)
-  const handleUpdateContagemFisica = (key: string, valorDigitado: string) => {
-    if (formFinalizado === 1) return; // Somente leitura se finalizado
+  // Recuperar ou descartar rascunho local oferecido
+  const handleAplicarRascunhoLocal = () => {
+    if (!localRecoveryOffer || formFinalizado === 1) return;
+    isHydratingRef.current = true;
+    const rec = localRecoveryOffer;
+    const dirtyArr: ItemInventario[] = Array.isArray(rec.dirtyItems) ? rec.dirtyItems : [];
+    const dirtyMap = new Map<string, ItemInventario>();
+    dirtyArr.forEach((d) => {
+      dirtyMap.set(getCanonicalItemKey(d), d);
+      dirtyItemsMapRef.current.set(getCanonicalItemKey(d), d);
+    });
+
+    if (Array.isArray(rec.removedItems)) {
+      removedItemsRef.current = [...rec.removedItems];
+    }
+
+    const removedKeySet = new Set((rec.removedItems || []).map((r: any) => getCanonicalItemKey(r)));
+    setFormItens((prev) => {
+      const updated = prev
+        .filter((it) => !removedKeySet.has(getCanonicalItemKey(it)))
+        .map((it) => {
+          const k = getCanonicalItemKey(it);
+          return dirtyMap.get(k) ? { ...it, ...dirtyMap.get(k)! } : it;
+        });
+      const existingKeys = new Set(updated.map((it) => getCanonicalItemKey(it)));
+      for (const [k, d] of dirtyMap.entries()) {
+        if (!existingKeys.has(k)) updated.unshift(d);
+      }
+      return updated;
+    });
+
+    if (Array.isArray(rec.countedKeys)) {
+      const cSet = new Set<string>([...countedKeysRef.current, ...rec.countedKeys.map(String)]);
+      setCountedKeys(cSet);
+      countedKeysRef.current = cSet;
+    }
+
+    setLocalRecoveryOffer(null);
+    setPendingDirtyCount(dirtyItemsMapRef.current.size + removedItemsRef.current.length);
+    requestAnimationFrame(() => {
+      isHydratingRef.current = false;
+      scheduleIncrementalSave(300, 'auto_incremental');
+    });
+    toast.success('Rascunho Recuperado', 'Alterações locais recuperadas e enfileiradas para sincronização.');
+  };
+
+  const handleDescartarRascunhoLocal = () => {
+    clearLocalDraft(editingInvId);
+    setLocalRecoveryOffer(null);
+    toast.info('Rascunho Descartado', 'Backup local descartado.');
+  };
+
+  // Carrega Auditoria sempre que usuário entra na Aba 3
+  useEffect(() => {
+    if (viewMode === 'cadastro' && activeTab === 'auditoria' && editingInvId) {
+      carregarAuditoriaEConciliacao(editingInvId);
+    }
+  }, [viewMode, activeTab, editingInvId, carregarAuditoriaEConciliacao]);
+
+  // Atualização de célula de contagem física -> marca item como CONTADO e enfileira APENAS ele
+  const handleUpdateContagemFisica = (itTarget: ItemInventario, valorDigitado: string) => {
+    if (formFinalizado === 1) return;
+    const key = getCanonicalItemKey(itTarget);
 
     setRawContagens((prev) => ({
       ...prev,
@@ -391,34 +961,109 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     }));
 
     const qtdFisica = Math.max(0, round4(parseDecimal(valorDigitado, 0)));
+    const qtdSistema = round4(itTarget.quantidade_sistema);
+    const updatedItem: ItemInventario = {
+      ...itTarget,
+      quantidade_fisica: qtdFisica,
+      diferenca: round4(qtdFisica - qtdSistema),
+      contado: true,
+    };
 
     setFormItens((prev) =>
-      prev.map((item) => {
-        if (getItemKey(item) === key) {
-          const qtdSistema = round4(item.quantidade_sistema);
-          return {
-            ...item,
-            quantidade_fisica: qtdFisica,
-            diferenca: round4(qtdFisica - qtdSistema),
-          };
-        }
-        return item;
-      })
+      prev.map((item) => (getCanonicalItemKey(item) === key ? updatedItem : item))
     );
+
+    const nextCounted = new Set(countedKeysRef.current);
+    getAllCandidateKeys(updatedItem).forEach((ck) => nextCounted.add(ck));
+    setCountedKeys(nextCounted);
+    countedKeysRef.current = nextCounted;
+
+    dirtyItemsMapRef.current.set(key, updatedItem);
+    scheduleIncrementalSave(800, 'auto_incremental');
   };
 
-  // Botão "LIMPAR" da tela de cadastro: redefine todas as contagens para o saldo atual do sistema
+  // Confirma explicitamente o saldo do sistema como contagem física do item (sem alterar quantidade)
+  const handleConfirmarSaldoItem = (itTarget: ItemInventario) => {
+    if (formFinalizado === 1) return;
+    const key = getCanonicalItemKey(itTarget);
+    const qtdSistema = round4(itTarget.quantidade_sistema);
+    const updatedItem: ItemInventario = {
+      ...itTarget,
+      quantidade_fisica: qtdSistema,
+      diferenca: 0,
+      contado: true,
+    };
+    setRawContagens((prev) => ({
+      ...prev,
+      [key]: String(qtdSistema),
+    }));
+    setFormItens((prev) =>
+      prev.map((item) => (getCanonicalItemKey(item) === key ? updatedItem : item))
+    );
+    const nextCounted = new Set(countedKeysRef.current);
+    getAllCandidateKeys(updatedItem).forEach((ck) => nextCounted.add(ck));
+    setCountedKeys(nextCounted);
+    countedKeysRef.current = nextCounted;
+    dirtyItemsMapRef.current.set(key, updatedItem);
+    scheduleIncrementalSave(200, 'blur');
+  };
+
+  // Confirma explicitamente todos os itens filtrados ainda não contados com o saldo do sistema
+  const handleConfirmarFiltradosComSaldoSistema = () => {
+    if (formFinalizado === 1) return;
+    let countMarked = 0;
+    const nextCounted = new Set(countedKeysRef.current);
+    const filteredKeys = new Set(itensFiltrados.map((it) => getCanonicalItemKey(it)));
+
+    setFormItens((prev) =>
+      prev.map((it) => {
+        const k = getCanonicalItemKey(it);
+        if (!filteredKeys.has(k)) return it;
+        if (isItemCounted(it) === true) return it;
+        const qtdSis = round4(it.quantidade_sistema);
+        const upd: ItemInventario = {
+          ...it,
+          quantidade_fisica: qtdSis,
+          diferenca: 0,
+          contado: true,
+        };
+        getAllCandidateKeys(upd).forEach((ck) => nextCounted.add(ck));
+        dirtyItemsMapRef.current.set(k, upd);
+        countMarked++;
+        return upd;
+      })
+    );
+
+    if (countMarked === 0) {
+      toast.info('Nenhuma Pendência', 'Todos os itens filtrados já estão marcados como contados.');
+      return;
+    }
+
+    setCountedKeys(nextCounted);
+    countedKeysRef.current = nextCounted;
+    scheduleIncrementalSave(250, 'auto_incremental');
+    toast.success('Contagem Confirmada', `${countMarked} item(ns) marcado(s) como conferidos com o saldo do sistema.`);
+  };
+
+  // Reinicia contagens para saldo do sistema (marcando como não contados)
   const handleLimparContagens = () => {
     if (formFinalizado === 1) return;
     setRawContagens({});
-    setFormItens((prev) =>
-      prev.map((it) => ({
+    const nextItems = formItens.map((it) => {
+      const upd: ItemInventario = {
         ...it,
         quantidade_fisica: it.quantidade_sistema,
         diferenca: 0,
-      }))
-    );
-    toast.info('Contagens Reiniciadas', 'As contagens físicas foram restauradas para os saldos atuais do sistema.');
+        contado: false,
+      };
+      dirtyItemsMapRef.current.set(getCanonicalItemKey(upd), upd);
+      return upd;
+    });
+    setFormItens(nextItems);
+    setCountedKeys(new Set());
+    countedKeysRef.current = new Set();
+    scheduleIncrementalSave(400, 'auto_incremental');
+    toast.info('Contagens Reiniciadas', 'As contagens físicas foram restauradas e desmarcadas como não contadas.');
   };
 
   // Adição manual de produto/lote
@@ -427,7 +1072,6 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       toast.warning('Atenção', 'Selecione um produto para adicionar à contagem.');
       return;
     }
-
     const prod = produtos.find((p) => p.id === Number(manualProdutoId));
     if (!prod) return;
 
@@ -442,187 +1086,495 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
       produto_nome: prod.nome,
       grupo_id: prod.grupo_id ?? existingForProd?.grupo_id,
       grupo_nome: prod.grupo_nome ?? existingForProd?.grupo_nome,
+      subgrupo_id: (prod as any).subgrupo_id ?? (existingForProd as any)?.subgrupo_id,
+      subgrupo_nome: (prod as any).subgrupo_nome ?? (existingForProd as any)?.subgrupo_nome,
       unidade_medida: prod.unidade_medida,
       produto_tipo: prod.tipo,
       lote_id: null,
       numero_lote: loteNumNorm,
       data_validade: validadeNorm,
-      quantidade_sistema: 0, // Item encontrado que não constava no saldo
+      quantidade_sistema: 0,
       quantidade_fisica: qtdFis,
-      diferenca: qtdFis, // Diferença é exatamente a quantidade física encontrada
+      diferenca: qtdFis,
+      contado: true,
     };
 
-    const newKey = getItemKey(novoItem);
-    setRawContagens((prev) => ({
-      ...prev,
-      [newKey]: String(qtdFis),
-    }));
+    const newKey = getCanonicalItemKey(novoItem);
+    setRawContagens((prev) => ({ ...prev, [newKey]: String(qtdFis) }));
+
+    const nextCounted = new Set(countedKeysRef.current);
 
     setFormItens((prev) => {
-      // Verifica se já existe linha para este mesmo produto + número de lote
       const idxSameLote = prev.findIndex(
         (it) =>
           Number(it.produto_id) === Number(prod.id) &&
-          String(it.numero_lote || '').trim().toUpperCase() === loteNumNorm
+          normalizeLoteStr(it.numero_lote) === loteNumNorm
       );
       if (idxSameLote >= 0) {
         return prev.map((it, idx) => {
           if (idx === idxSameLote) {
             const sis = round4(it.quantidade_sistema || 0);
-            return {
+            const upd: ItemInventario = {
               ...it,
               data_validade: validadeNorm || it.data_validade,
               quantidade_fisica: qtdFis,
               diferenca: round4(qtdFis - sis),
+              contado: true,
             };
+            dirtyItemsMapRef.current.set(getCanonicalItemKey(upd), upd);
+            getAllCandidateKeys(upd).forEach((ck) => nextCounted.add(ck));
+            return upd;
           }
           return it;
         });
       }
 
-      // Ao adicionar lote real para um produto que estava apenas como 'S/ LOTE', zera o placeholder 'S/ LOTE'
-      const adjusted = prev.map((it) => {
-        if (
-          Number(it.produto_id) === Number(prod.id) &&
-          !it.lote_id &&
-          (!it.numero_lote || it.numero_lote === 'S/ LOTE')
-        ) {
-          return {
-            ...it,
-            quantidade_fisica: 0,
-            diferenca: round4(0 - (it.quantidade_sistema || 0)),
-          };
-        }
-        return it;
-      });
-
-      return [novoItem, ...adjusted];
+      dirtyItemsMapRef.current.set(newKey, novoItem);
+      getAllCandidateKeys(novoItem).forEach((ck) => nextCounted.add(ck));
+      return [novoItem, ...prev];
     });
+
+    setCountedKeys(nextCounted);
+    countedKeysRef.current = nextCounted;
+    scheduleIncrementalSave(200, 'auto_incremental');
 
     setIsAddManualModalOpen(false);
     setManualProdutoId('');
     setManualNumeroLote('');
     setManualDataValidade('');
     setManualQuantidadeFisica(0);
-    toast.success('Item Adicionado', `O item ${prod.codigo} - ${prod.nome} (Lote: ${loteNumNorm}) foi incluído na grade de recontagem.`);
+    toast.success('Item Adicionado', `${prod.codigo} - ${prod.nome} (${loteNumNorm}) incluído na grade.`);
   };
 
-  // Remover item manual da contagem (apenas itens não finalizados)
-  const handleRemoverItem = (itemKeyToRemove: string) => {
+  // Remover item da grade
+  const handleRemoverItem = (itTarget: ItemInventario) => {
     if (formFinalizado === 1) return;
-    setFormItens((prev) => prev.filter((it) => getItemKey(it) !== itemKeyToRemove));
+    const key = getCanonicalItemKey(itTarget);
+    dirtyItemsMapRef.current.delete(key);
+    removedItemsRef.current.push({
+      id: itTarget.id,
+      produto_id: itTarget.produto_id,
+      lote_id: itTarget.lote_id || null,
+      numero_lote: itTarget.numero_lote || null,
+    });
+    setFormItens((prev) => prev.filter((it) => getCanonicalItemKey(it) !== key));
+    scheduleIncrementalSave(200, 'auto_incremental');
     toast.info('Item Removido', 'Item removido da grade deste inventário.');
   };
 
-  // Salvar Rascunho ("SALVAR") ou Concluir ("SALVAR E FECHAR")
-  const handleSalvarInventario = async (fechar: boolean) => {
+  // Salvamento Manual ("SALVAR")
+  const handleSalvarManual = async () => {
     if (!formCentroCustoId) {
-      toast.warning('Validação', 'Por favor, selecione o Centro de Custo para o inventário.');
+      toast.warning('Validação', 'Selecione o Centro de Custo para salvar o inventário.');
+      return;
+    }
+    setIsSaving(true);
+    try {
+      // Se já existe rascunho e temos alterações incrementais pendentes ou apenas confirmação manual:
+      dirtyHeaderRef.current = true;
+      const ok = await flushPendingChanges('manual');
+      if (ok) {
+        toast.success('Rascunho Salvo', 'Contagens e configurações salvas com segurança no servidor.');
+        carregarInventarios();
+        if (onRefresh) onRefresh();
+      } else {
+        toast.error('Erro ao Salvar', saveErrorDetail || 'Falha na sincronização com o servidor.');
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // Pré-verificação segura antes de abrir modal de Fechamento
+  const handleAbrirConfirmacaoFechamento = async () => {
+    if (!formCentroCustoId) {
+      toast.warning('Validação', 'Por favor, selecione o Centro de Custo antes de concluir.');
       return;
     }
 
     setIsSaving(true);
     try {
-      const payload = {
-        codigo: formCodigo,
-        data: formData,
-        hora: formHora,
-        empresa_id: formEmpresaId,
-        centro_custo_id: Number(formCentroCustoId),
-        zera_por_lote: formZeraPorLote ? 1 : 0,
-        zera_nao_listados: formZeraNaoListados ? 1 : 0,
-        observacao: formObservacao,
-        finalizar: fechar,
-        itens: formItens.map((it) => ({
-          produto_id: it.produto_id,
-          lote_id: it.lote_id || null,
-          numero_lote: it.numero_lote || null,
-          data_validade: it.data_validade || null,
-          quantidade_sistema: it.quantidade_sistema,
-          quantidade_fisica: it.quantidade_fisica,
-          diferenca: it.quantidade_fisica - it.quantidade_sistema,
-        })),
-      };
-
-      const url = editingInvId ? `/api/inventarios/${editingInvId}` : '/api/inventarios';
-      const method = editingInvId ? 'PUT' : 'POST';
-
-      const res = await fetch(url, {
-        method,
-        headers: {
-          'Content-Type': 'application/json',
-          ...getAuthHeaders(),
-        },
-        body: JSON.stringify(payload),
-      });
-
-      const data = await res.json();
-      if (res.ok) {
-        if (fechar) {
-          toast.success('Inventário Finalizado', 'Ajustes diretos de estoque e lotes foram aplicados atomicamente.');
-          setViewMode('consulta');
-        } else {
-          toast.success('Rascunho Salvo', 'Dados do inventário e contagens gravados com sucesso.');
-          if (!editingInvId && data.id) {
-            setEditingInvId(data.id);
-            setFormMode('edit');
-          }
-        }
-        carregarInventarios();
-        if (onRefresh) onRefresh();
-      } else {
-        toast.error('Erro ao Salvar', data.error || 'Ocorreu um erro ao salvar o inventário.');
+      dirtyHeaderRef.current = true;
+      const flushed = await flushPendingChanges('fechar');
+      if (!flushed || !editingInvIdRef.current) {
+        toast.error('Pendência de Sincronização', 'Não foi possível sincronizar todas as contagens com o servidor antes de fechar.');
+        return;
       }
-    } catch {
-      toast.error('Falha de Rede', 'Não foi possível salvar o inventário no servidor.');
+
+      setIsConfirmFecharModalOpen(true);
+      setLoadingResumoFechamento(true);
+      try {
+        const res = await fetch(`/api/inventarios/${editingInvIdRef.current}/resumo-fechamento`, {
+          headers: getAuthHeaders(),
+        });
+        if (res.ok) {
+          setResumoFechamentoData(await res.json());
+        } else {
+          setResumoFechamentoData(null);
+        }
+      } catch {
+        setResumoFechamentoData(null);
+      } finally {
+        setLoadingResumoFechamento(false);
+      }
     } finally {
       setIsSaving(false);
-      setIsConfirmFecharModalOpen(false);
     }
   };
 
-  // Exclusão de Inventário em Rascunho
-  const handleExcluirRascunho = async (id: number) => {
-    if (!confirm('Deseja realmente excluir este rascunho de inventário?')) return;
+  // Execução Atômica do Fechamento
+  const handleConfirmarFechamentoDefinitivo = async () => {
+    if (!editingInvIdRef.current) return;
+    setIsSaving(true);
     try {
-      const res = await fetch(`/api/inventarios/${id}`, {
+      const okFlush = await flushPendingChanges('fechar');
+      if (!okFlush || dirtyItemsMapRef.current.size > 0 || removedItemsRef.current.length > 0) {
+        toast.error('Sincronização Incompleta', 'Existem alterações ainda não confirmadas pelo servidor. Tente novamente.');
+        return;
+      }
+
+      const invId = editingInvIdRef.current;
+      const res = await fetch(`/api/inventarios/${invId}/fechar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify({ contados_keys: Array.from(countedKeysRef.current) }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error('Erro ao Finalizar', data.error || 'Não foi possível finalizar o inventário.');
+        return;
+      }
+
+      clearLocalDraft(invId);
+      setFormFinalizado(1);
+      setFormMode('view');
+      setSaveStatus('salvo');
+      setIsConfirmFecharModalOpen(false);
+      toast.success('Inventário Concluído', 'Ajustes de inventário registrados no Kardex e inventário bloqueado para auditoria.');
+      carregarInventarios();
+      if (onRefresh) onRefresh();
+
+      // Recarrega detalhe consolidado em modo somente leitura
+      const detRes = await fetch(`/api/inventarios/${invId}`, { headers: getAuthHeaders() });
+      if (detRes.ok) {
+        const det = await detRes.json();
+        setFormItens(det.itens || []);
+      }
+    } catch {
+      toast.error('Falha de Rede', 'Erro ao finalizar inventário no servidor.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // Exclusão de rascunho (via modal in-app, nunca window.confirm)
+  const handleConfirmarExcluirRascunho = async () => {
+    if (!confirmDeleteInvId) return;
+    try {
+      const res = await fetch(`/api/inventarios/${confirmDeleteInvId}`, {
         method: 'DELETE',
         headers: getAuthHeaders(),
       });
       if (res.ok) {
+        clearLocalDraft(confirmDeleteInvId);
         toast.success('Excluído', 'Inventário em rascunho excluído com sucesso.');
         carregarInventarios();
       } else {
-        const d = await res.json();
+        const d = await res.json().catch(() => ({}));
         toast.error('Erro', d.error || 'Não foi possível excluir o inventário.');
       }
     } catch {
       toast.error('Erro de Rede', 'Falha na comunicação com o servidor.');
+    } finally {
+      setConfirmDeleteInvId(null);
     }
   };
 
-  // Cálculos de Resumo da Grade de Itens
+  const handleTentarVoltar = () => {
+    const temPendencia =
+      formFinalizado === 0 &&
+      (pendingDirtyCount > 0 || saveStatus === 'pendente' || saveStatus === 'salvando' || saveStatus === 'offline' || saveStatus === 'erro');
+    if (temPendencia) {
+      setConfirmVoltarOpen(true);
+    } else {
+      setViewMode('consulta');
+    }
+  };
+
+  // Métricas Completas (Distinguindo Contado Zero vs Não Contado)
   const resumoItens = useMemo(() => {
+    let contados = 0;
+    let naoContados = 0;
+    let zeros = 0;
+    let conformes = 0;
     let entradas = 0;
     let saidas = 0;
-    let iguais = 0;
-    let totalDiferencas = 0;
 
     for (const it of formItens) {
-      const dif = it.quantidade_fisica - it.quantidade_sistema;
-      if (dif > 0) {
-        entradas++;
-        totalDiferencas++;
-      } else if (dif < 0) {
-        saidas++;
-        totalDiferencas++;
-      } else {
-        iguais++;
+      const dif = round4(Number(it.quantidade_fisica || 0) - Number(it.quantidade_sistema || 0));
+      const contadoState = isItemCounted(it);
+      if (contadoState === true) {
+        contados++;
+        if (Number(it.quantidade_fisica || 0) === 0) zeros++;
+        if (Math.abs(dif) < 1e-6) conformes++;
+      } else if (contadoState === false) {
+        naoContados++;
       }
+
+      if (dif > 0) entradas++;
+      else if (dif < 0) saidas++;
     }
 
-    return { total: formItens.length, entradas, saidas, iguais, totalDiferencas };
-  }, [formItens]);
+    const total = formItens.length;
+    const percentualContado = total > 0 ? Math.round((contados / total) * 100) : 0;
+
+    return {
+      total,
+      contados,
+      naoContados,
+      zeros,
+      conformes,
+      entradas,
+      saidas,
+      totalDiferencas: entradas + saidas,
+      percentualContado,
+    };
+  }, [formItens, isItemCounted]);
+
+  // Subgrupos filtrados pelo Grupo escolhido
+  const subgruposDisponiveis = useMemo(() => {
+    if (filtroItensGrupo === 'todos') return subgrupos;
+    return subgrupos.filter((sg) => String(sg.grupo_id) === String(filtroItensGrupo));
+  }, [subgrupos, filtroItensGrupo]);
+
+  // Itens Filtrados (Multi-seleção de status + Grupo + Subgrupo + Lote + Validade + Texto)
+  const itensFiltrados = useMemo(() => {
+    return formItens.filter((it) => {
+      if (filtroItensGrupo !== 'todos' && String(it.grupo_id || '') !== String(filtroItensGrupo)) {
+        return false;
+      }
+      if (filtroItensSubgrupo !== 'todos' && String((it as any).subgrupo_id || '') !== String(filtroItensSubgrupo)) {
+        return false;
+      }
+      if (filtroItensLote.trim()) {
+        const loteTerm = filtroItensLote.trim().toLowerCase();
+        if (!String(it.numero_lote || '').toLowerCase().includes(loteTerm)) return false;
+      }
+      if (filtroItensValIni || filtroItensValFim) {
+        const dv = it.data_validade ? String(it.data_validade).slice(0, 10) : '';
+        if (!dv) return false;
+        if (filtroItensValIni && dv < filtroItensValIni) return false;
+        if (filtroItensValFim && dv > filtroItensValFim) return false;
+      }
+      if (filtroItensBusca.trim()) {
+        const term = filtroItensBusca.trim().toLowerCase();
+        const hay = `${it.produto_codigo || ''} ${it.produto_nome || ''} ${it.numero_lote || ''} ${(it as any).subgrupo_nome || ''} ${it.grupo_nome || ''}`.toLowerCase();
+        if (!hay.includes(term)) return false;
+      }
+
+      if (filtroStatusMulti.length > 0) {
+        const dif = round4(Number(it.quantidade_fisica || 0) - Number(it.quantidade_sistema || 0));
+        const contadoState = isItemCounted(it);
+        const k = getCanonicalItemKey(it);
+        const isPendingDirty = dirtyItemsMapRef.current.has(k);
+        const isZero = contadoState === true && Number(it.quantidade_fisica || 0) === 0;
+
+        let matched = false;
+        if (filtroStatusMulti.includes('CONFORME') && contadoState === true && Math.abs(dif) < 1e-6) matched = true;
+        if (filtroStatusMulti.includes('DIVERGENCIA_POS') && dif > 0) matched = true;
+        if (filtroStatusMulti.includes('DIVERGENCIA_NEG') && dif < 0) matched = true;
+        if (filtroStatusMulti.includes('CONTAGEM_ZERO') && isZero) matched = true;
+        if (filtroStatusMulti.includes('NAO_CONTADO') && contadoState === false) matched = true;
+        if (filtroStatusMulti.includes('PENDENTE_ENVIO') && isPendingDirty) matched = true;
+        if (!matched) return false;
+      }
+
+      return true;
+    });
+  }, [
+    formItens,
+    filtroItensGrupo,
+    filtroItensSubgrupo,
+    filtroItensLote,
+    filtroItensValIni,
+    filtroItensValFim,
+    filtroItensBusca,
+    filtroStatusMulti,
+    isItemCounted,
+  ]);
+
+  useEffect(() => {
+    setItensPage(1);
+  }, [filtroItensGrupo, filtroItensSubgrupo, filtroItensLote, filtroItensValIni, filtroItensValFim, filtroItensBusca, filtroStatusMulti, itensPageSize]);
+
+  const totalItensPages = Math.max(1, Math.ceil(itensFiltrados.length / itensPageSize));
+  const paginatedFormItens = useMemo(() => {
+    const start = (itensPage - 1) * itensPageSize;
+    return itensFiltrados.slice(start, start + itensPageSize);
+  }, [itensFiltrados, itensPage, itensPageSize]);
+
+  const colunasInvAtivas = useMemo(
+    () => invColunasOrdem.filter((id) => invColunasVisiveis.has(id)),
+    [invColunasOrdem, invColunasVisiveis]
+  );
+
+  const moverColunaInv = (colId: string, dir: 'up' | 'down') => {
+    setInvColunasOrdem((prev) => {
+      const idx = prev.indexOf(colId);
+      if (idx === -1) return prev;
+      const target = dir === 'up' ? idx - 1 : idx + 1;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const tmp = copy[idx];
+      copy[idx] = copy[target];
+      copy[target] = tmp;
+      return copy;
+    });
+  };
+
+  const filtrosInvDescricao = useMemo(() => {
+    const desc: string[] = [];
+    if (filtroItensBusca.trim()) desc.push(`Busca: "${filtroItensBusca.trim()}"`);
+    if (filtroItensGrupo !== 'todos') {
+      const g = grupos.find((x) => String(x.id) === String(filtroItensGrupo));
+      if (g) desc.push(`Grupo: ${g.nome}`);
+    }
+    if (filtroItensSubgrupo !== 'todos') {
+      const sg = subgrupos.find((x) => String(x.id) === String(filtroItensSubgrupo));
+      if (sg) desc.push(`Subgrupo: ${sg.nome}`);
+    }
+    if (filtroItensLote.trim()) desc.push(`Lote: ${filtroItensLote.trim()}`);
+    if (filtroItensValIni || filtroItensValFim) desc.push(`Validade: ${filtroItensValIni || '...'} a ${filtroItensValFim || '...'}`);
+    if (filtroStatusMulti.length > 0) {
+      desc.push(`Status: ${filtroStatusMulti.map((s) => STATUS_ITENS_OPCOES.find((o) => o.id === s)?.label || s).join(', ')}`);
+    }
+    return desc;
+  }, [filtroItensBusca, filtroItensGrupo, filtroItensSubgrupo, filtroItensLote, filtroItensValIni, filtroItensValFim, filtroStatusMulti, grupos, subgrupos]);
+
+  // Exportações Completas (PDF Download, PDF Print, XLSX, CSV — sempre TODOS itensFiltrados)
+  const buildItensExportPayload = () => {
+    return itensFiltrados.map((it) => ({
+      ...it,
+      contado: isItemCounted(it),
+    }));
+  };
+
+  const handleGerarPdfInventario = async (mode: 'download' | 'print') => {
+    try {
+      const ccObj = centrosCusto.find((cc) => cc.id === Number(formCentroCustoId));
+      await generateInventarioRelatorioPDF({
+        inventario: {
+          codigo: formCodigo,
+          data: formData,
+          hora: formHora,
+          centro_custo_id: formCentroCustoId,
+          centro_custo_nome: ccObj?.nome,
+          centro_custo_codigo: ccObj?.codigo,
+          observacao: formObservacao,
+          finalizado: formFinalizado,
+          usuario_nome: auditoriaData?.inventario?.usuario_criador_nome || currentUser?.nome,
+        },
+        itens: buildItensExportPayload(),
+        currentUser,
+        activeUnidade,
+        colunasSelecionadas: colunasInvAtivas,
+        filtrosDescricao: filtrosInvDescricao,
+        progressoResumo: resumoItens,
+        mode,
+      });
+      toast.success(
+        mode === 'print' ? 'Impressão Preparada' : 'PDF Gerado',
+        `Relatório completo com ${itensFiltrados.length} item(ns) gerado.`
+      );
+    } catch (err: any) {
+      toast.error('Erro ao Gerar PDF', err?.message || 'Falha ao gerar PDF do inventário.');
+    }
+  };
+
+  const handleExportarPlanilhaInventario = (formato: 'xlsx' | 'csv') => {
+    try {
+      const itemsAll = buildItensExportPayload();
+      const fmtSituacao = (it: any) => {
+        const dif = round4(Number(it.quantidade_fisica || 0) - Number(it.quantidade_sistema || 0));
+        if (it.contado === false) return 'Não contado';
+        if (it.contado === null || it.contado === undefined) {
+          return Math.abs(dif) < 1e-6 ? 'Não comprovada' : dif > 0 ? 'Divergência (+)' : 'Divergência (-)';
+        }
+        if (Number(it.quantidade_fisica || 0) === 0) return dif < 0 ? 'Contado Zero (-)' : 'Contado Zero (=)';
+        if (Math.abs(dif) < 1e-6) return 'Contado Conforme';
+        return dif > 0 ? 'Divergência (+)' : 'Divergência (-)';
+      };
+
+      const COL_VAL: Record<string, { label: string; get: (it: any) => any; isText?: boolean }> = {
+        codigo: { label: 'Código', get: (it) => String(it.produto_codigo || ''), isText: true },
+        produto: { label: 'Produto', get: (it) => String(it.produto_nome || '') },
+        grupo: { label: 'Grupo', get: (it) => String(it.grupo_nome || '') },
+        subgrupo: { label: 'Subgrupo', get: (it) => String(it.subgrupo_nome || '') },
+        lote: { label: 'Lote', get: (it) => String(it.numero_lote || 'S/ LOTE'), isText: true },
+        validade: { label: 'Validade', get: (it) => (it.data_validade ? String(it.data_validade).slice(0, 10).split('-').reverse().join('/') : '-') },
+        unidade: { label: 'Unidade', get: (it) => String(it.unidade_medida || '') },
+        qtd_sistema: { label: 'Saldo Ref. Sistema', get: (it) => round4(Number(it.quantidade_sistema || 0)) },
+        qtd_fisica: { label: 'Contagem Física', get: (it) => (it.contado === false ? '' : round4(Number(it.quantidade_fisica || 0))) },
+        diferenca: { label: 'Diferença', get: (it) => (it.contado === false ? 0 : round4(Number(it.quantidade_fisica || 0) - Number(it.quantidade_sistema || 0))) },
+        situacao_contagem: { label: 'Status Conferência', get: (it) => fmtSituacao(it) },
+      };
+
+      const colsUse = colunasInvAtivas.filter((c) => Boolean(COL_VAL[c]));
+      const aoa: any[][] = [
+        [`INVENTÁRIO DE ESTOQUE — ${formCodigo}`],
+        [`Área: ${areaSigla} | Data: ${formData} ${formHora} | Situação: ${formFinalizado === 1 ? 'FINALIZADO' : 'RASCUNHO'}`],
+        [`Total: ${resumoItens.total} | Contados: ${resumoItens.contados} | Zeros: ${resumoItens.zeros} | Não Contados: ${resumoItens.naoContados}`],
+        ...(filtrosInvDescricao.length > 0 ? [[`Filtros: ${filtrosInvDescricao.join(' | ')}`]] : []),
+        [],
+        colsUse.map((c) => COL_VAL[c].label),
+        ...itemsAll.map((it) => colsUse.map((c) => COL_VAL[c].get(it))),
+      ];
+
+      const slug = `inventario_${String(formCodigo || 'estoque').toLowerCase()}`;
+      if (formato === 'xlsx') {
+        const ws = XLSX.utils.aoa_to_sheet(aoa);
+        const headerIdx = aoa.findIndex((r) => r[0] === COL_VAL[colsUse[0]]?.label);
+        const range = XLSX.utils.decode_range(ws['!ref'] || 'A1');
+        for (let R = headerIdx + 1; R <= range.e.r; ++R) {
+          colsUse.forEach((cId, C) => {
+            if (!COL_VAL[cId]?.isText) return;
+            const ref = XLSX.utils.encode_cell({ r: R, c: C });
+            if (ws[ref]) {
+              ws[ref].t = 's';
+              ws[ref].v = String(ws[ref].v ?? '');
+              ws[ref].z = '@';
+            }
+          });
+        }
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Inventario');
+        XLSX.writeFile(wb, `${slug}.xlsx`);
+        toast.success('XLSX Exportado', `Planilha com ${itemsAll.length} item(ns) gerada.`);
+      } else {
+        const csv = '\uFEFF' + aoa.map((row) => row.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(';')).join('\r\n');
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${slug}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        toast.success('CSV Exportado', `Arquivo CSV com ${itemsAll.length} item(ns) gerado.`);
+      }
+    } catch (err: any) {
+      toast.error('Erro na Exportação', err?.message || 'Falha ao exportar planilha.');
+    }
+  };
+
+  // Opções auxiliares
+  const totalPages = Math.ceil(inventarios.length / pageSize) || 1;
+  const paginatedInventarios = useMemo(() => {
+    const start = (currentPage - 1) * pageSize;
+    return inventarios.slice(start, start + pageSize);
+  }, [inventarios, currentPage, pageSize]);
 
   const filtroFinalizadoOptions: SearchableOption[] = [
     { value: 'TODOS', label: 'TODOS' },
@@ -630,85 +1582,65 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     { value: 'NAO', label: 'NÃO (Em Aberto)' },
   ];
 
-  const filtroCentroCustoOptions: SearchableOption[] = useMemo(() => [
-    { value: '', label: 'TODOS OS CENTROS DE CUSTO' },
-    ...centrosCusto.map((cc) => ({
-      value: String(cc.id),
-      label: `${cc.codigo} - ${cc.nome}`,
-    })),
-  ], [centrosCusto]);
+  const filtroCentroCustoOptions: SearchableOption[] = useMemo(
+    () => [
+      { value: '', label: 'TODOS OS CENTROS DE CUSTO' },
+      ...centrosCusto.map((cc) => ({ value: String(cc.id), label: `${cc.codigo} - ${cc.nome}` })),
+    ],
+    [centrosCusto]
+  );
 
-  const formCentroCustoOptions: SearchableOption[] = useMemo(() => [
-    { value: '', label: 'Selecione o Centro de Custo...' },
-    ...centrosCusto.map((cc) => ({
-      value: cc.id,
-      label: `${cc.codigo} - ${cc.nome} (${cc.departamento})`,
-    })),
-  ], [centrosCusto]);
+  const formCentroCustoOptions: SearchableOption[] = useMemo(
+    () => [
+      { value: '', label: 'Selecione o Centro de Custo...' },
+      ...centrosCusto.map((cc) => ({ value: cc.id, label: `${cc.codigo} - ${cc.nome} (${cc.departamento})` })),
+    ],
+    [centrosCusto]
+  );
 
-  const filtroItensGrupoOptions: SearchableOption[] = useMemo(() => [
-    { value: 'todos', label: `Todos os Grupos (${resumoItens.total})` },
-    ...grupos.map((g) => ({
-      value: String(g.id),
-      label: g.nome,
-    })),
-  ], [grupos, resumoItens.total]);
+  const filtroItensGrupoOptions: SearchableOption[] = useMemo(
+    () => [
+      { value: 'todos', label: `Todos os Grupos (${resumoItens.total})` },
+      ...grupos.map((g) => ({ value: String(g.id), label: g.nome })),
+    ],
+    [grupos, resumoItens.total]
+  );
 
-  const filtroItensDiferencaOptions: SearchableOption[] = useMemo(() => [
-    { value: 'todos', label: `Todos os Status (${resumoItens.total})` },
-    { value: 'com_diferenca', label: `Com Divergência (${resumoItens.totalDiferencas})` },
-    { value: 'entradas', label: `Entradas (+) (${resumoItens.entradas})` },
-    { value: 'saidas', label: `Saídas (-) (${resumoItens.saidas})` },
-    { value: 'iguais', label: `Sem Divergência (${resumoItens.iguais})` },
-  ], [resumoItens]);
+  const filtroItensSubgrupoOptions: SearchableOption[] = useMemo(
+    () => [
+      { value: 'todos', label: 'Todos os Subgrupos' },
+      ...subgruposDisponiveis.map((sg) => ({ value: String(sg.id), label: sg.nome })),
+    ],
+    [subgruposDisponiveis]
+  );
 
-  const manualProdutoOptions: SearchableOption[] = useMemo(() => [
-    { value: '', label: 'Selecione o produto...' },
-    ...produtos.map((p) => ({
-      value: p.id,
-      label: `${p.codigo} - ${p.nome} (${p.unidade_medida})`,
-    })),
-  ], [produtos]);
+  const manualProdutoOptions: SearchableOption[] = useMemo(
+    () => [
+      { value: '', label: 'Selecione o produto...' },
+      ...produtos.map((p) => ({ value: p.id, label: `${p.codigo} - ${p.nome} (${p.unidade_medida})` })),
+    ],
+    [produtos]
+  );
 
-  // Itens filtrados para exibição na grade
-  const itensFiltrados = useMemo(() => {
-    return formItens.filter((it) => {
-      // Filtro de Grupo de Produto
-      if (filtroItensGrupo !== 'todos') {
-        if (String(it.grupo_id || '') !== String(filtroItensGrupo)) {
-          return false;
-        }
+  const conciliacaoLinhasFiltradas = useMemo(() => {
+    if (!conciliacaoData?.linhas) return [];
+    return conciliacaoData.linhas.filter((l: any) => {
+      if (filtroConciliacaoStatus !== 'TODOS' && l.status_conciliacao !== filtroConciliacaoStatus) return false;
+      if (filtroConciliacaoBusca.trim()) {
+        const t = filtroConciliacaoBusca.trim().toLowerCase();
+        const h = `${l.produto_codigo || ''} ${l.produto_nome || ''} ${l.numero_lote || ''} ${l.detalhe || ''}`.toLowerCase();
+        if (!h.includes(t)) return false;
       }
-
-      // Filtro de texto
-      if (filtroItensBusca) {
-        const term = filtroItensBusca.toLowerCase();
-        const cod = (it.produto_codigo || '').toLowerCase();
-        const nome = (it.produto_nome || '').toLowerCase();
-        const lote = (it.numero_lote || '').toLowerCase();
-        if (!cod.includes(term) && !nome.includes(term) && !lote.includes(term)) {
-          return false;
-        }
-      }
-
-      // Filtro de diferença
-      const dif = it.quantidade_fisica - it.quantidade_sistema;
-      if (filtroItensDiferenca === 'com_diferenca' && dif === 0) return false;
-      if (filtroItensDiferenca === 'entradas' && dif <= 0) return false;
-      if (filtroItensDiferenca === 'saidas' && dif >= 0) return false;
-      if (filtroItensDiferenca === 'iguais' && dif !== 0) return false;
-
       return true;
     });
-  }, [formItens, filtroItensBusca, filtroItensDiferenca, filtroItensGrupo]);
+  }, [conciliacaoData, filtroConciliacaoStatus, filtroConciliacaoBusca]);
 
   // =========================================================================
-  // RENDERIZAÇÃO: 1. TELA DE CONSULTA DE INVENTÁRIO DO ESTOQUE
+  // RENDERIZAÇÃO: 1. TELA DE CONSULTA
   // =========================================================================
   if (viewMode === 'consulta') {
     return (
       <div className="flex flex-col min-h-full space-y-5">
-        {/* Cabeçalho da Visão */}
         <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div className="p-2.5 rounded-lg bg-teal-50 border border-teal-200 text-teal-700">
@@ -719,7 +1651,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                 Consulta de Inventário do Estoque
               </h1>
               <p className="text-xs text-slate-500">
-                Auditoria, recontagem física e ajuste direto de saldos com integridade por Centro de Custo e Lote
+                Auditoria, salvamento automático incremental, recontagem física e ajuste seguro de saldos ({areaSigla})
               </p>
             </div>
           </div>
@@ -736,7 +1668,6 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
           )}
         </div>
 
-        {/* Alerta de Centro de Custo Vazio */}
         {currentUser?.perfil === 'admin' && centrosCusto.filter((cc) => cc.ativo === 1).length === 0 && (
           <CentroCustoAlertBanner
             isAdmin={currentUser?.perfil === 'admin'}
@@ -745,180 +1676,131 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
           />
         )}
 
-      {/* Top Action Bar: + NOVO e 🔍 FILTROS */}
-      <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <div className="p-2 bg-teal-50 text-teal-800 rounded-lg">
-            <Boxes className="w-5 h-5" />
+        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <div className="p-2 bg-teal-50 text-teal-800 rounded-lg">
+              <Boxes className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-slate-800">Inventário do Estoque</h2>
+              <p className="text-[11px] text-slate-500">Contagem física, conciliação consultiva e auditoria</p>
+            </div>
           </div>
-          <div>
-            <h2 className="text-sm font-bold text-slate-800">Inventário do Estoque</h2>
-            <p className="text-[11px] text-slate-500">Contagem física, auditoria e ajustes de saldo</p>
-          </div>
-        </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setIsFilterOpen(!isFilterOpen)}
-            className={`px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer border ${
-              activeFiltersCount > 0
-                ? 'bg-teal-50 border-teal-300 text-teal-800 shadow-2xs'
-                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-            }`}
-          >
-            <Search className="w-4 h-4 text-teal-600" />
-            <span>FILTROS</span>
-            {activeFiltersCount > 0 && (
-              <span className="ml-1 bg-teal-600 text-white rounded-full px-1.5 py-0.2 text-[10px] font-bold">
-                {activeFiltersCount}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={handleNovoInventario}
-            className="bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-medium px-4 py-2 rounded-lg text-xs flex items-center gap-1.5 transition-all shadow-sm uppercase tracking-wide cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>+ NOVO</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Painel de Filtros Retrátil (Colapsável) */}
-      {isFilterOpen && (
-        <div className="bg-white p-4 rounded-xl border border-teal-200 shadow-md space-y-4 animate-fadeIn">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-            <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">Painel de Pesquisa e Filtros</span>
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setIsFilterOpen(false)}
-              className="text-slate-400 hover:text-slate-600 text-xs font-semibold cursor-pointer"
+              onClick={() => setIsFilterOpen(!isFilterOpen)}
+              className={`px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer border ${
+                activeFiltersCount > 0
+                  ? 'bg-teal-50 border-teal-300 text-teal-800 shadow-2xs'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
             >
-              ✕ Fechar
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3">
-            {/* Filtro: Código */}
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                Código
-              </label>
-              <input
-                type="text"
-                value={filtroCodigo}
-                onChange={(e) => {
-                  setFiltroCodigo(e.target.value);
-                  setCurrentPage(1);
-                }}
-                placeholder="ex: INV-2026-0001"
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded text-xs text-slate-800 font-mono focus:bg-white focus:border-teal-500 shadow-inner"
-              />
-            </div>
-
-            {/* Filtro: Data Inicial */}
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                Data Inicial
-              </label>
-              <input
-                type="date"
-                value={filtroDataInicio}
-                onChange={(e) => {
-                  setFiltroDataInicio(e.target.value);
-                  setCurrentPage(1);
-                }}
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded text-xs text-slate-800 focus:bg-white focus:border-teal-500 shadow-inner"
-              />
-            </div>
-
-            {/* Filtro: Data Final */}
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                Data Final
-              </label>
-              <input
-                type="date"
-                value={filtroDataFim}
-                onChange={(e) => {
-                  setFiltroDataFim(e.target.value);
-                  setCurrentPage(1);
-                }}
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded text-xs text-slate-800 focus:bg-white focus:border-teal-500 shadow-inner"
-              />
-            </div>
-
-            {/* Filtro: Finalizado */}
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                Finalizado
-              </label>
-              <SearchableSelect
-                options={filtroFinalizadoOptions}
-                value={filtroFinalizado}
-                onChange={(val) => {
-                  setFiltroFinalizado(val as any);
-                  setCurrentPage(1);
-                }}
-                placeholder="Filtrar status..."
-              />
-            </div>
-
-            {/* Filtro: Centro de Custo */}
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                Centro de Custo
-              </label>
-              <SearchableSelect
-                options={filtroCentroCustoOptions}
-                value={filtroCentroCustoId}
-                onChange={(val) => {
-                  setFiltroCentroCustoId(val ? String(val) : '');
-                  setCurrentPage(1);
-                }}
-                placeholder="Todos os Centros de Custo..."
-                allowClear
-              />
-            </div>
-          </div>
-
-          <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={handleLimparFiltros}
-              className="py-1.5 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold border border-slate-300 flex items-center gap-1.5 cursor-pointer uppercase tracking-wider"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>LIMPAR FILTROS</span>
+              <Search className="w-4 h-4 text-teal-600" />
+              <span>FILTROS</span>
+              {activeFiltersCount > 0 && (
+                <span className="ml-1 bg-teal-600 text-white rounded-full px-1.5 py-0.2 text-[10px] font-bold">
+                  {activeFiltersCount}
+                </span>
+              )}
             </button>
 
             <button
               type="button"
-              onClick={() => {
-                setCurrentPage(1);
-                carregarInventarios();
-              }}
-              className="py-1.5 px-4 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer uppercase tracking-wider shadow-sm"
+              onClick={handleNovoInventario}
+              className="bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-medium px-4 py-2 rounded-lg text-xs flex items-center gap-1.5 transition-all shadow-sm uppercase tracking-wide cursor-pointer"
             >
-              <Search className="w-3.5 h-3.5" />
-              <span>APLICAR / PESQUISAR</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsFilterOpen(false)}
-              className="py-1.5 px-4 rounded-lg bg-slate-700 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer uppercase tracking-wider shadow-sm"
-            >
-              <span>FECHAR</span>
+              <Plus className="w-4 h-4" />
+              <span>+ NOVO</span>
             </button>
           </div>
         </div>
-      )}
 
-        {/* Tabela de Resultados Zebrada */}
+        {isFilterOpen && (
+          <div className="bg-white p-4 rounded-xl border border-teal-200 shadow-md space-y-4 animate-fadeIn">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+              <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">Painel de Pesquisa e Filtros</span>
+              <button
+                type="button"
+                onClick={() => setIsFilterOpen(false)}
+                className="text-slate-400 hover:text-slate-600 text-xs font-semibold cursor-pointer"
+              >
+                ✕ Fechar
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Código</label>
+                <input
+                  type="text"
+                  value={filtroCodigo}
+                  onChange={(e) => { setFiltroCodigo(e.target.value); setCurrentPage(1); }}
+                  placeholder="ex: INV-2026-0001"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded text-xs text-slate-800 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Data Inicial</label>
+                <input
+                  type="date"
+                  value={filtroDataInicio}
+                  onChange={(e) => { setFiltroDataInicio(e.target.value); setCurrentPage(1); }}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded text-xs text-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Data Final</label>
+                <input
+                  type="date"
+                  value={filtroDataFim}
+                  onChange={(e) => { setFiltroDataFim(e.target.value); setCurrentPage(1); }}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded text-xs text-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Finalizado</label>
+                <SearchableSelect
+                  options={filtroFinalizadoOptions}
+                  value={filtroFinalizado}
+                  onChange={(val) => { setFiltroFinalizado(val as any); setCurrentPage(1); }}
+                  placeholder="Filtrar status..."
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Centro de Custo</label>
+                <SearchableSelect
+                  options={filtroCentroCustoOptions}
+                  value={filtroCentroCustoId}
+                  onChange={(val) => { setFiltroCentroCustoId(val ? String(val) : ''); setCurrentPage(1); }}
+                  placeholder="Todos os Centros de Custo..."
+                  allowClear
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={handleLimparFiltros}
+                className="py-1.5 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold border border-slate-300 flex items-center gap-1.5 cursor-pointer uppercase tracking-wider"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>LIMPAR FILTROS</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { setCurrentPage(1); carregarInventarios(); }}
+                className="py-1.5 px-4 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer uppercase tracking-wider shadow-sm"
+              >
+                <Search className="w-3.5 h-3.5" />
+                <span>APLICAR / PESQUISAR</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col flex-1">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
@@ -947,36 +1829,23 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                       onClick={() => handleAbrirInventario(inv)}
                       className="odd:bg-white even:bg-slate-50/70 hover:bg-teal-50/50 transition-colors cursor-pointer group"
                     >
-                      {/* Código */}
                       <td className="py-2.5 px-3 font-mono font-semibold text-teal-800 flex items-center gap-2">
                         <FileText className="w-3.5 h-3.5 text-teal-600" />
                         <span>{inv.codigo}</span>
                       </td>
-
-                      {/* Registrado (ícone de status/calendário) */}
                       <td className="py-2.5 px-3 text-center">
                         <span className="inline-flex items-center gap-1 text-[11px] text-slate-600 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
                           <Calendar className="w-3 h-3 text-slate-500" />
                           <span>{inv.data ? `${inv.data.slice(8, 10)}/${inv.data.slice(5, 7)}/${inv.data.slice(0, 4)}` : '-'} {inv.hora ? inv.hora.slice(0, 5) : ''}</span>
                         </span>
                       </td>
-
-                      {/* Cód. Empresa */}
-                      <td className="py-2.5 px-3 font-mono text-slate-600">
-                        {inv.empresa_codigo || '001'}
-                      </td>
-
-                      {/* Centro de Custo */}
+                      <td className="py-2.5 px-3 font-mono text-slate-600">{inv.empresa_codigo || '001'}</td>
                       <td className="py-2.5 px-3 font-medium text-slate-800">
                         {inv.centro_custo_codigo ? `${inv.centro_custo_codigo} - ${inv.centro_custo_nome}` : (inv.centro_custo_nome || '-')}
                       </td>
-
-                      {/* Data */}
                       <td className="py-2.5 px-3 text-slate-600">
                         {inv.data ? `${inv.data.slice(8, 10)}/${inv.data.slice(5, 7)}/${inv.data.slice(0, 4)}` : '-'}
                       </td>
-
-                      {/* Finalizado (SIM / NÃO) */}
                       <td className="py-2.5 px-3 text-center">
                         {inv.finalizado === 1 ? (
                           <span className="inline-flex items-center gap-1 text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded text-[10px] border border-emerald-200">
@@ -990,8 +1859,6 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                           </span>
                         )}
                       </td>
-
-                      {/* Ações */}
                       <td className="py-2.5 px-3 text-right" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-end gap-1.5">
                           <button
@@ -1002,11 +1869,10 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                           >
                             {inv.finalizado === 1 ? <Eye className="w-4 h-4" /> : <Edit2 className="w-4 h-4" />}
                           </button>
-
                           {inv.finalizado === 0 && (
                             <button
                               type="button"
-                              onClick={() => handleExcluirRascunho(inv.id)}
+                              onClick={() => setConfirmDeleteInvId(inv.id)}
                               title="Excluir rascunho"
                               className="p-1 rounded text-rose-600 hover:bg-rose-100 transition-colors"
                             >
@@ -1028,66 +1894,48 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
             </table>
           </div>
 
-          {/* Rodapé da Tabela: X registro(s) encontrado(s) à esquerda e Paginação à direita */}
           <div className="p-3 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600 mt-auto">
             <div>
               <span className="font-semibold text-slate-800">{inventarios.length}</span> registro(s) encontrado(s)
             </div>
-
             <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setCurrentPage(1)}
-                disabled={currentPage === 1}
-                className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 transition-all cursor-pointer"
-                title="Primeira página"
-              >
-                <ChevronsLeft className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                disabled={currentPage === 1}
-                className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 transition-all cursor-pointer"
-                title="Página anterior"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-
-              <span className="px-3 py-1 font-semibold text-slate-700">
-                Página {currentPage} de {totalPages}
-              </span>
-
-              <button
-                type="button"
-                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                disabled={currentPage === totalPages}
-                className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 transition-all cursor-pointer"
-                title="Próxima página"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setCurrentPage(totalPages)}
-                disabled={currentPage === totalPages}
-                className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 transition-all cursor-pointer"
-                title="Última página"
-              >
-                <ChevronsRight className="w-4 h-4" />
-              </button>
+              <button type="button" onClick={() => setCurrentPage(1)} disabled={currentPage === 1} className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 cursor-pointer"><ChevronsLeft className="w-4 h-4" /></button>
+              <button type="button" onClick={() => setCurrentPage((p) => Math.max(1, p - 1))} disabled={currentPage === 1} className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 cursor-pointer"><ChevronLeft className="w-4 h-4" /></button>
+              <span className="px-3 py-1 font-semibold text-slate-700">Página {currentPage} de {totalPages}</span>
+              <button type="button" onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))} disabled={currentPage === totalPages} className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 cursor-pointer"><ChevronRight className="w-4 h-4" /></button>
+              <button type="button" onClick={() => setCurrentPage(totalPages)} disabled={currentPage === totalPages} className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 cursor-pointer"><ChevronsRight className="w-4 h-4" /></button>
             </div>
           </div>
         </div>
+
+        {/* Modal In-App de Confirmação de Exclusão de Rascunho */}
+        {confirmDeleteInvId !== null && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+            <div className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-sm w-full p-5 space-y-4">
+              <h3 className="text-sm font-bold text-slate-900">Excluir Rascunho de Inventário</h3>
+              <p className="text-xs text-slate-600">
+                Deseja excluir este rascunho em aberto? Essa ação não afeta o saldo atual do estoque, mas remove as contagens ainda não finalizadas.
+              </p>
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setConfirmDeleteInvId(null)} className="px-3 py-1.5 text-xs rounded border border-slate-300 text-slate-600 hover:bg-slate-50 cursor-pointer">
+                  Cancelar
+                </button>
+                <button type="button" onClick={handleConfirmarExcluirRascunho} className="px-4 py-1.5 text-xs rounded bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer">
+                  Excluir Rascunho
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
 
   // =========================================================================
-  // RENDERIZAÇÃO: 2. TELA DE CADASTRO / EDIÇÃO DE INVENTÁRIO DO ESTOQUE
+  // RENDERIZAÇÃO: 2. TELA DE CADASTRO / EDIÇÃO / AUDITORIA DE INVENTÁRIO
   // =========================================================================
   return (
-    <div className="flex flex-col min-h-full space-y-5">
+    <div className="flex flex-col min-h-full space-y-4">
       {/* Cabeçalho da Visão */}
       <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center gap-3">
@@ -1095,7 +1943,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
             <Boxes className="w-6 h-6" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-xl font-bold text-slate-800 tracking-tight">
                 {formMode === 'create' ? 'Novo Inventário do Estoque' : formFinalizado === 1 ? 'Visualização de Inventário Concluído' : 'Edição de Inventário do Estoque'}
               </h1>
@@ -1112,14 +1960,14 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               )}
             </div>
             <p className="text-xs text-slate-500">
-              Contagem física direta com atualização atômica de saldo e ajuste automático de lotes FEFO
+              Código: <strong className="font-mono">{formCodigo}</strong> · Salvamento incremental seguro para 5.000+ itens
             </p>
           </div>
         </div>
 
         <button
           type="button"
-          onClick={() => setViewMode('consulta')}
+          onClick={handleTentarVoltar}
           className="border border-teal-600 text-teal-700 hover:bg-teal-50 font-medium px-3.5 py-1.5 rounded text-xs flex items-center gap-1.5 transition-all self-start md:self-auto cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4" />
@@ -1127,10 +1975,134 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         </button>
       </div>
 
+      {/* BARRA PERMANENTE DE STATUS DE SALVAMENTO & PROGRESSO DA CONFERÊNCIA */}
+      <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* Status de Salvamento Incremental */}
+          <div className="flex flex-wrap items-center gap-2">
+            {formFinalizado === 1 ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                <Lock className="w-3.5 h-3.5" /> Inventário Concluído (Imutável)
+              </span>
+            ) : saveStatus === 'salvo' ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {lastSavedTime ? `Salvo no servidor às ${lastSavedTime} (Seq #${serverSeq})` : 'Sincronizado'}
+              </span>
+            ) : saveStatus === 'salvando' ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Salvando alterações incrementais...
+              </span>
+            ) : saveStatus === 'offline' ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                <WifiOff className="w-3.5 h-3.5" /> Offline — fila local ({pendingDirtyCount} pend.)
+              </span>
+            ) : saveStatus === 'erro' ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-rose-100 text-rose-800 border border-rose-300">
+                <AlertTriangle className="w-3.5 h-3.5" /> Erro ao salvar ({pendingDirtyCount} pend.)
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                <Clock className="w-3.5 h-3.5" /> Alterações pendentes ({pendingDirtyCount})
+              </span>
+            )}
+
+            {formFinalizado === 0 && (pendingDirtyCount > 0 || saveStatus === 'erro' || saveStatus === 'pendente') && (
+              <button
+                type="button"
+                onClick={() => flushPendingChanges('manual')}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-[11px] font-semibold cursor-pointer flex items-center gap-1"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Sincronizar Agora</span>
+              </button>
+            )}
+
+            {saveErrorDetail && (
+              <span className="text-[11px] text-rose-700 font-medium">{saveErrorDetail}</span>
+            )}
+          </div>
+
+          {/* Barra de Progresso Numérica e Visual */}
+          <div className="flex items-center gap-3 text-xs">
+            <div className="w-36 h-2.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+              <div
+                className="h-full bg-teal-600 transition-all duration-300"
+                style={{ width: `${resumoItens.percentualContado}%` }}
+              />
+            </div>
+            <span className="font-mono font-bold text-slate-800">
+              {resumoItens.contados}/{resumoItens.total} ({resumoItens.percentualContado}%)
+            </span>
+          </div>
+        </div>
+
+        {/* Métricas Permanentes da Conferência */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 text-xs">
+          <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200">
+            <span className="text-[10px] font-bold text-slate-500 uppercase block">Total Itens</span>
+            <span className="font-mono font-bold text-slate-900 text-sm">{resumoItens.total}</span>
+          </div>
+          <div className="px-3 py-2 rounded-lg bg-teal-50 border border-teal-200">
+            <span className="text-[10px] font-bold text-teal-800 uppercase block">Contados</span>
+            <span className="font-mono font-bold text-teal-900 text-sm">{resumoItens.contados}</span>
+          </div>
+          <div className="px-3 py-2 rounded-lg bg-amber-50 border border-amber-200">
+            <span className="text-[10px] font-bold text-amber-800 uppercase block">Contados Zero (=0)</span>
+            <span className="font-mono font-bold text-amber-900 text-sm">{resumoItens.zeros}</span>
+          </div>
+          <div className="px-3 py-2 rounded-lg bg-slate-100 border border-slate-300">
+            <span className="text-[10px] font-bold text-slate-600 uppercase block">Não Contados</span>
+            <span className="font-mono font-bold text-slate-800 text-sm">{resumoItens.naoContados}</span>
+          </div>
+          <div className="px-3 py-2 rounded-lg bg-blue-50 border border-blue-200">
+            <span className="text-[10px] font-bold text-blue-800 uppercase block">Conformes (=)</span>
+            <span className="font-mono font-bold text-blue-900 text-sm">{resumoItens.conformes}</span>
+          </div>
+          <div className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200">
+            <span className="text-[10px] font-bold text-emerald-700 uppercase block">Divergência (+)</span>
+            <span className="font-mono font-bold text-emerald-800 text-sm">{resumoItens.entradas}</span>
+          </div>
+          <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-200">
+            <span className="text-[10px] font-bold text-rose-700 uppercase block">Divergência (-)</span>
+            <span className="font-mono font-bold text-rose-800 text-sm">{resumoItens.saidas}</span>
+          </div>
+        </div>
+
+        {/* Banner de Recuperação de Rascunho Local (quando houver rascunho local mais novo que servidor) */}
+        {localRecoveryOffer && formFinalizado === 0 && (
+          <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-amber-950">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                Encontramos um backup local de alterações não sincronizadas ({(localRecoveryOffer.dirtyItems || []).length} item(ns), salvo em{' '}
+                {localRecoveryOffer.updatedAt ? new Date(localRecoveryOffer.updatedAt).toLocaleString('pt-BR') : 'sessão anterior'}). Deseja recuperar?
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDescartarRascunhoLocal}
+                className="px-3 py-1.5 rounded border border-amber-400 text-amber-900 hover:bg-amber-100 font-semibold cursor-pointer"
+              >
+                Descartar Backup
+              </button>
+              <button
+                type="button"
+                onClick={handleAplicarRascunhoLocal}
+                className="px-3 py-1.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
+              >
+                Recuperar Alterações Locais
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Conteúdo Principal do Formulário */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
-        {/* Barra de Abas do Cadastro */}
-        <div className="flex border-b border-slate-200 bg-slate-50/80 px-4 pt-2 gap-2">
+        {/* Barra de Abas */}
+        <div className="flex flex-wrap border-b border-slate-200 bg-slate-50/80 px-4 pt-2 gap-2">
           <button
             type="button"
             onClick={() => setActiveTab('dados_principais')}
@@ -1169,7 +2141,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                 : 'border-transparent text-slate-500 hover:text-slate-700'
             }`}
           >
-            <Clock className="w-4 h-4" />
+            <History className="w-4 h-4" />
             <span>3. Histórico, Movimentações e Auditoria</span>
           </button>
         </div>
@@ -1181,146 +2153,123 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
           {activeTab === 'dados_principais' && (
             <div className="space-y-6">
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
-                {/* Código (readonly, gerado automaticamente) */}
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                    Código (Automático)
-                  </label>
-                  <input
-                    type="text"
-                    value={formCodigo}
-                    readOnly
-                    className="w-full px-3 py-2 bg-slate-100 border border-slate-300 rounded text-xs text-slate-800 font-mono font-bold cursor-not-allowed shadow-inner"
-                  />
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Código (Automático)</label>
+                  <input type="text" value={formCodigo} readOnly className="w-full px-3 py-2 bg-slate-100 border border-slate-300 rounded text-xs text-slate-800 font-mono font-bold cursor-not-allowed" />
                 </div>
 
-                {/* Data (padrão atual) */}
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                    Data da Contagem *
-                  </label>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Data da Contagem *</label>
                   <input
                     type="date"
                     value={formData}
-                    onChange={(e) => setFormData(e.target.value)}
+                    onChange={(e) => {
+                      setFormData(e.target.value);
+                      dirtyHeaderRef.current = true;
+                      scheduleIncrementalSave(600, 'auto_incremental');
+                    }}
                     disabled={formFinalizado === 1}
-                    className="w-full px-3 py-2 bg-[#f1f3f5] border border-slate-300 rounded text-xs text-slate-800 focus:bg-white focus:border-teal-500 shadow-inner"
+                    className="w-full px-3 py-2 bg-[#f1f3f5] border border-slate-300 rounded text-xs text-slate-800 focus:bg-white focus:border-teal-500"
                     required
                   />
                 </div>
 
-                {/* Hora (padrão atual) */}
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                    Hora da Contagem *
-                  </label>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Hora da Contagem *</label>
                   <input
                     type="time"
                     step="1"
                     value={formHora}
-                    onChange={(e) => setFormHora(e.target.value)}
+                    onChange={(e) => {
+                      setFormHora(e.target.value);
+                      dirtyHeaderRef.current = true;
+                      scheduleIncrementalSave(600, 'auto_incremental');
+                    }}
                     disabled={formFinalizado === 1}
-                    className="w-full px-3 py-2 bg-[#f1f3f5] border border-slate-300 rounded text-xs text-slate-800 focus:bg-white focus:border-teal-500 shadow-inner"
+                    className="w-full px-3 py-2 bg-[#f1f3f5] border border-slate-300 rounded text-xs text-slate-800 focus:bg-white focus:border-teal-500"
                     required
                   />
                 </div>
 
-                {/* Empresa / Unidade (readonly, herdada da sessão) */}
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                    Empresa / Unidade
-                  </label>
-                  <input
-                    type="text"
-                    value={formEmpresaNome}
-                    readOnly
-                    className="w-full px-3 py-2 bg-slate-100 border border-slate-300 rounded text-xs text-slate-700 cursor-not-allowed shadow-inner"
-                  />
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Empresa / Unidade</label>
+                  <input type="text" value={formEmpresaNome} readOnly className="w-full px-3 py-2 bg-slate-100 border border-slate-300 rounded text-xs text-slate-700 cursor-not-allowed" />
                 </div>
               </div>
 
-              {/* Centro de Custo (dropdown obrigatório) */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                    Centro de Custo (Local da Contagem) *
-                  </label>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Centro de Custo (Local da Contagem) *</label>
                   <SearchableSelect
                     options={formCentroCustoOptions}
                     value={formCentroCustoId}
-                    onChange={(val) => setFormCentroCustoId(val ? Number(val) : '')}
+                    onChange={(val) => {
+                      setFormCentroCustoId(val ? Number(val) : '');
+                      dirtyHeaderRef.current = true;
+                      if (val) scheduleIncrementalSave(300, 'auto_incremental');
+                    }}
                     disabled={formFinalizado === 1}
                     placeholder="Selecione o Centro de Custo..."
                   />
                   <p className="text-[11px] text-slate-500 mt-1">
-                    A recontagem física afetará diretamente os estoques e lotes sob a gestão deste Centro de Custo.
+                    O Centro de Custo é necessário para iniciar a gravação automática em nuvem/servidor.
                   </p>
                 </div>
 
-                {/* Toggles / Switches de configuração */}
                 <div className="bg-slate-50 p-4 rounded-lg border border-slate-200 space-y-3">
-                  <div className="text-[11px] font-bold text-slate-700 uppercase tracking-wider">
-                    Configuração de Ajuste Automático
-                  </div>
+                  <div className="text-[11px] font-bold text-slate-700 uppercase tracking-wider">Configuração de Ajuste Automático</div>
 
-                  {/* Toggle: Zera estoque de produtos por Lote */}
-                  <label className="flex items-center justify-between cursor-pointer group">
+                  <label className="flex items-center justify-between cursor-pointer">
                     <div className="pr-3">
-                      <div className="text-xs font-semibold text-slate-800">
-                        Zera estoque de produtos por Lote
-                      </div>
+                      <div className="text-xs font-semibold text-slate-800">Zera estoque de produtos por Lote</div>
                       <div className="text-[11px] text-slate-500">
-                        Lotes com saldo positivo que não receberem contagem física serão zerados neste inventário.
+                        Lotes com saldo positivo que não receberem contagem física serão zerados ao finalizar.
                       </div>
                     </div>
                     <button
                       type="button"
                       disabled={formFinalizado === 1}
-                      onClick={() => setFormZeraPorLote((prev) => !prev)}
-                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      onClick={() => {
+                        setFormZeraPorLote((prev) => !prev);
+                        dirtyHeaderRef.current = true;
+                        scheduleIncrementalSave(300, 'auto_incremental');
+                      }}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
                         formZeraPorLote ? 'bg-teal-600' : 'bg-slate-300'
                       } ${formFinalizado === 1 ? 'opacity-50 cursor-not-allowed' : ''}`}
                     >
-                      <span
-                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                          formZeraPorLote ? 'translate-x-5' : 'translate-x-0'
-                        }`}
-                      />
+                      <span className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${formZeraPorLote ? 'translate-x-5' : 'translate-x-0'}`} />
                     </button>
                   </label>
 
                   <div className="border-t border-slate-200" />
 
-                  {/* Toggle: Zera estoque de produtos não listados */}
-                  <label className="flex items-center justify-between cursor-pointer group">
+                  <label className="flex items-center justify-between cursor-pointer">
                     <div className="pr-3">
-                      <div className="text-xs font-semibold text-slate-800">
-                        Zera estoque de produtos não listados
-                      </div>
+                      <div className="text-xs font-semibold text-slate-800">Zera estoque de produtos não listados</div>
                       <div className="text-[11px] text-slate-500">
-                        Produtos cadastrados que não forem incluídos na contagem terão o saldo total zerado via saída de ajuste.
+                        Produtos ativos do catálogo não contados terão saldo zerado via saída de ajuste.
                       </div>
                     </div>
                     <button
                       type="button"
                       disabled={formFinalizado === 1}
-                      onClick={() => setFormZeraNaoListados((prev) => !prev)}
-                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      onClick={() => {
+                        setFormZeraNaoListados((prev) => !prev);
+                        dirtyHeaderRef.current = true;
+                        scheduleIncrementalSave(300, 'auto_incremental');
+                      }}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
                         formZeraNaoListados ? 'bg-teal-600' : 'bg-slate-300'
                       } ${formFinalizado === 1 ? 'opacity-50 cursor-not-allowed' : ''}`}
                     >
-                      <span
-                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                          formZeraNaoListados ? 'translate-x-5' : 'translate-x-0'
-                        }`}
-                      />
+                      <span className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${formZeraNaoListados ? 'translate-x-5' : 'translate-x-0'}`} />
                     </button>
                   </label>
 
                   <div className="border-t border-slate-200" />
 
-                  {/* Toggle: Exibir medicamentos/insumos zerados e vencidos */}
-                  <label className="flex items-center justify-between cursor-pointer group">
+                  <label className="flex items-center justify-between cursor-pointer">
                     <div className="pr-3">
                       <div className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
                         <span>Exibir itens com estoque zerado e validade vencida</span>
@@ -1329,46 +2278,42 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                         </span>
                       </div>
                       <div className="text-[11px] text-slate-500">
-                        Medicamentos e insumos zerados e fora da validade (ao mesmo tempo) são ignorados do inventário por padrão. Ative se o almoxarife precisar recontá-los.
+                        Ative caso precise recontar lotes simultaneamente zerados e vencidos.
                       </div>
                     </div>
                     <button
                       type="button"
                       disabled={formFinalizado === 1}
                       onClick={() => handleToggleIncluirZeradosVencidos(!formIncluirZeradosVencidos)}
-                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
                         formIncluirZeradosVencidos ? 'bg-teal-600' : 'bg-slate-300'
                       } ${formFinalizado === 1 ? 'opacity-50 cursor-not-allowed' : ''}`}
                     >
-                      <span
-                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                          formIncluirZeradosVencidos ? 'translate-x-5' : 'translate-x-0'
-                        }`}
-                      />
+                      <span className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${formIncluirZeradosVencidos ? 'translate-x-5' : 'translate-x-0'}`} />
                     </button>
                   </label>
                 </div>
               </div>
 
-              {/* Observação (textarea amplo) */}
               <div>
-                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                  Observação / Notas de Auditoria
-                </label>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Observação / Notas de Auditoria</label>
                 <textarea
                   rows={3}
                   value={formObservacao}
-                  onChange={(e) => setFormObservacao(e.target.value)}
+                  onChange={(e) => {
+                    setFormObservacao(e.target.value);
+                    dirtyHeaderRef.current = true;
+                    scheduleIncrementalSave(800, 'auto_incremental');
+                  }}
                   disabled={formFinalizado === 1}
-                  placeholder="Informe detalhes sobre o fechamento do inventário, equipe de conferência física, motivos de divergência ampla, etc."
-                  className="w-full px-3 py-2 bg-[#f1f3f5] border border-slate-300 rounded text-xs text-slate-800 focus:bg-white focus:border-teal-500 shadow-inner"
+                  placeholder="Informe detalhes sobre o inventário, equipe de conferência, motivos de divergência..."
+                  className="w-full px-3 py-2 bg-[#f1f3f5] border border-slate-300 rounded text-xs text-slate-800 focus:bg-white focus:border-teal-500"
                 />
               </div>
 
-              {/* Atalho para ir para a grade de itens */}
               <div className="p-4 bg-teal-50/60 rounded-lg border border-teal-200 flex flex-col sm:flex-row items-center justify-between gap-3">
                 <div className="text-xs text-teal-800">
-                  <span className="font-bold">Pronto para a contagem:</span> Prossiga para a aba de Itens para lançar a apuração física diretamente nas células da grade.
+                  <span className="font-bold">Pronto para a contagem:</span> A contagem física representa a quantidade total existente (Ajuste = Física − Saldo de Referência). Itens não contados preservam o saldo atual ao finalizar.
                 </div>
                 <button
                   type="button"
@@ -1383,273 +2328,437 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
           )}
 
           {/* =================================================================
-              ABA 3: HISTÓRICO, MOVIMENTAÇÕES E AUDITORIA
-             ================================================================= */}
-          {activeTab === 'auditoria' && (
-            <div className="space-y-6">
-              <div className="p-5 bg-slate-50 rounded-xl border border-slate-200 space-y-4">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold text-slate-800 uppercase tracking-wide">
-                    Log de Auditoria, Rastreabilidade e Salvamento Automático
-                  </h3>
-                  <span className="px-2.5 py-1 bg-teal-100 text-teal-800 font-bold text-xs rounded-full">
-                    {saveStatus === 'salvo' ? '✓ Sincronizado e Salvo' : saveStatus === 'salvando' ? '🔄 Salvando alterações...' : saveStatus === 'pendente' ? '⏳ Alterações pendentes' : '⚠️ Erro ao salvar'}
-                  </span>
-                </div>
-
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  O módulo de inventário possui sistema de salvamento automático com debounce de 1.5s e backup local persistente. Todas as contagens, ajustes de lotes e fechamentos são auditados com identificador de operador, carimbo temporal em horário oficial e rastreabilidade por Centro de Custo.
-                </p>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
-                  <div className="p-4 bg-white rounded-xl border border-slate-200 shadow-2xs space-y-1">
-                    <span className="block text-[10px] font-bold text-slate-400 uppercase">Último Salvamento Automático</span>
-                    <span className="font-bold text-sm text-emerald-700 block">
-                      {lastSavedTime ? `Hoje às ${lastSavedTime}` : 'Sincronizado'}
-                    </span>
-                    <span className="text-[10px] text-slate-500">Backup ativo no LocalStorage</span>
-                  </div>
-
-                  <div className="p-4 bg-white rounded-xl border border-slate-200 shadow-2xs space-y-1">
-                    <span className="block text-[10px] font-bold text-slate-400 uppercase">Operador Responsável</span>
-                    <span className="font-bold text-sm text-slate-800 block">
-                      {currentUser?.nome || 'Operador'} (@{currentUser?.login || 'admin'})
-                    </span>
-                    <span className="text-[10px] text-slate-500">Perfil: {(currentUser?.perfil || 'almoxarife').toUpperCase()}</span>
-                  </div>
-
-                  <div className="p-4 bg-white rounded-xl border border-slate-200 shadow-2xs space-y-1">
-                    <span className="block text-[10px] font-bold text-slate-400 uppercase">Status do Inventário</span>
-                    <span className={`font-bold text-sm block ${formFinalizado === 1 ? 'text-emerald-700' : 'text-amber-700'}`}>
-                      {formFinalizado === 1 ? 'Concluído e Fechado' : 'Rascunho em Edição Ativa'}
-                    </span>
-                    <span className="text-[10px] text-slate-500">Total de itens: {formItens.length}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* =================================================================
-              ABA 2: GRADE DE ITENS E RECONTAGEM FÍSICA
+              ABA 2: GRADE DE ITENS & RECONTAGEM FÍSICA
              ================================================================= */}
           {activeTab === 'itens' && (
             <div className="space-y-4">
-              {/* Barra Superior da Grade: Busca, Filtro de Grupo, Filtro de Divergência e Botão Adicionar Manual */}
-              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 p-3 bg-slate-50 rounded-lg border border-slate-200">
-                <div className="flex flex-1 flex-wrap items-center gap-2">
-                  <div className="relative flex-1 min-w-[200px]">
+              {/* Barra Superior: Filtros Combináveis + Colunas + Botão Adição Manual */}
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+                  <div className="lg:col-span-2 relative">
                     <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-2.5" />
                     <input
                       type="text"
                       value={filtroItensBusca}
                       onChange={(e) => setFiltroItensBusca(e.target.value)}
-                      placeholder="Filtrar por código, produto ou lote..."
-                      className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-300 rounded text-xs text-slate-800 focus:border-teal-500 shadow-sm"
+                      placeholder="Buscar código, produto, subgrupo ou lote..."
+                      className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-300 rounded text-xs text-slate-800"
                     />
                   </div>
 
-                  {/* Filtro por Grupo de Produto */}
-                  <div className="w-52">
+                  <div>
                     <SearchableSelect
                       options={filtroItensGrupoOptions}
                       value={filtroItensGrupo}
-                      onChange={(val) => setFiltroItensGrupo(val ? String(val) : 'todos')}
-                      placeholder="Filtrar por grupo..."
+                      onChange={(val) => {
+                        setFiltroItensGrupo(val ? String(val) : 'todos');
+                        setFiltroItensSubgrupo('todos');
+                      }}
+                      placeholder="Grupo..."
                     />
                   </div>
 
-                  <div className="w-52">
+                  <div>
                     <SearchableSelect
-                      options={filtroItensDiferencaOptions}
-                      value={filtroItensDiferenca}
-                      onChange={(val) => setFiltroItensDiferenca((val as any) || 'todos')}
-                      placeholder="Filtrar por status..."
+                      options={filtroItensSubgrupoOptions}
+                      value={filtroItensSubgrupo}
+                      onChange={(val) => setFiltroItensSubgrupo(val ? String(val) : 'todos')}
+                      placeholder="Subgrupo..."
                     />
                   </div>
-                </div>
 
-                <div className="flex items-center gap-2">
-                  {formFinalizado === 0 && (
+                  <div>
+                    <input
+                      type="text"
+                      value={filtroItensLote}
+                      onChange={(e) => setFiltroItensLote(e.target.value)}
+                      placeholder="Filtrar Lote..."
+                      className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded text-xs text-slate-800 font-mono"
+                    />
+                  </div>
+
+                  {/* Multi-select de Status */}
+                  <div className="relative">
                     <button
                       type="button"
-                      onClick={() => setIsAddManualModalOpen(true)}
-                      className="bg-teal-600 hover:bg-teal-700 text-white font-medium px-3.5 py-1.5 rounded text-xs flex items-center gap-1.5 transition-all shadow cursor-pointer"
+                      onClick={() => setIsStatusDropdownOpen((o) => !o)}
+                      className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded text-xs text-left flex items-center justify-between hover:border-teal-500 cursor-pointer"
                     >
-                      <PlusCircle className="w-4 h-4" />
-                      <span>+ ADICIONAR PRODUTO / LOTE MANUALMENTE</span>
+                      <span className="truncate font-semibold text-slate-700">
+                        {filtroStatusMulti.length === 0
+                          ? 'Todos os Status'
+                          : `${filtroStatusMulti.length} status sel.`}
+                      </span>
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     </button>
-                  )}
+
+                    {isStatusDropdownOpen && (
+                      <div className="absolute right-0 z-30 mt-1 w-64 bg-white border border-slate-200 rounded-xl shadow-xl p-2 space-y-2">
+                        <div className="flex items-center justify-between border-b border-slate-100 pb-1.5 px-1 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setFiltroStatusMulti(STATUS_ITENS_OPCOES.map((o) => o.id))}
+                            className="font-bold text-teal-700 hover:underline cursor-pointer"
+                          >
+                            Selecionar todos
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setFiltroStatusMulti([])}
+                            className="font-bold text-slate-600 hover:underline cursor-pointer"
+                          >
+                            Limpar seleção
+                          </button>
+                          <button type="button" onClick={() => setIsStatusDropdownOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                            OK
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          {STATUS_ITENS_OPCOES.map((opt) => {
+                            const checked = filtroStatusMulti.includes(opt.id);
+                            return (
+                              <label
+                                key={opt.id}
+                                className={`flex items-center gap-2 px-2 py-1 rounded text-xs cursor-pointer ${checked ? 'bg-teal-50 font-semibold text-teal-900' : 'hover:bg-slate-50 text-slate-700'}`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setFiltroStatusMulti((prev) =>
+                                      prev.includes(opt.id) ? prev.filter((s) => s !== opt.id) : [...prev, opt.id]
+                                    )
+                                  }
+                                  className="rounded border-slate-300 text-teal-600"
+                                />
+                                <span>{opt.label}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Linha 2 da Barra de Filtros: Validade, Colunas e Ações */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-[11px] font-bold text-slate-500">Validade:</span>
+                    <input type="date" value={filtroItensValIni} onChange={(e) => setFiltroItensValIni(e.target.value)} className="px-2 py-1 bg-white border border-slate-300 rounded text-xs" />
+                    <span className="text-slate-400">até</span>
+                    <input type="date" value={filtroItensValFim} onChange={(e) => setFiltroItensValFim(e.target.value)} className="px-2 py-1 bg-white border border-slate-300 rounded text-xs" />
+
+                    {(filtroItensBusca || filtroItensGrupo !== 'todos' || filtroItensSubgrupo !== 'todos' || filtroItensLote || filtroItensValIni || filtroItensValFim || filtroStatusMulti.length > 0) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFiltroItensBusca('');
+                          setFiltroItensGrupo('todos');
+                          setFiltroItensSubgrupo('todos');
+                          setFiltroItensLote('');
+                          setFiltroItensValIni('');
+                          setFiltroItensValFim('');
+                          setFiltroStatusMulti([]);
+                        }}
+                        className="px-2.5 py-1 rounded bg-slate-200 hover:bg-slate-300 text-slate-700 text-[11px] font-semibold cursor-pointer flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3 h-3" /> Limpar Filtros
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsInvColunasOpen((v) => !v)}
+                      className="px-3 py-1.5 rounded bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Columns className="w-3.5 h-3.5" />
+                      <span>Colunas ({colunasInvAtivas.length})</span>
+                    </button>
+
+                    {formFinalizado === 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleConfirmarFiltradosComSaldoSistema}
+                          title="Marca os itens filtrados ainda não contados como conferidos com o saldo do sistema"
+                          className="px-3 py-1.5 rounded bg-blue-50 hover:bg-blue-100 border border-blue-300 text-blue-800 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Confirmar Saldo Filtrados</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setIsAddManualModalOpen(true)}
+                          className="bg-teal-600 hover:bg-teal-700 text-white font-medium px-3 py-1.5 rounded text-xs flex items-center gap-1.5 shadow cursor-pointer"
+                        >
+                          <PlusCircle className="w-4 h-4" />
+                          <span>+ PRODUTO / LOTE</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Painel de Colunas Customizáveis */}
+                {isInvColunasOpen && (
+                  <div className="p-3 bg-white rounded-lg border border-teal-200 space-y-2">
+                    <div className="flex items-center justify-between text-xs border-b border-slate-100 pb-1.5">
+                      <span className="font-bold text-slate-800 uppercase">Colunas na Grade, PDF, Impressão e XLSX</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInvColunasOrdem(INVENTARIO_PDF_COLUNAS_DEFAULT);
+                          setInvColunasVisiveis(new Set(INVENTARIO_PDF_COLUNAS_DEFAULT));
+                        }}
+                        className="text-[11px] font-semibold text-teal-700 hover:underline cursor-pointer"
+                      >
+                        Restaurar padrão
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-2">
+                      {invColunasOrdem.map((colId, idx) => {
+                        const def = INV_COLUNAS_CATALOGO.find((c) => c.id === colId);
+                        if (!def) return null;
+                        const checked = invColunasVisiveis.has(colId);
+                        return (
+                          <div key={colId} className={`flex items-center justify-between px-2 py-1 rounded border text-xs ${checked ? 'border-teal-300 bg-teal-50/40' : 'border-slate-200'}`}>
+                            <label className="flex items-center gap-1.5 cursor-pointer truncate">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  setInvColunasVisiveis((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(colId)) {
+                                      if (next.size <= 3) return prev;
+                                      next.delete(colId);
+                                    } else {
+                                      next.add(colId);
+                                    }
+                                    return next;
+                                  });
+                                }}
+                                className="rounded border-slate-300 text-teal-600"
+                              />
+                              <span className="truncate">{def.label}</span>
+                            </label>
+                            <div className="flex items-center gap-0.5 ml-1">
+                              <button type="button" onClick={() => moverColunaInv(colId, 'up')} disabled={idx === 0} className="p-0.5 text-slate-500 disabled:opacity-30"><ArrowUp className="w-3 h-3" /></button>
+                              <button type="button" onClick={() => moverColunaInv(colId, 'down')} disabled={idx === invColunasOrdem.length - 1} className="p-0.5 text-slate-500 disabled:opacity-30"><ArrowDown className="w-3 h-3" /></button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Paginação da Grade + Contagem Filtrada */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 px-1">
+                <div>
+                  Exibindo <strong>{paginatedFormItens.length}</strong> nesta página de <strong>{itensFiltrados.length}</strong> item(ns) filtrado(s) (Total geral: <strong>{formItens.length}</strong> — Exportações sempre incluem todos os {itensFiltrados.length} filtrados).
+                </div>
+                <div className="flex items-center gap-2">
+                  <span>Itens/página:</span>
+                  <select
+                    value={itensPageSize}
+                    onChange={(e) => setItensPageSize(Number(e.target.value))}
+                    className="px-2 py-1 border border-slate-300 rounded bg-white text-xs font-semibold"
+                  >
+                    <option value={50}>50</option>
+                    <option value={100}>100</option>
+                    <option value={250}>250</option>
+                    <option value={500}>500</option>
+                  </select>
+                  <button type="button" onClick={() => setItensPage((p) => Math.max(1, p - 1))} disabled={itensPage === 1} className="px-2 py-1 rounded border border-slate-300 bg-white disabled:opacity-40 cursor-pointer">Anterior</button>
+                  <span className="font-mono font-bold">Pág {itensPage}/{totalItensPages}</span>
+                  <button type="button" onClick={() => setItensPage((p) => Math.min(totalItensPages, p + 1))} disabled={itensPage === totalItensPages} className="px-2 py-1 rounded border border-slate-300 bg-white disabled:opacity-40 cursor-pointer">Próxima</button>
                 </div>
               </div>
 
-              {/* Cards de Métricas Resumo */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded flex items-center justify-between">
-                  <div>
-                    <div className="text-[10px] uppercase font-bold text-slate-500">Total de Itens</div>
-                    <div className="text-lg font-mono font-bold text-slate-800">{resumoItens.total}</div>
-                  </div>
-                  <Boxes className="w-5 h-5 text-slate-400" />
-                </div>
-
-                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded flex items-center justify-between">
-                  <div>
-                    <div className="text-[10px] uppercase font-bold text-emerald-700">Entradas de Ajuste (+)</div>
-                    <div className="text-lg font-mono font-bold text-emerald-800">{resumoItens.entradas}</div>
-                  </div>
-                  <TrendingUp className="w-5 h-5 text-emerald-600" />
-                </div>
-
-                <div className="p-3 bg-rose-50 border border-rose-200 rounded flex items-center justify-between">
-                  <div>
-                    <div className="text-[10px] uppercase font-bold text-rose-700">Saídas de Ajuste (-)</div>
-                    <div className="text-lg font-mono font-bold text-rose-800">{resumoItens.saidas}</div>
-                  </div>
-                  <TrendingDown className="w-5 h-5 text-rose-600" />
-                </div>
-
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded flex items-center justify-between">
-                  <div>
-                    <div className="text-[10px] uppercase font-bold text-slate-500">Em Conformidade (0)</div>
-                    <div className="text-lg font-mono font-bold text-slate-800">{resumoItens.iguais}</div>
-                  </div>
-                  <Equal className="w-5 h-5 text-slate-400" />
-                </div>
-              </div>
-
-              {/* Tabela de Itens e Recontagem Física */}
+              {/* Tabela de Itens */}
               <div className="border border-slate-200 rounded-lg overflow-hidden bg-white shadow-sm">
-                <div className="overflow-x-auto max-h-[500px]">
+                <div className="overflow-x-auto max-h-[540px]">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-slate-100 text-slate-700 font-bold uppercase tracking-wider border-b border-slate-200 sticky top-0 z-10">
                       <tr>
-                        <th className="py-2.5 px-3">Código Interno</th>
-                        <th className="py-2.5 px-3">Descrição do Produto</th>
-                        <th className="py-2.5 px-3">Lote</th>
-                        <th className="py-2.5 px-3">Validade</th>
-                        <th className="py-2.5 px-3 text-center">Unidade</th>
-                        <th className="py-2.5 px-3 text-right">Estoque Sistema (Atual)</th>
-                        <th className="py-2.5 px-3 text-right w-44">Contagem Física (Digitada)</th>
-                        <th className="py-2.5 px-3 text-right">Diferença (Ajuste)</th>
-                        {formFinalizado === 0 && <th className="py-2.5 px-3 text-center w-12">Ações</th>}
+                        {colunasInvAtivas.map((colId) => {
+                          const def = INV_COLUNAS_CATALOGO.find((c) => c.id === colId);
+                          const isRight = colId === 'qtd_sistema' || colId === 'qtd_fisica' || colId === 'diferenca';
+                          const isCenter = colId === 'unidade' || colId === 'situacao_contagem';
+                          return (
+                            <th key={colId} className={`py-2.5 px-3 ${isRight ? 'text-right' : isCenter ? 'text-center' : ''}`}>
+                              {def?.label || colId}
+                            </th>
+                          );
+                        })}
+                        {formFinalizado === 0 && <th className="py-2.5 px-3 text-center w-20">Ações</th>}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200">
-                      {itensFiltrados.length > 0 ? (
-                        itensFiltrados.map((it, idx) => {
-                          const diferenca = it.quantidade_fisica - it.quantidade_sistema;
-                          const itemKey = getItemKey(it);
-                          const rawVal = rawContagens[itemKey] !== undefined ? rawContagens[itemKey] : String(it.quantidade_fisica);
+                      {paginatedFormItens.length > 0 ? (
+                        paginatedFormItens.map((it, idx) => {
+                          const diferenca = round4(Number(it.quantidade_fisica || 0) - Number(it.quantidade_sistema || 0));
+                          const itemKey = getCanonicalItemKey(it);
+                          const contadoState = isItemCounted(it);
+                          const rawVal =
+                            rawContagens[itemKey] !== undefined
+                              ? rawContagens[itemKey]
+                              : contadoState === false
+                              ? ''
+                              : String(it.quantidade_fisica);
 
                           return (
                             <tr
                               key={`${itemKey}-${idx}`}
-                              className="odd:bg-white even:bg-slate-50/70 hover:bg-teal-50/40 transition-colors"
+                              className={`transition-colors ${
+                                contadoState === false
+                                  ? 'bg-slate-50/40 hover:bg-amber-50/30'
+                                  : Number(it.quantidade_fisica || 0) === 0
+                                  ? 'bg-amber-50/40 hover:bg-amber-50/60'
+                                  : 'odd:bg-white even:bg-slate-50/70 hover:bg-teal-50/40'
+                              }`}
                             >
-                              {/* Código Interno */}
-                              <td className="py-2 px-3 font-mono font-semibold text-slate-700">
-                                {it.produto_codigo}
-                              </td>
-
-                              {/* Descrição do Produto Completa sem cortar */}
-                              <td className="py-2 px-3 font-medium text-slate-800 max-w-sm">
-                                <div className="font-semibold text-slate-900 break-words whitespace-normal leading-snug">
-                                  {it.produto_nome}
-                                </div>
-                                {it.grupo_nome && (
-                                  <div className="text-[10px] text-teal-800 font-medium truncate mt-0.5">
-                                    {it.grupo_nome}
-                                  </div>
-                                )}
-                              </td>
-
-                              {/* Lote */}
-                              <td className="py-2 px-3 font-mono text-slate-600">
-                                {it.numero_lote || '-'}
-                              </td>
-
-                              {/* Validade */}
-                              <td className="py-2 px-3 text-slate-600">
-                                {it.data_validade
-                                  ? `${it.data_validade.slice(8, 10)}/${it.data_validade.slice(5, 7)}/${it.data_validade.slice(0, 4)}`
-                                  : '-'}
-                              </td>
-
-                              {/* Unidade */}
-                              <td className="py-2 px-3 text-center font-bold text-slate-500">
-                                {it.unidade_medida}
-                              </td>
-
-                              {/* Estoque Sistema (Atual) */}
-                              <td className="py-2 px-3 text-right font-mono text-slate-700 font-medium">
-                                {it.quantidade_sistema.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                              </td>
-
-                              {/* Contagem Física (Digitada) */}
-                              <td className="py-2 px-3 text-right">
-                                {formFinalizado === 1 ? (
-                                  <span className="font-mono font-bold text-slate-800">
-                                    {it.quantidade_fisica.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                                  </span>
-                                ) : (
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    value={rawVal}
-                                    onFocus={(e) => {
-                                      if (e.target.value === '0' || e.target.value === '0,00' || e.target.value === '0.00') {
-                                        e.target.select();
-                                      }
-                                    }}
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'ArrowUp') {
-                                        e.preventDefault();
-                                        const cur = parseFloat(String(it.quantidade_fisica || 0)) + 1;
-                                        handleUpdateContagemFisica(itemKey, String(cur));
-                                      } else if (e.key === 'ArrowDown') {
-                                        e.preventDefault();
-                                        const cur = Math.max(0, parseFloat(String(it.quantidade_fisica || 0)) - 1);
-                                        handleUpdateContagemFisica(itemKey, String(cur));
-                                      }
-                                    }}
-                                    onChange={(e) => handleUpdateContagemFisica(itemKey, e.target.value)}
-                                    className="w-full text-right px-2.5 py-1 font-mono font-bold text-slate-800 bg-white border border-teal-500 rounded focus:ring-2 focus:ring-teal-400 focus:outline-none shadow-sm"
-                                  />
-                                )}
-                              </td>
-
-                              {/* Diferença (Ajuste) - Sem necessidade de justificativa */}
-                              <td className="py-2 px-3 text-right font-mono">
-                                {diferenca > 0 ? (
-                                  <span className="inline-flex items-center gap-1 font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 text-xs">
-                                    <TrendingUp className="w-3 h-3 text-emerald-600" />
-                                    <span>+{diferenca.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}</span>
-                                  </span>
-                                ) : diferenca < 0 ? (
-                                  <span className="inline-flex items-center gap-1 font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200 text-xs">
-                                    <TrendingDown className="w-3 h-3 text-rose-600" />
-                                    <span>{diferenca.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}</span>
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center gap-1 text-slate-500 bg-slate-100 px-2 py-0.5 rounded border border-slate-200 text-xs">
-                                    <Equal className="w-3 h-3 text-slate-400" />
-                                    <span>0,00</span>
-                                  </span>
-                                )}
-                              </td>
-
-                              {/* Ação de Remoção para Item Manual */}
+                              {colunasInvAtivas.map((colId) => {
+                                switch (colId) {
+                                  case 'codigo':
+                                    return <td key={colId} className="py-2 px-3 font-mono font-semibold text-slate-700 whitespace-nowrap">{it.produto_codigo}</td>;
+                                  case 'produto':
+                                    return (
+                                      <td key={colId} className="py-2 px-3 font-medium text-slate-800 max-w-sm">
+                                        <div className="font-semibold text-slate-900 break-words whitespace-normal leading-snug">{it.produto_nome}</div>
+                                      </td>
+                                    );
+                                  case 'grupo':
+                                    return <td key={colId} className="py-2 px-3 text-slate-600">{it.grupo_nome || '—'}</td>;
+                                  case 'subgrupo':
+                                    return <td key={colId} className="py-2 px-3 text-slate-600">{(it as any).subgrupo_nome || '—'}</td>;
+                                  case 'lote':
+                                    return <td key={colId} className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap">{it.numero_lote || 'S/ LOTE'}</td>;
+                                  case 'validade':
+                                    return (
+                                      <td key={colId} className="py-2 px-3 text-slate-600 whitespace-nowrap font-mono">
+                                        {it.data_validade ? `${it.data_validade.slice(8, 10)}/${it.data_validade.slice(5, 7)}/${it.data_validade.slice(0, 4)}` : '—'}
+                                      </td>
+                                    );
+                                  case 'unidade':
+                                    return <td key={colId} className="py-2 px-3 text-center font-bold text-slate-500">{it.unidade_medida}</td>;
+                                  case 'qtd_sistema':
+                                    return (
+                                      <td key={colId} className="py-2 px-3 text-right font-mono text-slate-700 font-medium">
+                                        {Number(it.quantidade_sistema || 0).toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 4 })}
+                                      </td>
+                                    );
+                                  case 'qtd_fisica':
+                                    return (
+                                      <td key={colId} className="py-2 px-3 text-right w-40">
+                                        {formFinalizado === 1 ? (
+                                          <span className="font-mono font-bold text-slate-800">
+                                            {contadoState === false ? 'Não contado' : Number(it.quantidade_fisica || 0).toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 4 })}
+                                          </span>
+                                        ) : (
+                                          <input
+                                            type="text"
+                                            inputMode="decimal"
+                                            value={rawVal}
+                                            placeholder={`Ref: ${it.quantidade_sistema}`}
+                                            onBlur={() => {
+                                              if (dirtyItemsMapRef.current.has(itemKey)) {
+                                                flushPendingChanges('blur');
+                                              }
+                                            }}
+                                            onChange={(e) => handleUpdateContagemFisica(it, e.target.value)}
+                                            className={`w-full text-right px-2.5 py-1 font-mono font-bold rounded focus:outline-none focus:ring-2 ${
+                                              contadoState === false
+                                                ? 'bg-slate-50 text-slate-500 border border-slate-300 focus:border-teal-500 focus:bg-white'
+                                                : 'bg-white text-slate-900 border border-teal-500 focus:ring-teal-400 shadow-2xs'
+                                            }`}
+                                          />
+                                        )}
+                                      </td>
+                                    );
+                                  case 'diferenca':
+                                    return (
+                                      <td key={colId} className="py-2 px-3 text-right font-mono">
+                                        {contadoState === false ? (
+                                          <span className="text-slate-400 text-[11px]">Preservado</span>
+                                        ) : diferenca > 0 ? (
+                                          <span className="inline-flex items-center gap-1 font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 text-xs">
+                                            <TrendingUp className="w-3 h-3 text-emerald-600" />
+                                            <span>+{diferenca.toLocaleString('pt-BR', { maximumFractionDigits: 4 })}</span>
+                                          </span>
+                                        ) : diferenca < 0 ? (
+                                          <span className="inline-flex items-center gap-1 font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200 text-xs">
+                                            <TrendingDown className="w-3 h-3 text-rose-600" />
+                                            <span>{diferenca.toLocaleString('pt-BR', { maximumFractionDigits: 4 })}</span>
+                                          </span>
+                                        ) : (
+                                          <span className="inline-flex items-center gap-1 text-slate-600 bg-slate-100 px-2 py-0.5 rounded border border-slate-200 text-xs">
+                                            <Equal className="w-3 h-3 text-slate-400" />
+                                            <span>0</span>
+                                          </span>
+                                        )}
+                                      </td>
+                                    );
+                                  case 'situacao_contagem':
+                                    return (
+                                      <td key={colId} className="py-2 px-3 text-center">
+                                        {contadoState === false ? (
+                                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-500 border border-slate-200 whitespace-nowrap">
+                                            Não contado
+                                          </span>
+                                        ) : contadoState === null ? (
+                                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap">
+                                            Não comprovada
+                                          </span>
+                                        ) : Number(it.quantidade_fisica || 0) === 0 ? (
+                                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 whitespace-nowrap">
+                                            Contado Zero
+                                          </span>
+                                        ) : Math.abs(diferenca) < 1e-6 ? (
+                                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-800 border border-blue-200 whitespace-nowrap">
+                                            Conforme
+                                          </span>
+                                        ) : diferenca > 0 ? (
+                                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap">
+                                            Divergência (+)
+                                          </span>
+                                        ) : (
+                                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-50 text-rose-800 border border-rose-200 whitespace-nowrap">
+                                            Divergência (-)
+                                          </span>
+                                        )}
+                                      </td>
+                                    );
+                                  default:
+                                    return <td key={colId} className="py-2 px-3">—</td>;
+                                }
+                              })}
                               {formFinalizado === 0 && (
-                                <td className="py-2 px-3 text-center">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRemoverItem(itemKey)}
-                                    title="Remover item da contagem"
-                                    className="p-1 text-slate-400 hover:text-rose-600 transition-colors"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
+                                <td className="py-2 px-3 text-center whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleConfirmarSaldoItem(it)}
+                                      title="Confirmar saldo atual do sistema como contagem física"
+                                      className="p-1 rounded text-teal-700 hover:bg-teal-100 transition-colors cursor-pointer"
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoverItem(it)}
+                                      title="Remover item da contagem"
+                                      className="p-1 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
                                 </td>
                               )}
                             </tr>
@@ -1657,8 +2766,8 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                         })
                       ) : (
                         <tr>
-                          <td colSpan={formFinalizado === 0 ? 9 : 8} className="text-center py-10 text-slate-400">
-                            Nenhum item na grade para o filtro aplicado.
+                          <td colSpan={colunasInvAtivas.length + (formFinalizado === 0 ? 1 : 0)} className="text-center py-10 text-slate-400">
+                            Nenhum item na grade para os filtros selecionados.
                           </td>
                         </tr>
                       )}
@@ -1670,84 +2779,342 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
           )}
 
           {/* =================================================================
-              RODAPÉ DE AÇÕES DA TELA DE CADASTRO
+              ABA 3: HISTÓRICO REAL, MOVIMENTAÇÕES E CONCILIAÇÃO CONSULTIVA
              ================================================================= */}
-          <div className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
-            {/* Lado Esquerdo: VOLTAR (botão teal com seta para a esquerda) */}
+          {activeTab === 'auditoria' && (
+            <div className="space-y-6">
+              {!editingInvId ? (
+                <div className="p-6 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 flex items-center gap-3">
+                  <Clock className="w-5 h-5 text-slate-400 shrink-0" />
+                  <span>
+                    Salve este inventário como rascunho ou informe o Centro de Custo e altere um item para habilitar a auditoria persistida no servidor.
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-800 uppercase tracking-wide">
+                        Auditoria Real, Histórico de Salvamentos & Movimentações Kardex
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Consulta direta ao banco operacional e registros complementares de sincronização
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => carregarAuditoriaEConciliacao(editingInvId)}
+                      disabled={loadingAuditoria}
+                      className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1.5 border border-slate-300 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${loadingAuditoria ? 'animate-spin' : ''}`} />
+                      <span>Atualizar Auditoria</span>
+                    </button>
+                  </div>
+
+                  {/* Limitações estruturais transparentes */}
+                  {auditoriaData?.limitacoes_auditoria && auditoriaData.limitacoes_auditoria.length > 0 && (
+                    <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-1 text-xs text-amber-900">
+                      <div className="font-bold uppercase text-[11px] flex items-center gap-1.5">
+                        <ShieldAlert className="w-4 h-4 text-amber-600" /> Limitações de Rastreabilidade Histórica (Schema Preservado)
+                      </div>
+                      <ul className="list-disc list-inside space-y-0.5 text-[11px]">
+                        {auditoriaData.limitacoes_auditoria.map((lim: string, idx: number) => (
+                          <li key={idx}>{lim}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* Cards de Auditoria Real */}
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+                    <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200">
+                      <span className="block text-[10px] font-bold text-slate-400 uppercase">Criador do Inventário</span>
+                      <span className="font-bold text-slate-800 block mt-1">
+                        {auditoriaData?.inventario?.usuario_criador_nome || 'Não comprovada'}
+                      </span>
+                      <span className="text-[10px] text-slate-500">
+                        Abertura: {auditoriaData?.inventario?.criado_em || `${formData} ${formHora}`}
+                      </span>
+                    </div>
+                    <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200">
+                      <span className="block text-[10px] font-bold text-slate-400 uppercase">Documento Kardex</span>
+                      <span className="font-mono font-bold text-teal-800 block mt-1">
+                        {auditoriaData?.documento_referencia || `Inventário Nº ${formCodigo}`}
+                      </span>
+                      <span className="text-[10px] text-slate-500">
+                        Ajustes gerados: {auditoriaData?.movimentacoes_inventario?.length ?? 0}
+                      </span>
+                    </div>
+                    <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200">
+                      <span className="block text-[10px] font-bold text-slate-400 uppercase">Rastreio de Contagens</span>
+                      <span className="font-bold text-slate-800 block mt-1">
+                        {auditoriaData?.rastreio_contagem_disponivel ? 'Ativo (Etapa 2)' : 'Não comprovada (Legado)'}
+                      </span>
+                      <span className="text-[10px] text-slate-500">
+                        {auditoriaData?.rastreio_contagem_disponivel
+                          ? `${auditoriaData?.total_itens_rastreados_contados ?? 0} item(ns) rastreados`
+                          : 'Registro criado sem rastreio granular'}
+                      </span>
+                    </div>
+                    <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200">
+                      <span className="block text-[10px] font-bold text-slate-400 uppercase">Movimentações Concorrentes</span>
+                      <span className={`font-bold block mt-1 ${(auditoriaData?.movimentacoes_concorrentes?.length || 0) > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                        {auditoriaData?.movimentacoes_concorrentes?.length ?? 0} ocorrência(s)
+                      </span>
+                      <span className="text-[10px] text-slate-500">Após abertura deste inventário</span>
+                    </div>
+                  </div>
+
+                  {/* Histórico Real de Salvamentos */}
+                  <div className="border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 text-xs font-bold text-slate-800 uppercase">
+                      Histórico Real de Sincronizações e Salvamentos
+                    </div>
+                    <div className="overflow-x-auto max-h-52">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-50 text-slate-600 text-[11px] uppercase border-b border-slate-200">
+                          <tr>
+                            <th className="py-2 px-3">Seq</th>
+                            <th className="py-2 px-3">Data / Hora</th>
+                            <th className="py-2 px-3">Operador</th>
+                            <th className="py-2 px-3">Origem</th>
+                            <th className="py-2 px-3 text-right">Itens Alterados</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {auditoriaData?.historico_salvamentos?.length > 0 ? (
+                            [...auditoriaData.historico_salvamentos].reverse().map((h: any, idx: number) => (
+                              <tr key={idx}>
+                                <td className="py-1.5 px-3 font-mono font-bold">#{h.seq}</td>
+                                <td className="py-1.5 px-3 font-mono">{new Date(h.saved_at).toLocaleString('pt-BR')}</td>
+                                <td className="py-1.5 px-3">{h.usuario_nome || 'Operador'}</td>
+                                <td className="py-1.5 px-3 uppercase text-[10px] font-bold text-teal-800">{h.source}</td>
+                                <td className="py-1.5 px-3 text-right font-mono">{h.updated_count ?? 0}</td>
+                              </tr>
+                            ))
+                          ) : (
+                            <tr>
+                              <td colSpan={5} className="py-4 text-center text-slate-400 italic">
+                                Sem histórico complementar registrado (inventário legado ou ainda sem sincronização incremental).
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  {/* Movimentações de Ajuste Geradas no Kardex */}
+                  <div className="border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 text-xs font-bold text-slate-800 uppercase">
+                      Movimentações de Ajuste Vinculadas no Kardex ({auditoriaData?.movimentacoes_inventario?.length ?? 0})
+                    </div>
+                    <div className="overflow-x-auto max-h-64">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-50 text-slate-600 text-[11px] uppercase border-b border-slate-200">
+                          <tr>
+                            <th className="py-2 px-3">Data/Hora</th>
+                            <th className="py-2 px-3">Produto</th>
+                            <th className="py-2 px-3">Lote</th>
+                            <th className="py-2 px-3">Operação</th>
+                            <th className="py-2 px-3 text-right">Qtd</th>
+                            <th className="py-2 px-3">Operador</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {auditoriaData?.movimentacoes_inventario?.length > 0 ? (
+                            auditoriaData.movimentacoes_inventario.map((m: any) => (
+                              <tr key={m.id}>
+                                <td className="py-1.5 px-3 font-mono whitespace-nowrap">{m.data_movimentacao}</td>
+                                <td className="py-1.5 px-3">{m.produto_codigo} — {m.produto_nome}</td>
+                                <td className="py-1.5 px-3 font-mono">{m.numero_lote || 'S/ LOTE'}</td>
+                                <td className="py-1.5 px-3 font-semibold">{m.motivo_diverso || m.tipo}</td>
+                                <td className={`py-1.5 px-3 text-right font-mono font-bold ${m.tipo === 'entrada' ? 'text-emerald-700' : 'text-rose-700'}`}>
+                                  {m.tipo === 'entrada' ? `+${m.quantidade}` : `-${m.quantidade}`}
+                                </td>
+                                <td className="py-1.5 px-3">{m.operador_nome || 'Sistema'}</td>
+                              </tr>
+                            ))
+                          ) : (
+                            <tr>
+                              <td colSpan={6} className="py-4 text-center text-slate-400 italic">
+                                Nenhuma movimentação de ajuste registrada no Kardex para este inventário.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  {/* CONCILIAÇÃO CONSULTIVA SOMENTE LEITURA */}
+                  {conciliacaoData && (
+                    <div className="border border-teal-200 rounded-xl overflow-hidden bg-teal-50/20 p-4 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <h4 className="text-xs font-bold uppercase text-teal-900">
+                            Conciliação Consultiva Somente Leitura (Inventário × Kardex × Saldo Atual)
+                          </h4>
+                          <p className="text-[11px] text-slate-600">
+                            Diagnóstico não destrutivo — não altera nenhum registro nem reprocessa saldos.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={filtroConciliacaoStatus}
+                            onChange={(e) => setFiltroConciliacaoStatus(e.target.value)}
+                            className="px-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs"
+                          >
+                            <option value="TODOS">Todos os Status ({conciliacaoData.resumo?.total ?? 0})</option>
+                            <option value="CONFORMIDADE_SEM_AJUSTE">Conformidade ({conciliacaoData.resumo?.CONFORMIDADE_SEM_AJUSTE ?? 0})</option>
+                            <option value="AJUSTE_POS_REALIZADO">Ajuste (+) Realizado ({conciliacaoData.resumo?.AJUSTE_POS_REALIZADO ?? 0})</option>
+                            <option value="AJUSTE_NEG_REALIZADO">Ajuste (-) Realizado ({conciliacaoData.resumo?.AJUSTE_NEG_REALIZADO ?? 0})</option>
+                            <option value="NAO_CONTADO_SEM_MOVIMENTO">Não Contado s/ Mov. ({conciliacaoData.resumo?.NAO_CONTADO_SEM_MOVIMENTO ?? 0})</option>
+                            <option value="AJUSTE_NAO_LOCALIZADO">Ajuste Não Localizado ({conciliacaoData.resumo?.AJUSTE_NAO_LOCALIZADO ?? 0})</option>
+                            <option value="POSSIVEL_DUPLICIDADE">Possível Duplicidade ({conciliacaoData.resumo?.POSSIVEL_DUPLICIDADE ?? 0})</option>
+                            <option value="DIVERGENCIA_QUANTIDADE_CONFERENCIA">Divergência Conferência ({conciliacaoData.resumo?.DIVERGENCIA_QUANTIDADE_CONFERENCIA ?? 0})</option>
+                          </select>
+                          <input
+                            type="text"
+                            value={filtroConciliacaoBusca}
+                            onChange={(e) => setFiltroConciliacaoBusca(e.target.value)}
+                            placeholder="Buscar na conciliação..."
+                            className="px-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="overflow-x-auto bg-white rounded-lg border border-slate-200 max-h-80">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-slate-100 text-slate-700 text-[10px] font-bold uppercase border-b border-slate-200 sticky top-0">
+                            <tr>
+                              <th className="py-2 px-2.5">Produto</th>
+                              <th className="py-2 px-2.5">Lote</th>
+                              <th className="py-2 px-2.5 text-right">Qtd Sis.</th>
+                              <th className="py-2 px-2.5 text-right">Qtd Fís.</th>
+                              <th className="py-2 px-2.5 text-right">Dif. Inv.</th>
+                              <th className="py-2 px-2.5 text-right">Kardex Líq.</th>
+                              <th className="py-2 px-2.5 text-right">Saldo Atual</th>
+                              <th className="py-2 px-2.5">Status Conciliação</th>
+                              <th className="py-2 px-2.5">Detalhe</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {conciliacaoLinhasFiltradas.slice(0, 300).map((row: any, rIdx: number) => (
+                              <tr key={rIdx} className="hover:bg-slate-50">
+                                <td className="py-1.5 px-2.5 font-medium">{row.produto_codigo} — {row.produto_nome}</td>
+                                <td className="py-1.5 px-2.5 font-mono">{row.numero_lote}</td>
+                                <td className="py-1.5 px-2.5 text-right font-mono">{row.quantidade_sistema ?? '—'}</td>
+                                <td className="py-1.5 px-2.5 text-right font-mono">{row.quantidade_fisica ?? '—'}</td>
+                                <td className="py-1.5 px-2.5 text-right font-mono font-bold">{row.diferenca}</td>
+                                <td className="py-1.5 px-2.5 text-right font-mono">{row.kardex_liquido}</td>
+                                <td className="py-1.5 px-2.5 text-right font-mono">{row.saldo_atual_sistema ?? '—'}</td>
+                                <td className="py-1.5 px-2.5">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold whitespace-nowrap ${
+                                      row.status_conciliacao === 'POSSIVEL_DUPLICIDADE' || row.status_conciliacao === 'AJUSTE_NAO_LOCALIZADO'
+                                        ? 'bg-rose-100 text-rose-800'
+                                        : row.status_conciliacao === 'DIVERGENCIA_QUANTIDADE_CONFERENCIA'
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-teal-50 text-teal-800'
+                                    }`}
+                                  >
+                                    {row.status_conciliacao}
+                                  </span>
+                                </td>
+                                <td className="py-1.5 px-2.5 text-[11px] text-slate-600">{row.detalhe}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* =================================================================
+              RODAPÉ DE AÇÕES (EXPORTAÇÕES COMPLETAS + SALVAR + FECHAR)
+             ================================================================= */}
+          <div className="pt-4 border-t border-slate-200 flex flex-col lg:flex-row items-center justify-between gap-3">
             <button
               type="button"
-              onClick={() => setViewMode('consulta')}
-              className="bg-teal-600 hover:bg-teal-700 active:bg-teal-800 text-white font-medium px-5 py-2.5 rounded text-xs flex items-center gap-2 transition-all shadow uppercase tracking-wider cursor-pointer w-full sm:w-auto justify-center"
+              onClick={handleTentarVoltar}
+              className="bg-teal-600 hover:bg-teal-700 text-white font-medium px-5 py-2.5 rounded text-xs flex items-center gap-2 transition-all shadow uppercase tracking-wider cursor-pointer w-full lg:w-auto justify-center"
             >
               <ArrowLeft className="w-4 h-4" />
               <span>VOLTAR</span>
             </button>
 
-            {/* Lado Direito: GERAR PDF, LIMPAR, SALVAR, SALVAR E FECHAR */}
-            <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto justify-end">
+            <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto justify-end">
               <button
                 type="button"
-                onClick={async () => {
-                  try {
-                    await generateInventarioRelatorioPDF({
-                      inventario: {
-                        codigo: formCodigo,
-                        data: formData,
-                        hora: formHora,
-                        centro_custo_id: formCentroCustoId,
-                        centro_custo_nome: centrosCusto.find(cc => cc.id === Number(formCentroCustoId))?.nome,
-                        centro_custo_codigo: centrosCusto.find(cc => cc.id === Number(formCentroCustoId))?.codigo,
-                        observacao: formObservacao,
-                        finalizado: formFinalizado,
-                        usuario_nome: currentUser?.nome,
-                      },
-                      itens: formItens,
-                      currentUser,
-                      activeUnidade,
-                      mode: 'download',
-                    });
-                    toast.success('PDF Gerado', 'Relatório oficial do inventário baixado com sucesso.');
-                  } catch (err: any) {
-                    toast.error('Erro', 'Falha ao gerar relatório em PDF.');
-                  }
-                }}
-                className="bg-rose-600 hover:bg-rose-700 text-white font-medium px-4 py-2.5 rounded text-xs flex items-center gap-1.5 transition-all shadow uppercase tracking-wider cursor-pointer"
+                onClick={() => handleExportarPlanilhaInventario('csv')}
+                className="bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-semibold px-3 py-2.5 rounded text-xs flex items-center gap-1.5 cursor-pointer"
+                title={`Exportar todos os ${itensFiltrados.length} itens filtrados para CSV`}
+              >
+                <FileText className="w-4 h-4" />
+                <span>CSV ({itensFiltrados.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleExportarPlanilhaInventario('xlsx')}
+                className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-semibold px-3 py-2.5 rounded text-xs flex items-center gap-1.5 cursor-pointer"
+                title={`Exportar todos os ${itensFiltrados.length} itens filtrados para Excel`}
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                <span>XLSX ({itensFiltrados.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleGerarPdfInventario('download')}
+                className="bg-rose-600 hover:bg-rose-700 text-white font-medium px-3.5 py-2.5 rounded text-xs flex items-center gap-1.5 shadow uppercase tracking-wider cursor-pointer"
               >
                 <FileText className="w-4 h-4" />
                 <span>GERAR PDF</span>
               </button>
 
+              <button
+                type="button"
+                onClick={() => handleGerarPdfInventario('print')}
+                className="bg-[#00237D] hover:bg-[#001858] text-white font-medium px-3.5 py-2.5 rounded text-xs flex items-center gap-1.5 shadow uppercase tracking-wider cursor-pointer"
+              >
+                <Printer className="w-4 h-4" />
+                <span>IMPRIMIR PDF</span>
+              </button>
+
               {formFinalizado === 0 && (
                 <>
-                  {/* Botão LIMPAR (azul/ciano com ícone de vassoura/limpeza) */}
                   <button
                     type="button"
                     onClick={handleLimparContagens}
                     disabled={isSaving}
-                    title="Restaura as contagens digitadas para os valores do sistema"
-                    className="bg-cyan-600 hover:bg-cyan-700 active:bg-cyan-800 text-white font-medium px-4 py-2.5 rounded text-xs flex items-center gap-1.5 transition-all shadow uppercase tracking-wider cursor-pointer disabled:opacity-50"
+                    className="bg-cyan-600 hover:bg-cyan-700 text-white font-medium px-3.5 py-2.5 rounded text-xs flex items-center gap-1.5 shadow uppercase tracking-wider cursor-pointer disabled:opacity-50"
                   >
                     <Brush className="w-4 h-4" />
                     <span>LIMPAR</span>
                   </button>
 
-                  {/* Botão SALVAR (verde para salvar rascunho sem fechar o inventário) */}
                   <button
                     type="button"
-                    onClick={() => handleSalvarInventario(false)}
+                    onClick={handleSalvarManual}
                     disabled={isSaving}
-                    className="bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-medium px-5 py-2.5 rounded text-xs flex items-center gap-1.5 transition-all shadow uppercase tracking-wider cursor-pointer disabled:opacity-50"
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white font-medium px-4 py-2.5 rounded text-xs flex items-center gap-1.5 shadow uppercase tracking-wider cursor-pointer disabled:opacity-50"
                   >
                     <Save className="w-4 h-4" />
                     <span>{isSaving ? 'SALVANDO...' : 'SALVAR'}</span>
                   </button>
 
-                  {/* Botão SALVAR E FECHAR (verde escuro para concluir o inventário e aplicar os ajustes no estoque) */}
                   <button
                     type="button"
-                    onClick={() => setIsConfirmFecharModalOpen(true)}
+                    onClick={handleAbrirConfirmacaoFechamento}
                     disabled={isSaving}
-                    className="bg-emerald-900 hover:bg-emerald-950 active:bg-black text-white font-bold px-5 py-2.5 rounded text-xs flex items-center gap-1.5 transition-all shadow-md uppercase tracking-wider cursor-pointer disabled:opacity-50"
+                    className="bg-emerald-900 hover:bg-emerald-950 text-white font-bold px-4 py-2.5 rounded text-xs flex items-center gap-1.5 shadow-md uppercase tracking-wider cursor-pointer disabled:opacity-50"
                   >
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                     <span>SALVAR E FECHAR</span>
@@ -1759,11 +3126,9 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         </div>
       </div>
 
-      {/* =====================================================================
-          MODAL: ADICIONAR PRODUTO / LOTE MANUALMENTE À CONTAGEM
-         ===================================================================== */}
+      {/* MODAL: ADICIONAR PRODUTO / LOTE MANUALMENTE */}
       {isAddManualModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-200">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
           <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden space-y-4 p-6">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <div className="flex items-center gap-2">
@@ -1772,20 +3137,12 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                   Adicionar Produto / Lote Manualmente
                 </h3>
               </div>
-              <button
-                type="button"
-                onClick={() => setIsAddManualModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600 p-1 rounded"
-              >
-                ✕
-              </button>
+              <button type="button" onClick={() => setIsAddManualModalOpen(false)} className="text-slate-400 hover:text-slate-600 p-1 rounded">✕</button>
             </div>
 
             <div className="space-y-4 text-xs">
               <div>
-                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                  Produto do Catálogo *
-                </label>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Produto do Catálogo *</label>
                 <SearchableSelect
                   options={manualProdutoOptions}
                   value={manualProdutoId}
@@ -1796,114 +3153,88 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                    Número do Lote
-                  </label>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Número do Lote</label>
                   <input
                     type="text"
                     value={manualNumeroLote}
                     onChange={(e) => setManualNumeroLote(e.target.value)}
                     placeholder="ex: LOT-2026-X"
-                    className="w-full px-3 py-2 bg-[#f1f3f5] border border-slate-300 rounded text-xs text-slate-800 uppercase font-mono focus:bg-white focus:border-teal-500 shadow-inner"
+                    className="w-full px-3 py-2 bg-[#f1f3f5] border border-slate-300 rounded text-xs uppercase font-mono"
                   />
                 </div>
-
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                    Validade do Lote
-                  </label>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Validade do Lote</label>
                   <input
                     type="date"
                     value={manualDataValidade}
                     onChange={(e) => setManualDataValidade(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#f1f3f5] border border-slate-300 rounded text-xs text-slate-800 focus:bg-white focus:border-teal-500 shadow-inner"
+                    className="w-full px-3 py-2 bg-[#f1f3f5] border border-slate-300 rounded text-xs"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                  Contagem Física Apurada *
-                </label>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">Contagem Física Apurada *</label>
                 <input
                   type="number"
                   min="0"
                   step="any"
                   value={manualQuantidadeFisica}
-                  onChange={(e) =>
-                    setManualQuantidadeFisica(e.target.value ? round4(parseDecimal(e.target.value, 0)) : '')
-                  }
-                  className="w-full px-3 py-2 bg-white border border-teal-500 rounded text-xs font-mono font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-400"
+                  onChange={(e) => setManualQuantidadeFisica(e.target.value ? round4(parseDecimal(e.target.value, 0)) : '')}
+                  className="w-full px-3 py-2 bg-white border border-teal-500 rounded text-xs font-mono font-bold text-slate-800"
                 />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Como este item não constava na listagem de saldo, o sistema considerará estoque anterior como 0 e gerará entrada pelo ajuste apurado.
-                </p>
               </div>
             </div>
 
             <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setIsAddManualModalOpen(false)}
-                className="px-4 py-2 rounded text-xs border border-slate-300 text-slate-600 hover:bg-slate-50 font-medium cursor-pointer"
-              >
-                CANCELAR
-              </button>
-              <button
-                type="button"
-                onClick={handleSalvarItemManual}
-                className="px-4 py-2 rounded text-xs bg-teal-600 hover:bg-teal-700 text-white font-medium cursor-pointer shadow"
-              >
-                ADICIONAR À CONTAGEM
-              </button>
+              <button type="button" onClick={() => setIsAddManualModalOpen(false)} className="px-4 py-2 rounded text-xs border border-slate-300 text-slate-600 hover:bg-slate-50 font-medium cursor-pointer">CANCELAR</button>
+              <button type="button" onClick={handleSalvarItemManual} className="px-4 py-2 rounded text-xs bg-teal-600 hover:bg-teal-700 text-white font-medium cursor-pointer shadow">ADICIONAR À CONTAGEM</button>
             </div>
           </div>
         </div>
       )}
 
-      {/* =====================================================================
-          MODAL: CONFIRMAÇÃO DE "SALVAR E FECHAR"
-         ===================================================================== */}
+      {/* MODAL: CONFIRMAÇÃO SEGURA DE FECHAMENTO */}
       {isConfirmFecharModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-200">
-          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden space-y-4 p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden space-y-4 p-6">
             <div className="flex items-center gap-3 text-emerald-800">
               <div className="p-2.5 rounded-full bg-emerald-100 text-emerald-700">
                 <CheckCircle2 className="w-6 h-6" />
               </div>
               <div>
                 <h3 className="font-bold text-sm text-slate-900 uppercase tracking-wide">
-                  Concluir e Fechar Inventário
+                  Concluir e Fechar Inventário ({formCodigo})
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Esta operação aplicará os ajustes de estoque de forma definitiva.
+                  Ajustes serão gravados no Kardex e o inventário será bloqueado em modo somente leitura.
                 </p>
               </div>
             </div>
 
             <div className="bg-slate-50 p-4 rounded-lg border border-slate-200 space-y-2 text-xs">
-              <div className="font-semibold text-slate-700">Resumo da Operação:</div>
+              <div className="font-semibold text-slate-700">Resumo Pré-Fechamento:</div>
               <ul className="space-y-1 text-slate-600">
-                <li className="flex items-center justify-between">
-                  <span>Itens com entrada (+):</span>
-                  <span className="font-bold text-emerald-700">{resumoItens.entradas}</span>
-                </li>
-                <li className="flex items-center justify-between">
-                  <span>Itens com saída (-):</span>
-                  <span className="font-bold text-rose-700">{resumoItens.saidas}</span>
-                </li>
-                <li className="flex items-center justify-between">
-                  <span>Zerar lotes não contados:</span>
-                  <span className="font-bold">{formZeraPorLote ? 'SIM' : 'NÃO'}</span>
-                </li>
-                <li className="flex items-center justify-between">
-                  <span>Zerar produtos não listados:</span>
-                  <span className="font-bold">{formZeraNaoListados ? 'SIM' : 'NÃO'}</span>
-                </li>
+                <li className="flex justify-between"><span>Itens efetivamente contados:</span><strong className="text-teal-800">{resumoItens.contados}</strong></li>
+                <li className="flex justify-between"><span>Itens com contagem zero (=0):</span><strong className="text-amber-800">{resumoItens.zeros}</strong></li>
+                <li className="flex justify-between"><span>Itens não contados (saldo preservado):</span><strong>{resumoItens.naoContados}</strong></li>
+                <li className="flex justify-between"><span>Ajustes positivos (+):</span><strong className="text-emerald-700">{resumoItens.entradas}</strong></li>
+                <li className="flex justify-between"><span>Ajustes negativos (-):</span><strong className="text-rose-700">{resumoItens.saidas}</strong></li>
+                <li className="flex justify-between"><span>Zerar lotes não contados:</span><strong>{formZeraPorLote ? 'SIM' : 'NÃO'}</strong></li>
+                <li className="flex justify-between"><span>Zerar produtos não listados:</span><strong>{formZeraNaoListados ? 'SIM' : 'NÃO'}</strong></li>
               </ul>
-              <p className="text-[11px] text-amber-800 bg-amber-50 p-2 rounded border border-amber-200 mt-2">
-                Após fechar, o inventário tornará-se somente leitura para auditoria e histórico fiscal.
-              </p>
+
+              {loadingResumoFechamento ? (
+                <div className="text-[11px] text-slate-500 pt-2">Verificando movimentações concorrentes no período...</div>
+              ) : resumoFechamentoData && resumoFechamentoData.total_concorrentes > 0 ? (
+                <div className="mt-2 p-2.5 rounded bg-amber-50 border border-amber-300 text-[11px] text-amber-950 space-y-1">
+                  <div className="font-bold flex items-center gap-1">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                    Atenção: {resumoFechamentoData.total_concorrentes} movimentação(ões) ocorrida(s) após a abertura deste inventário!
+                  </div>
+                  <p>Os itens NÃO contados preservarão o saldo real atualizado. Os itens explicitamente contados aplicarão a contagem física apurada (Ajuste = Contagem Física − Saldo de Referência).</p>
+                </div>
+              ) : null}
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2">
@@ -1917,11 +3248,54 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => handleSalvarInventario(true)}
+                onClick={handleConfirmarFechamentoDefinitivo}
                 disabled={isSaving}
                 className="px-5 py-2 rounded text-xs bg-emerald-800 hover:bg-emerald-900 text-white font-bold cursor-pointer shadow-md"
               >
-                {isSaving ? 'PROCESSANDO AJUSTES...' : 'CONFIRMAR E APLICAR AJUSTES'}
+                {isSaving ? 'PROCESSANDO AJUSTES...' : 'CONFIRMAR E FECHAR INVENTÁRIO'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL IN-APP: CONFIRMAÇÃO DE SAÍDA COM PENDÊNCIAS */}
+      {confirmVoltarOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full p-5 space-y-4">
+            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600" /> Existem alterações ainda não sincronizadas
+            </h3>
+            <p className="text-xs text-slate-600">
+              Há alterações pendentes ({pendingDirtyCount}) ou não confirmadas no servidor. Deseja sincronizar antes de voltar ou sair mantendo o backup local?
+            </p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button type="button" onClick={() => setConfirmVoltarOpen(false)} className="px-3 py-1.5 text-xs rounded border border-slate-300 text-slate-600 hover:bg-slate-50 cursor-pointer">
+                Continuar Editando
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  persistLocalDraft(editingInvId);
+                  setConfirmVoltarOpen(false);
+                  setViewMode('consulta');
+                }}
+                className="px-3 py-1.5 text-xs rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold cursor-pointer"
+              >
+                Sair (Manter Backup Local)
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await flushPendingChanges('manual');
+                  if (ok) {
+                    setConfirmVoltarOpen(false);
+                    setViewMode('consulta');
+                  }
+                }}
+                className="px-4 py-1.5 text-xs rounded bg-emerald-700 hover:bg-emerald-800 text-white font-bold cursor-pointer"
+              >
+                Sincronizar e Voltar
               </button>
             </div>
           </div>

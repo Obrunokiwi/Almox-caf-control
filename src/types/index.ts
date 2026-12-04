@@ -614,6 +614,11 @@ export interface ItemInventario {
   produto_tipo?: string;
   grupo_id?: number | null;
   grupo_nome?: string | null;
+  subgrupo_id?: number | null;
+  subgrupo_nome?: string | null;
+  contado?: boolean | null;
+  contado_em?: string | null;
+  contado_por_nome?: string | null;
 }
 
 export interface InventarioEstoque {

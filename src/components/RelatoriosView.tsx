@@ -272,12 +272,17 @@ const TODAS_COLUNAS_CONSTRUTOR: ColunaConfig[] = [
   { id: 'centro_custo', label: 'Centro de Custo', tipo: 'texto', basesCompativeis: ['movimentacoes', 'consumo_saidas', 'saldo_estoque'] },
   { id: 'data', label: 'Data', tipo: 'data', basesCompativeis: ['saldo_estoque', 'movimentacoes', 'consumo_saidas'] },
   { id: 'tipo_movimentacao', label: 'Tipo de Movimentação', tipo: 'texto', basesCompativeis: ['movimentacoes', 'consumo_saidas', 'saldo_estoque'] },
+  { id: 'categoria_movimento', label: 'Categoria da Movimentação', tipo: 'texto', basesCompativeis: ['movimentacoes', 'consumo_saidas'] },
+  { id: 'referencia_inventario', label: 'Ref. Inventário', tipo: 'texto', basesCompativeis: ['movimentacoes', 'consumo_saidas'] },
   { id: 'documento', label: 'Documento', tipo: 'texto', basesCompativeis: ['movimentacoes', 'consumo_saidas'] },
   { id: 'saldo_inicial', label: 'Saldo Inicial', tipo: 'numero', basesCompativeis: ['movimentacoes', 'consumo_saidas'] },
   { id: 'entradas', label: 'Entradas', tipo: 'numero', basesCompativeis: ['saldo_estoque', 'movimentacoes', 'consumo_saidas'] },
   { id: 'saidas', label: 'Saídas', tipo: 'numero', basesCompativeis: ['saldo_estoque', 'movimentacoes', 'consumo_saidas'] },
   { id: 'saldo_final', label: 'Saldo Final', tipo: 'numero', basesCompativeis: ['saldo_estoque', 'movimentacoes', 'consumo_saidas'] },
   { id: 'quantidade_consumida', label: 'Quantidade Consumida', tipo: 'numero', basesCompativeis: ['saldo_estoque', 'consumo_saidas', 'movimentacoes'] },
+  { id: 'ajustes_positivos', label: 'Ajustes (+)', tipo: 'numero', basesCompativeis: ['movimentacoes', 'saldo_estoque', 'consumo_saidas'] },
+  { id: 'ajustes_negativos', label: 'Ajustes (-)', tipo: 'numero', basesCompativeis: ['movimentacoes', 'saldo_estoque', 'consumo_saidas'] },
+  { id: 'resultado_liquido_ajustes', label: 'Resultado Líquido Ajustes', tipo: 'numero', basesCompativeis: ['movimentacoes', 'saldo_estoque', 'consumo_saidas'] },
   { id: 'custo_unitario', label: 'Custo Unitário', tipo: 'moeda', requerCusto: true, basesCompativeis: ['saldo_estoque', 'movimentacoes', 'consumo_saidas'] },
   { id: 'valor_total', label: 'Valor Total', tipo: 'moeda', requerCusto: true, basesCompativeis: ['saldo_estoque', 'movimentacoes', 'consumo_saidas'] },
   { id: 'classe_abc', label: 'Classe ABC', tipo: 'classe_abc', requerAbc: true, basesCompativeis: ['saldo_estoque', 'movimentacoes', 'consumo_saidas'] },
@@ -421,6 +426,11 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
     modo: 'todos',
     valores: [],
   });
+  const [filtroCategoriasMov, setFiltroCategoriasMov] = useState<MultiSelectFilterState<string>>({
+    modo: 'todos',
+    valores: [],
+  });
+  const [filtroRefInventario, setFiltroRefInventario] = useState<string>('');
   const [filtroLotes, setFiltroLotes] = useState<MultiSelectFilterState<string>>({
     modo: 'todos',
     valores: [],
@@ -550,6 +560,41 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
         return next;
       });
     }
+  };
+
+  const aplicarPresetAjustes = (somenteInventario: boolean) => {
+    setBase('movimentacoes');
+    setDetalhamento('movimentacao');
+    setGrandezaQuantidade('entradas');
+    setFiltroTiposMov({ modo: 'todos', valores: [] });
+    setFiltroCategoriasMov({
+      modo: 'selecionados',
+      valores: somenteInventario
+        ? ['ajuste_inventario_pos', 'ajuste_inventario_neg']
+        : ['ajuste_inventario_pos', 'ajuste_inventario_neg', 'outros_ajustes_pos', 'outros_ajustes_neg'],
+    });
+    setNomeRelatorio(
+      somenteInventario
+        ? 'Auditoria de Ajustes de Inventário'
+        : 'Auditoria Geral de Ajustes de Estoque'
+    );
+    setColunasMarcadas(
+      new Set([
+        'data',
+        'codigo',
+        'descricao',
+        'unidade',
+        'lote',
+        'categoria_movimento',
+        'referencia_inventario',
+        'documento',
+        'ajustes_positivos',
+        'ajustes_negativos',
+        'resultado_liquido_ajustes',
+        ...(exibirCustos ? ['custo_unitario', 'valor_total'] : []),
+      ])
+    );
+    setOpenBlocks((prev) => ({ ...prev, filtros: true, colunas: true }));
   };
 
   // Quando Calcular Curva ABC é marcado/desmarcado, habilita/desabilita as colunas ABC automaticamente
@@ -767,6 +812,10 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
     ];
     if (base !== 'saldo_estoque') {
       partesFiltro.push(descreverMulti('Centros de Custo', filtroCentrosCusto));
+      partesFiltro.push(descreverMulti('Categorias', filtroCategoriasMov));
+      if (filtroRefInventario.trim()) {
+        partesFiltro.push(`Ref. Inventário: ${filtroRefInventario.trim().toUpperCase()}`);
+      }
     }
     if (base === 'movimentacoes') {
       partesFiltro.push(descreverMulti('Tipos de Movimentação', filtroTiposMov));
@@ -833,6 +882,8 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
     filtroUnidades,
     filtroCentrosCusto,
     filtroTiposMov,
+    filtroCategoriasMov,
+    filtroRefInventario,
     filtroLotes,
     qtdMin,
     qtdMax,
@@ -949,6 +1000,8 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
             produtos: filtroProdutos,
             unidades_medida: filtroUnidades,
             tipos_movimentacao: filtroTiposMov,
+            categorias_movimentacao: filtroCategoriasMov,
+            referencia_inventario: filtroRefInventario.trim() || null,
             lotes: filtroLotes,
             incluir_sem_lote: incluirSemLote,
             validade_inicio: validadeInicio || null,
@@ -1019,7 +1072,18 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
     const montarLinhaSubtotal = (rotulo: string, sub: any) => {
       return cols.map((col, idx) => {
         if (idx === 0) return rotulo;
-        if (['entradas', 'saidas', 'quantidade_consumida', 'saldo_inicial', 'saldo_final'].includes(col.id)) {
+        if (
+          [
+            'entradas',
+            'saidas',
+            'quantidade_consumida',
+            'saldo_inicial',
+            'saldo_final',
+            'ajustes_positivos',
+            'ajustes_negativos',
+            'resultado_liquido_ajustes',
+          ].includes(col.id)
+        ) {
           if (!sub.mesma_unidade) return 'Unidades mistas';
           if (sub[col.id] === null || sub[col.id] === undefined) return '-';
           return `${formatarCelula(sub[col.id], 'numero')} ${sub.unidade || ''}`.trim();
@@ -1199,7 +1263,7 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
     if (!dadosRel) return;
 
     const cols: { id: string; label: string; tipo: string }[] = dadosRel.colunas || [];
-    const COLUNAS_TEXTO_PRESERVADO = new Set(['codigo', 'lote', 'produto_codigo', 'numero_requisicao', 'documento']);
+    const COLUNAS_TEXTO_PRESERVADO = new Set(['codigo', 'lote', 'produto_codigo', 'numero_requisicao', 'documento', 'referencia_inventario']);
 
     const avisosHeader =
       Array.isArray(dadosRel.avisos) && dadosRel.avisos.length > 0
@@ -1245,7 +1309,18 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
           aoa.push(
             cols.map((c, idx) => {
               if (idx === 0) return `Subtotal (${grp.titulo})`;
-              if (['entradas', 'saidas', 'quantidade_consumida', 'saldo_inicial', 'saldo_final'].includes(c.id)) {
+              if (
+                [
+                  'entradas',
+                  'saidas',
+                  'quantidade_consumida',
+                  'saldo_inicial',
+                  'saldo_final',
+                  'ajustes_positivos',
+                  'ajustes_negativos',
+                  'resultado_liquido_ajustes',
+                ].includes(c.id)
+              ) {
                 if (!grp.subtotal.mesma_unidade) return 'Unidades mistas';
                 return grp.subtotal[c.id] ?? '';
               }
@@ -1266,7 +1341,18 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
       aoa.push(
         cols.map((c, idx) => {
           if (idx === 0) return 'TOTAL GERAL';
-          if (['entradas', 'saidas', 'quantidade_consumida', 'saldo_inicial', 'saldo_final'].includes(c.id)) {
+          if (
+            [
+              'entradas',
+              'saidas',
+              'quantidade_consumida',
+              'saldo_inicial',
+              'saldo_final',
+              'ajustes_positivos',
+              'ajustes_negativos',
+              'resultado_liquido_ajustes',
+            ].includes(c.id)
+          ) {
             if (!tg.mesma_unidade) return 'Unidades mistas';
             return tg[c.id] ?? '';
           }
@@ -1720,6 +1806,15 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
     label: tm.label,
   }));
 
+  const opcoesCategoriasMov: MultiSelectBoxOption<string>[] = (metadados?.categorias_movimentacao || []).map((cat: any) => ({
+    id: String(cat.id),
+    label: cat.label,
+    sublabel: cat.grupo ? `Grupo: ${cat.grupo}` : undefined,
+  }));
+
+  const inventariosReferenciaMeta: Array<{ codigo: string; documento_referencia: string; data: string; finalizado: number }> =
+    metadados?.inventarios_referencia || [];
+
   const lotesUnicosMap = new Map<string, MultiSelectBoxOption<string>>();
   for (const l of lotesDisponiveis) {
     const num = String(l.numero_lote || '').trim();
@@ -1940,6 +2035,24 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
                   </p>
                 </div>
               </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <span className="text-[11px] font-bold text-slate-600 uppercase">Atalhos de Auditoria:</span>
+              <button
+                type="button"
+                onClick={() => aplicarPresetAjustes(true)}
+                className="px-2.5 py-1 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-semibold transition-colors cursor-pointer"
+              >
+                Ajustes de Inventário (+/-)
+              </button>
+              <button
+                type="button"
+                onClick={() => aplicarPresetAjustes(false)}
+                className="px-2.5 py-1 rounded border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[11px] font-semibold transition-colors cursor-pointer"
+              >
+                Todos os Ajustes de Estoque (+/-)
+              </button>
             </div>
 
             {/* Opções específicas para Consumo/Saídas */}
@@ -2223,6 +2336,107 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
                   state={filtroTiposMov}
                   onChange={setFiltroTiposMov}
                 />
+              )}
+
+              {base !== 'saldo_estoque' && (
+                <div className="space-y-3">
+                  <MultiSelectCheckboxList
+                    title="Categorias de Movimentação (Kardex / Ajustes)"
+                    subtitle="Mesma taxonomia oficial do Kardex (NF, Ajustes de Inventário, Consumo, Requisição, Estornos)"
+                    options={opcoesCategoriasMov}
+                    state={filtroCategoriasMov}
+                    onChange={setFiltroCategoriasMov}
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5 px-1">
+                    <button
+                      type="button"
+                      onClick={() => setFiltroCategoriasMov({ modo: 'todos', valores: [] })}
+                      className="px-2 py-0.5 text-[11px] rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-medium"
+                    >
+                      Todas
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFiltroCategoriasMov({
+                          modo: 'selecionados',
+                          valores: ['ajuste_inventario_pos', 'ajuste_inventario_neg'],
+                        })
+                      }
+                      className="px-2 py-0.5 text-[11px] rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 font-medium"
+                    >
+                      Ajustes de Inventário (+/-)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFiltroCategoriasMov({
+                          modo: 'selecionados',
+                          valores: ['ajuste_inventario_pos', 'ajuste_inventario_neg', 'outros_ajustes_pos', 'outros_ajustes_neg'],
+                        })
+                      }
+                      className="px-2 py-0.5 text-[11px] rounded border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 font-medium"
+                    >
+                      Todos os Ajustes
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFiltroCategoriasMov({
+                          modo: 'selecionados',
+                          valores: ['entrada_nf'],
+                        })
+                      }
+                      className="px-2 py-0.5 text-[11px] rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium"
+                    >
+                      Entradas NF
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFiltroCategoriasMov({
+                          modo: 'selecionados',
+                          valores: ['saida_requisicao', 'consumo_direto'],
+                        })
+                      }
+                      className="px-2 py-0.5 text-[11px] rounded border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 font-medium"
+                    >
+                      Saídas Req / Consumo
+                    </button>
+                  </div>
+
+                  <div className="p-3 border border-slate-200 rounded-lg bg-slate-50/70 space-y-1.5">
+                    <label className="block text-xs font-bold text-slate-800 uppercase">
+                      Referência de Inventário (Opcional)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        list="relatorios-inv-ref-list"
+                        value={filtroRefInventario}
+                        onChange={(e) => setFiltroRefInventario(e.target.value)}
+                        placeholder="Ex: INV-2026-0001"
+                        className="flex-1 px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
+                      />
+                      {filtroRefInventario && (
+                        <button
+                          type="button"
+                          onClick={() => setFiltroRefInventario('')}
+                          className="px-2 py-1 text-[11px] rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-600"
+                        >
+                          Limpar
+                        </button>
+                      )}
+                    </div>
+                    <datalist id="relatorios-inv-ref-list">
+                      {inventariosReferenciaMeta.map((inv) => (
+                        <option key={inv.codigo} value={inv.codigo}>
+                          {inv.documento_referencia} ({inv.data ? String(inv.data).slice(0, 10) : ''})
+                        </option>
+                      ))}
+                    </datalist>
+                  </div>
+                </div>
               )}
 
               <MultiSelectCheckboxList
@@ -3104,9 +3318,16 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
                                 );
                               }
                               if (
-                                ['entradas', 'saidas', 'quantidade_consumida', 'saldo_inicial', 'saldo_final'].includes(
-                                  col.id
-                                )
+                                [
+                                  'entradas',
+                                  'saidas',
+                                  'quantidade_consumida',
+                                  'saldo_inicial',
+                                  'saldo_final',
+                                  'ajustes_positivos',
+                                  'ajustes_negativos',
+                                  'resultado_liquido_ajustes',
+                                ].includes(col.id)
                               ) {
                                 return (
                                   <td key={col.id} className="py-2 px-3">
@@ -3205,7 +3426,16 @@ export const RelatoriosView: React.FC<RelatoriosViewProps> = ({
                         );
                       }
                       if (
-                        ['entradas', 'saidas', 'quantidade_consumida', 'saldo_inicial', 'saldo_final'].includes(col.id)
+                        [
+                          'entradas',
+                          'saidas',
+                          'quantidade_consumida',
+                          'saldo_inicial',
+                          'saldo_final',
+                          'ajustes_positivos',
+                          'ajustes_negativos',
+                          'resultado_liquido_ajustes',
+                        ].includes(col.id)
                       ) {
                         return (
                           <td key={col.id} className="py-2.5 px-3">
