@@ -957,10 +957,22 @@ export async function generateComprovanteRequisicaoPDF(params: {
     doc.text('HISTÓRICO E AUDITORIA DE ALTERAÇÕES', 14, currentY);
     currentY += 2;
 
+    const acaoPdfLabels: Record<string, string> = {
+      criacao_requisicao: 'ABERTURA',
+      inclusao_item: 'ITEM SOLICITADO',
+      aprovacao_item: 'ITEM APROVADO',
+      negacao_item: 'ITEM NEGADO',
+      edicao_item: 'EDIÇÃO DE ITEM',
+      separacao_estoque: 'SEPARAÇÃO',
+      entrega_material: 'ENTREGA',
+      alteracao_status: 'ALTERAÇÃO STATUS',
+      reabertura: 'REABERTURA',
+      salvar_rascunho: 'RASCUNHO',
+    };
     const histRows = historico.map((ev) => [
       formatDataHoraBrasilia(ev.data_registro),
       `${ev.usuario_nome} (@${ev.usuario_login})`,
-      ev.acao.replace(/_/g, ' ').toUpperCase(),
+      acaoPdfLabels[ev.acao] || ev.acao.replace(/_/g, ' ').toUpperCase(),
       ev.detalhes + (ev.justificativa ? ` | Justificativa: ${ev.justificativa}` : ''),
     ]);
 

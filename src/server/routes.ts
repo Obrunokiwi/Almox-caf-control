@@ -7426,6 +7426,198 @@ apiRouter.get('/requisicoes', (req, res) => {
   res.json(sanitizedRows);
 });
 
+const itemEditIdempotencyCache = new Map<string, { ts: number; payload: any }>();
+
+function getRequisitionItemNetMovements(
+  requisicaoId: number | string,
+  numeroRequisicao: string,
+  produtoId: number
+) {
+  const rows = db.prepare(`
+    SELECT
+      COALESCE(lote_id, 0) as lote_key,
+      lote_id,
+      MAX(numero_lote) as numero_lote,
+      MAX(data_validade) as data_validade,
+      ROUND(COALESCE(SUM(
+        CASE
+          WHEN tipo = 'saida' THEN quantidade
+          WHEN tipo = 'estorno_saida' THEN -quantidade
+          ELSE 0
+        END
+      ), 0), 4) as saldo_baixado
+    FROM movimentacoes
+    WHERE (requisicao_id = ? OR (requisicao_id IS NULL AND documento_referencia = ?))
+      AND produto_id = ?
+      AND tipo IN ('saida', 'estorno_saida')
+    GROUP BY COALESCE(lote_id, 0)
+  `).all(requisicaoId, numeroRequisicao, produtoId) as Array<{
+    lote_key: number;
+    lote_id: number | null;
+    numero_lote: string | null;
+    data_validade: string | null;
+    saldo_baixado: number;
+  }>;
+
+  const byLote = new Map<
+    number,
+    { lote_id: number | null; numero_lote: string | null; data_validade: string | null; quantidade: number }
+  >();
+  let totalNet = 0;
+
+  for (const r of rows) {
+    const qty = round4(r.saldo_baixado);
+    if (qty > 0.0001) {
+      const key = r.lote_id ? Number(r.lote_id) : 0;
+      byLote.set(key, {
+        lote_id: r.lote_id ? Number(r.lote_id) : null,
+        numero_lote: r.numero_lote || null,
+        data_validade: r.data_validade || null,
+        quantidade: qty,
+      });
+      totalNet = round4(totalNet + qty);
+    }
+  }
+
+  return { totalNet, byLote };
+}
+
+function getRequisitionTotalNetDeducted(requisicaoId: number | string, numeroRequisicao: string): number {
+  const row = db.prepare(`
+    SELECT ROUND(COALESCE(SUM(
+      CASE
+        WHEN tipo = 'saida' THEN quantidade
+        WHEN tipo = 'estorno_saida' THEN -quantidade
+        ELSE 0
+      END
+    ), 0), 4) as total_baixado
+    FROM movimentacoes
+    WHERE (requisicao_id = ? OR (requisicao_id IS NULL AND documento_referencia = ?))
+      AND tipo IN ('saida', 'estorno_saida')
+  `).get(requisicaoId, numeroRequisicao) as { total_baixado: number } | undefined;
+
+  return round4(row?.total_baixado || 0);
+}
+
+function buildEnrichedRequisitionItem(
+  reqRow: any,
+  item: any,
+  isRequisitante: boolean,
+  hojeStr: string
+) {
+  if (isRequisitante) {
+    return {
+      id: item.id,
+      requisicao_id: item.requisicao_id,
+      produto_id: item.produto_id,
+      quantidade_solicitada: item.quantidade_solicitada,
+      quantidade_atendida: item.quantidade_atendida,
+      status_item: item.status_item,
+      analisado_por_id: item.analisado_por_id,
+      data_analise: item.data_analise,
+      motivo_decisao: item.motivo_decisao,
+      analisado_por_nome: item.analisado_por_nome,
+      produto_codigo: item.produto_codigo,
+      produto_nome: item.produto_nome,
+      unidade_medida: item.unidade_medida,
+      tipo: item.tipo,
+    };
+  }
+
+  const netMov = getRequisitionItemNetMovements(reqRow.id, reqRow.numero_requisicao, item.produto_id);
+  const lotesBaixados: Array<{ lote_id: number; numero_lote: string; data_validade: string | null; quantidade: number }> = [];
+  for (const [, v] of netMov.byLote.entries()) {
+    if (v.lote_id) {
+      lotesBaixados.push({
+        lote_id: v.lote_id,
+        numero_lote: v.numero_lote || 'N/A',
+        data_validade: v.data_validade || null,
+        quantidade: v.quantidade,
+      });
+    }
+  }
+
+  let lotesAtendidos: any[] = [];
+  if (item.lotes_atendidos) {
+    try {
+      lotesAtendidos = JSON.parse(item.lotes_atendidos);
+    } catch {
+      lotesAtendidos = [];
+    }
+  } else if (reqRow.status === 'aprovada_atendida' || reqRow.status === 'atendida' || reqRow.status === 'em_separacao') {
+    lotesAtendidos = lotesBaixados;
+  }
+
+  let lotesDisponiveis: any[] = [];
+  const isEditableStage =
+    reqRow.status === 'pendente' ||
+    reqRow.status === 'aguardando_atendimento' ||
+    reqRow.status === 'em_separacao';
+
+  if (isEditableStage) {
+    const lotesRaw = db.prepare(`
+      SELECT le.*, COALESCE(f.nome_fantasia, f.razao_social) as fornecedor_nome
+      FROM lotes_estoque le
+      LEFT JOIN fornecedores f ON le.fornecedor_id = f.id
+      WHERE le.produto_id = ? AND le.quantidade_atual > 0
+        AND UPPER(TRIM(COALESCE(le.numero_lote, ''))) NOT IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
+      ORDER BY CASE WHEN le.data_validade IS NULL THEN 1 ELSE 0 END ASC, le.data_validade ASC, le.id ASC
+    `).all(item.produto_id) as any[];
+
+    const lotesMap = new Map<number, any>();
+    for (const l of lotesRaw) {
+      if (!l.data_validade || String(l.data_validade).slice(0, 10) >= hojeStr) {
+        const info = classifyLoteValidade(l.data_validade);
+        const jaDispensado = netMov.byLote.get(Number(l.id))?.quantidade || 0;
+        lotesMap.set(Number(l.id), {
+          ...l,
+          dias_para_vencer: info.dias_para_vencer,
+          status_validade: info.status_validade,
+          ja_dispensado: jaDispensado,
+        });
+      }
+    }
+
+    // Inclui também lotes já baixados neste item que eventualmente ficaram com saldo 0 em lotes_estoque,
+    // permitindo reduções/estornos ou troca de lote durante a edição individual.
+    for (const [loteKey, baixado] of netMov.byLote.entries()) {
+      if (loteKey > 0 && !lotesMap.has(loteKey)) {
+        const lotRow = db.prepare(`
+          SELECT le.*, COALESCE(f.nome_fantasia, f.razao_social) as fornecedor_nome
+          FROM lotes_estoque le
+          LEFT JOIN fornecedores f ON le.fornecedor_id = f.id
+          WHERE le.id = ? AND le.produto_id = ?
+        `).get(loteKey, item.produto_id) as any;
+        if (lotRow && !isPlaceholderLoteNumero(lotRow.numero_lote)) {
+          const info = classifyLoteValidade(lotRow.data_validade);
+          lotesMap.set(loteKey, {
+            ...lotRow,
+            dias_para_vencer: info.dias_para_vencer,
+            status_validade: info.status_validade,
+            ja_dispensado: baixado.quantidade,
+          });
+        }
+      }
+    }
+
+    lotesDisponiveis = Array.from(lotesMap.values()).sort((a, b) => {
+      const da = a.data_validade ? String(a.data_validade).slice(0, 10) : '9999-12-31';
+      const dbv = b.data_validade ? String(b.data_validade).slice(0, 10) : '9999-12-31';
+      if (da !== dbv) return da.localeCompare(dbv);
+      return Number(a.id) - Number(b.id);
+    });
+  }
+
+  return {
+    ...item,
+    lotes_atendidos: lotesAtendidos,
+    lotes_disponiveis: lotesDisponiveis,
+    ja_teve_baixa: netMov.totalNet > 0.0001,
+    saldo_baixado_estoque: netMov.totalNet,
+    lotes_baixados: lotesBaixados,
+  };
+}
+
 apiRouter.get('/requisicoes/:id', (req, res) => {
   const user = authenticateRequest(req);
   const { id } = req.params;
@@ -7451,7 +7643,7 @@ apiRouter.get('/requisicoes/:id', (req, res) => {
     return;
   }
 
-  const isRequisitante = user && user.perfil === 'requisitante';
+  const isRequisitante = !!(user && user.perfil === 'requisitante');
   if (isRequisitante && Number(reqRow.solicitante_id) !== Number(user.id)) {
     reqRow.avaliacao_agilidade = null;
     reqRow.avaliacao_qualidade = null;
@@ -7460,6 +7652,10 @@ apiRouter.get('/requisicoes/:id', (req, res) => {
     reqRow.avaliacao_sugestao = null;
     reqRow.avaliacao_data = null;
   }
+  if (!isRequisitante) {
+    reqRow.estoque_ja_baixado = getRequisitionTotalNetDeducted(reqRow.id, reqRow.numero_requisicao) > 0.0001;
+  }
+
   const hojeStr = new Date().toISOString().slice(0, 10);
 
   const rawItens = db.prepare(`
@@ -7473,79 +7669,10 @@ apiRouter.get('/requisicoes/:id', (req, res) => {
     JOIN produtos p ON ir.produto_id = p.id
     LEFT JOIN usuarios u_ana ON ir.analisado_por_id = u_ana.id
     WHERE ir.requisicao_id = ?
+    ORDER BY ir.id ASC
   `).all(id) as any[];
 
-  const itens = rawItens.map((item) => {
-    if (isRequisitante) {
-      return {
-        id: item.id,
-        requisicao_id: item.requisicao_id,
-        produto_id: item.produto_id,
-        quantidade_solicitada: item.quantidade_solicitada,
-        quantidade_atendida: item.quantidade_atendida,
-        status_item: item.status_item,
-        analisado_por_id: item.analisado_por_id,
-        data_analise: item.data_analise,
-        motivo_decisao: item.motivo_decisao,
-        analisado_por_nome: item.analisado_por_nome,
-        produto_codigo: item.produto_codigo,
-        produto_nome: item.produto_nome,
-        unidade_medida: item.unidade_medida,
-        tipo: item.tipo,
-      };
-    }
-
-    let lotesAtendidos: any[] = [];
-    if (item.lotes_atendidos) {
-      try {
-        lotesAtendidos = JSON.parse(item.lotes_atendidos);
-      } catch {
-        lotesAtendidos = [];
-      }
-    } else if (reqRow.status === 'aprovada_atendida' || reqRow.status === 'atendida' || reqRow.status === 'em_separacao') {
-      const movs = db.prepare(`
-        SELECT lote_id, numero_lote, data_validade, quantidade
-        FROM movimentacoes
-        WHERE documento_referencia = ? AND produto_id = ? AND tipo = 'saida'
-        ORDER BY id ASC
-      `).all(reqRow.numero_requisicao, item.produto_id) as any[];
-      lotesAtendidos = movs.map((m) => ({
-        lote_id: m.lote_id,
-        numero_lote: m.numero_lote || 'N/A',
-        data_validade: m.data_validade || null,
-        quantidade: Number(m.quantidade),
-      }));
-    }
-
-    let lotesDisponiveis: any[] = [];
-    if (reqRow.status === 'pendente' || reqRow.status === 'aguardando_atendimento') {
-      const lotesRaw = db.prepare(`
-        SELECT le.*, COALESCE(f.nome_fantasia, f.razao_social) as fornecedor_nome
-        FROM lotes_estoque le
-        LEFT JOIN fornecedores f ON le.fornecedor_id = f.id
-        WHERE le.produto_id = ? AND le.quantidade_atual > 0
-          AND UPPER(TRIM(COALESCE(le.numero_lote, ''))) NOT IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
-        ORDER BY CASE WHEN le.data_validade IS NULL THEN 1 ELSE 0 END ASC, le.data_validade ASC, le.id ASC
-      `).all(item.produto_id) as any[];
-
-      lotesDisponiveis = lotesRaw
-        .filter((l) => !l.data_validade || String(l.data_validade).slice(0, 10) >= hojeStr)
-        .map((l) => {
-          const info = classifyLoteValidade(l.data_validade);
-          return {
-            ...l,
-            dias_para_vencer: info.dias_para_vencer,
-            status_validade: info.status_validade,
-          };
-        });
-    }
-
-    return {
-      ...item,
-      lotes_atendidos: lotesAtendidos,
-      lotes_disponiveis: lotesDisponiveis,
-    };
-  });
+  const itens = rawItens.map((item) => buildEnrichedRequisitionItem(reqRow, item, isRequisitante, hojeStr));
 
   const historico = db.prepare(`
     SELECT 
@@ -7981,18 +8108,22 @@ apiRouter.post('/requisicoes/:id/aprovar', (req, res) => {
         }
       }
 
-      // Valida saldo em estoque para todos os itens marcados como 'aprovado'
+      // Valida saldo em estoque considerando apenas o delta além do já baixado anteriormente
       let qtdItensAprovados = 0;
       let qtdItensNegados = 0;
+      const netMovsPorItem = new Map<number, ReturnType<typeof getRequisitionItemNetMovements>>();
 
       for (const item of itens) {
+        const netMov = getRequisitionItemNetMovements(id, reqRow.numero_requisicao, item.produto_id);
+        netMovsPorItem.set(item.id, netMov);
         const dec = decisoesMap.get(item.id)!;
         if (dec.decisao === 'aprovado') {
           qtdItensAprovados++;
-          if (!hasSufficientStock(item.saldo_atual, dec.quantidade_atendida)) {
+          const deltaNecessario = round4(dec.quantidade_atendida - netMov.totalNet);
+          if (deltaNecessario > 0.0001 && !hasSufficientStock(item.saldo_atual, deltaNecessario)) {
             throw new Error(
               `Estoque insuficiente para aprovar o item "${item.produto_nome}". ` +
-              `Quantidade para atender: ${round4(dec.quantidade_atendida)} ${item.unidade_medida}, ` +
+              `Quantidade adicional necessária: ${deltaNecessario} ${item.unidade_medida}, ` +
               `Disponível em estoque: ${round4(item.saldo_atual)} ${item.unidade_medida}. ` +
               `Negue este item individualmente ou ajuste a quantidade antes de prosseguir.`
             );
@@ -8033,6 +8164,166 @@ apiRouter.post('/requisicoes/:id/aprovar', (req, res) => {
 
       for (const item of itens) {
         const dec = decisoesMap.get(item.id)!;
+        const netMov = netMovsPorItem.get(item.id)!;
+
+        // Se o item já teve baixa de estoque anterior, aplica apenas proteção delta (evita dupla baixa!)
+        if (netMov.totalNet > 0.0001) {
+          const targetTotal = dec.decisao === 'aprovado' ? round4(dec.quantidade_atendida) : 0;
+          const hasRealLotesProd = Number(
+            (db.prepare(`
+              SELECT COUNT(*) as c FROM lotes_estoque
+              WHERE produto_id = ? AND (quantidade_atual > 0 OR id IN (SELECT DISTINCT lote_id FROM movimentacoes WHERE requisicao_id = ? AND produto_id = ? AND lote_id IS NOT NULL))
+                AND UPPER(TRIM(COALESCE(numero_lote, ''))) NOT IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
+            `).get(item.produto_id, id, item.produto_id) as any)?.c || 0
+          ) > 0;
+
+          const targetByLote = new Map<number, { lote_id: number | null; numero_lote: string | null; data_validade: string | null; quantidade: number }>();
+          if (dec.decisao === 'aprovado') {
+            const lotesDispensadosValidos = Array.isArray(dec.lotes_dispensados)
+              ? dec.lotes_dispensados.filter((l) => {
+                  if (hasRealLotesProd) return true;
+                  const loteInfo = l.lote_id
+                    ? (db.prepare('SELECT numero_lote FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(l.lote_id, item.produto_id) as any)
+                    : null;
+                  return !isPlaceholderLoteNumero(loteInfo?.numero_lote ?? l.numero_lote);
+                })
+              : [];
+            if (lotesDispensadosValidos.length > 0) {
+              for (const l of lotesDispensadosValidos) {
+                const prev = targetByLote.get(Number(l.lote_id));
+                const q = round4(l.quantidade);
+                if (q > 0) {
+                  targetByLote.set(Number(l.lote_id), {
+                    lote_id: Number(l.lote_id),
+                    numero_lote: l.numero_lote || prev?.numero_lote || null,
+                    data_validade: l.data_validade || prev?.data_validade || null,
+                    quantidade: round4((prev?.quantidade || 0) + q),
+                  });
+                }
+              }
+            } else if (!hasRealLotesProd) {
+              targetByLote.set(0, { lote_id: null, numero_lote: null, data_validade: null, quantidade: targetTotal });
+            } else if (Math.abs(targetTotal - netMov.totalNet) <= 0.0001) {
+              for (const [k, v] of netMov.byLote.entries()) {
+                targetByLote.set(k, { ...v });
+              }
+            } else {
+              throw new Error(
+                `O item "${item.produto_nome}" já possui baixa de estoque anterior (${netMov.totalNet} ${item.unidade_medida}). Utilize o botão "EDITAR ITEM" para alterar lotes ou estornar quantidades individualmente.`
+              );
+            }
+          }
+
+          const allKeys = new Set<number>([...netMov.byLote.keys(), ...targetByLote.keys()]);
+          let hasAnyDiff = false;
+          let hasAnyReduction = false;
+          for (const k of allKeys) {
+            const prevQ = netMov.byLote.get(k)?.quantidade || 0;
+            const nextQ = targetByLote.get(k)?.quantidade || 0;
+            if (Math.abs(nextQ - prevQ) > 0.0001) hasAnyDiff = true;
+            if (nextQ < prevQ - 0.0001) hasAnyReduction = true;
+          }
+
+          if (hasAnyReduction) {
+            throw new Error(
+              `O item "${item.produto_nome}" já teve baixa de estoque (${netMov.totalNet} ${item.unidade_medida}). Para reduzir ou estornar lotes, utilize "EDITAR ITEM" com confirmação de retorno ao estoque.`
+            );
+          }
+
+          const lotesConsumidos: Array<{ lote_id: number; numero_lote: string; data_validade: string | null; quantidade: number }> = [];
+          if (hasAnyDiff) {
+            for (const k of allKeys) {
+              const prevQ = netMov.byLote.get(k)?.quantidade || 0;
+              const tgt = targetByLote.get(k);
+              const delta = round4((tgt?.quantidade || 0) - prevQ);
+              if (delta > 0.0001) {
+                if (k > 0) {
+                  const loteDb = db.prepare('SELECT * FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(k, item.produto_id) as any;
+                  if (!loteDb) throw new Error(`Lote #${k} não encontrado para "${item.produto_nome}".`);
+                  if (loteDb.data_validade && String(loteDb.data_validade).slice(0, 10) < hojeStr) {
+                    throw new Error(`BLOQUEIO DE VENCIMENTO: O lote "${loteDb.numero_lote}" (${item.produto_nome}) está vencido.`);
+                  }
+                  if (!hasSufficientStock(loteDb.quantidade_atual, delta)) {
+                    throw new Error(`Saldo insuficiente no lote "${loteDb.numero_lote}" (${item.produto_nome}). Disponível: ${round4(loteDb.quantidade_atual)}, Adicional: ${delta}.`);
+                  }
+                  const novoSaldoLote = safeSubtractStock(loteDb.quantidade_atual, delta);
+                  const resLote = db.prepare('UPDATE lotes_estoque SET quantidade_atual = ? WHERE id = ? AND ROUND(quantidade_atual, 4) + 0.00001 >= ?').run(novoSaldoLote, loteDb.id, delta);
+                  if (resLote.changes === 0) throw new Error(`Falha de concorrência ao debitar lote "${loteDb.numero_lote}".`);
+                  movStmt.run(
+                    item.produto_id,
+                    loteDb.id,
+                    delta,
+                    reqRow.centro_custo_id,
+                    user.id,
+                    user.nome,
+                    reqRow.numero_requisicao,
+                    loteDb.numero_lote,
+                    loteDb.data_validade,
+                    `Atendimento complementar de Requisição (Lote ${loteDb.numero_lote} por ${user.nome})`,
+                    id
+                  );
+                } else {
+                  movStmt.run(
+                    item.produto_id,
+                    null,
+                    delta,
+                    reqRow.centro_custo_id,
+                    user.id,
+                    user.nome,
+                    reqRow.numero_requisicao,
+                    null,
+                    null,
+                    `Atendimento complementar de Requisição (${user.nome})`,
+                    id
+                  );
+                }
+                const updateResult = debitProdStmt.run(delta, item.produto_id, delta);
+                if (updateResult.changes === 0) {
+                  throw new Error(`Falha de concorrência ao debitar estoque geral de "${item.produto_nome}".`);
+                }
+              }
+            }
+          }
+
+          for (const [k, v] of targetByLote.entries()) {
+            if (k > 0 && v.quantidade > 0) {
+              const loteInfo = db.prepare('SELECT numero_lote, data_validade FROM lotes_estoque WHERE id = ?').get(k) as any;
+              lotesConsumidos.push({
+                lote_id: k,
+                numero_lote: loteInfo?.numero_lote || v.numero_lote || 'N/A',
+                data_validade: loteInfo?.data_validade || v.data_validade || null,
+                quantidade: v.quantidade,
+              });
+            }
+          }
+
+          const lotesJson = lotesConsumidos.length > 0 ? JSON.stringify(lotesConsumidos) : null;
+          updateItemStmt.run(
+            targetTotal,
+            dec.decisao === 'negado' ? 'negado' : 'aprovado',
+            user.id,
+            dec.motivo_decisao,
+            lotesJson,
+            item.id
+          );
+
+          if (hasAnyDiff || (item.status_item || 'pendente') !== (dec.decisao === 'negado' ? 'negado' : 'aprovado') || (item.motivo_decisao || '') !== dec.motivo_decisao) {
+            histStmt.run(
+              id,
+              item.id,
+              item.produto_id,
+              user.id,
+              'aprovacao_item',
+              item.status_item || 'pendente',
+              dec.decisao === 'negado' ? 'negado' : 'aprovado',
+              item.quantidade_solicitada,
+              targetTotal,
+              `Item conferido por ${user.nome} (${user.perfil.toUpperCase()}): ${item.produto_codigo} - ${item.produto_nome}. Atendido: ${targetTotal} ${item.unidade_medida} (baixa prévia preservada sem duplicidade).`,
+              dec.motivo_decisao
+            );
+          }
+          continue;
+        }
 
         if (dec.decisao === 'aprovado') {
           let lotesConsumidos: Array<{
@@ -8287,6 +8578,579 @@ apiRouter.post('/requisicoes/:id/aprovar', (req, res) => {
   }
 });
 
+apiRouter.patch('/requisicoes/:id/itens/:itemId', (req, res) => {
+  const user = authenticateRequest(req);
+  if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
+    res.status(403).json({ error: 'Apenas Almoxarifes e Administradores podem editar itens da requisição' });
+    return;
+  }
+
+  const { id, itemId } = req.params;
+  const {
+    decisao,
+    quantidade_atendida,
+    motivo_decisao,
+    justificativa_edicao,
+    lotes_dispensados,
+    confirmar_devolucao_estoque,
+    expected_quantidade_atendida,
+    expected_status_item,
+    client_request_id,
+  } = req.body || {};
+
+  const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+  const idempKey = client_request_id ? `${areaSigla}:${id}:${itemId}:${String(client_request_id)}` : null;
+
+  if (idempKey) {
+    const now = Date.now();
+    for (const [k, v] of itemEditIdempotencyCache.entries()) {
+      if (now - v.ts > 5 * 60 * 1000) itemEditIdempotencyCache.delete(k);
+    }
+    const cached = itemEditIdempotencyCache.get(idempKey);
+    if (cached) {
+      res.json(cached.payload);
+      return;
+    }
+  }
+
+  try {
+    const result = runInTransaction(() => {
+      const reqRow = db.prepare('SELECT * FROM requisicoes WHERE id = ?').get(id) as any;
+      if (!reqRow) {
+        throw Object.assign(new Error('Requisição não encontrada'), { statusCode: 404 });
+      }
+
+      const editableStatuses = ['aguardando_atendimento', 'pendente', 'em_separacao'];
+      if (!editableStatuses.includes(reqRow.status)) {
+        throw new Error(
+          `Esta requisição está com status "${reqRow.status}" e não permite edição direta de itens. Utilize "Reabrir para Edição" caso seja autorizado.`
+        );
+      }
+
+      const item = db.prepare(`
+        SELECT ir.*, p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida, p.quantidade_atual as saldo_atual
+        FROM itens_requisicao ir
+        JOIN produtos p ON ir.produto_id = p.id
+        WHERE ir.id = ? AND ir.requisicao_id = ?
+      `).get(itemId, id) as any;
+
+      if (!item) {
+        throw Object.assign(new Error('Item da requisição não encontrado'), { statusCode: 404 });
+      }
+
+      if (expected_quantidade_atendida !== undefined && expected_quantidade_atendida !== null) {
+        if (Math.abs(round4(item.quantidade_atendida) - round4(expected_quantidade_atendida)) > 0.0001) {
+          throw Object.assign(
+            new Error('Conflito de concorrência: a quantidade atendida deste item foi modificada em outro atendimento. Recarregue os dados antes de prosseguir.'),
+            { statusCode: 409 }
+          );
+        }
+      }
+      if (expected_status_item !== undefined && expected_status_item !== null) {
+        if ((item.status_item || 'pendente') !== String(expected_status_item)) {
+          throw Object.assign(
+            new Error('Conflito de concorrência: o status deste item foi modificado em outro atendimento. Recarregue os dados antes de prosseguir.'),
+            { statusCode: 409 }
+          );
+        }
+      }
+
+      const decisaoFinal: 'aprovado' | 'negado' = decisao === 'negado' ? 'negado' : 'aprovado';
+      const motivoFinal = motivo_decisao ? String(motivo_decisao).trim() : '';
+      const justificativaEdicaoFinal = justificativa_edicao ? String(justificativa_edicao).trim() : '';
+
+      if (decisaoFinal === 'negado' && !motivoFinal) {
+        throw new Error(`Informe o parecer/motivo técnico para negar o item "${item.produto_nome}".`);
+      }
+
+      const netMov = getRequisitionItemNetMovements(id, reqRow.numero_requisicao, item.produto_id);
+      const itemJaTeveBaixa = netMov.totalNet > 0.0001;
+      const shouldMoveStock = itemJaTeveBaixa || reqRow.status === 'em_separacao';
+
+      if (shouldMoveStock && !justificativaEdicaoFinal) {
+        throw new Error(
+          'A justificativa da alteração é obrigatória para editar itens em separação ou que já tiveram baixa de estoque.'
+        );
+      }
+
+      const hojeStr = new Date().toISOString().slice(0, 10);
+
+      const hasRealLotesProd = Number(
+        (db.prepare(`
+          SELECT COUNT(*) as c FROM lotes_estoque
+          WHERE produto_id = ?
+            AND (quantidade_atual > 0 OR id IN (SELECT DISTINCT lote_id FROM movimentacoes WHERE requisicao_id = ? AND produto_id = ? AND lote_id IS NOT NULL))
+            AND UPPER(TRIM(COALESCE(numero_lote, ''))) NOT IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
+        `).get(item.produto_id, id, item.produto_id) as any)?.c || 0
+      ) > 0;
+
+      const lotesDispensadosRaw = Array.isArray(lotes_dispensados)
+        ? lotes_dispensados
+            .filter((l: any) => parseDecimal(l.quantidade) > 0)
+            .map((l: any) => ({
+              lote_id: Number(l.lote_id),
+              numero_lote: String(l.numero_lote || '').trim(),
+              data_validade: l.data_validade ? String(l.data_validade).slice(0, 10) : null,
+              quantidade: round4(parseDecimal(l.quantidade)),
+            }))
+        : [];
+
+      const lotesDispensadosValidos = lotesDispensadosRaw.filter((l) => {
+        if (hasRealLotesProd) return l.lote_id > 0;
+        const loteInfo = l.lote_id
+          ? (db.prepare('SELECT numero_lote FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(l.lote_id, item.produto_id) as any)
+          : null;
+        return l.lote_id > 0 && !isPlaceholderLoteNumero(loteInfo?.numero_lote ?? l.numero_lote);
+      });
+
+      const somaLotesInput = round4(lotesDispensadosValidos.reduce((acc, l) => acc + l.quantidade, 0));
+      let qtdTarget = 0;
+
+      if (decisaoFinal === 'aprovado') {
+        qtdTarget =
+          lotesDispensadosValidos.length > 0 && (quantidade_atendida === undefined || quantidade_atendida === null)
+            ? somaLotesInput
+            : round4(parseDecimal(quantidade_atendida ?? item.quantidade_solicitada));
+
+        if (!Number.isFinite(qtdTarget) || qtdTarget <= 0) {
+          throw new Error(`A quantidade atendida para "${item.produto_nome}" deve ser maior que zero quando aprovado.`);
+        }
+        if (lotesDispensadosValidos.length > 0 && Math.abs(somaLotesInput - qtdTarget) > 0.0001) {
+          throw new Error(
+            `A soma das quantidades nos lotes (${somaLotesInput}) diverge da quantidade atendida informada (${qtdTarget}) para "${item.produto_nome}".`
+          );
+        }
+      }
+
+      const prevQtd = round4(item.quantidade_atendida || 0);
+      const prevStatus = item.status_item || 'pendente';
+      let prevLotesList: Array<{ lote_id?: number; numero_lote?: string; quantidade?: number }> = [];
+      if (item.lotes_atendidos) {
+        try {
+          prevLotesList = JSON.parse(item.lotes_atendidos);
+        } catch {
+          prevLotesList = [];
+        }
+      }
+
+      const movimentacoesExecutadas: string[] = [];
+      let lotesAtendidosFinais: Array<{ lote_id: number; numero_lote: string; data_validade: string | null; quantidade: number }> = [];
+
+      if (!shouldMoveStock) {
+        // Etapa de pré-baixa (Aguardando atendimento / Pendente): valida disponibilidade e atualiza somente a conferência do item
+        if (decisaoFinal === 'aprovado') {
+          if (!hasSufficientStock(item.saldo_atual, qtdTarget)) {
+            throw new Error(
+              `Estoque insuficiente para "${item.produto_nome}". Solicitado na edição: ${qtdTarget} ${item.unidade_medida}, Disponível: ${round4(item.saldo_atual)} ${item.unidade_medida}.`
+            );
+          }
+
+          if (lotesDispensadosValidos.length > 0) {
+            const aggMap = new Map<number, { lote_id: number; numero_lote: string; data_validade: string | null; quantidade: number }>();
+            for (const l of lotesDispensadosValidos) {
+              const loteDb = db.prepare('SELECT * FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(l.lote_id, item.produto_id) as any;
+              if (!loteDb) {
+                throw new Error(`Lote #${l.lote_id} não encontrado para "${item.produto_nome}".`);
+              }
+              if (loteDb.data_validade && String(loteDb.data_validade).slice(0, 10) < hojeStr) {
+                throw new Error(`BLOQUEIO DE VENCIMENTO: O lote "${loteDb.numero_lote}" (${item.produto_nome}) venceu em ${loteDb.data_validade}.`);
+              }
+              const prevEntry = aggMap.get(loteDb.id);
+              const novaSomaLote = round4((prevEntry?.quantidade || 0) + l.quantidade);
+              if (!hasSufficientStock(loteDb.quantidade_atual, novaSomaLote)) {
+                throw new Error(
+                  `Saldo insuficiente no lote "${loteDb.numero_lote}" (${item.produto_nome}). Disponível: ${round4(loteDb.quantidade_atual)}, Informado: ${novaSomaLote}.`
+                );
+              }
+              aggMap.set(loteDb.id, {
+                lote_id: loteDb.id,
+                numero_lote: loteDb.numero_lote,
+                data_validade: loteDb.data_validade || null,
+                quantidade: novaSomaLote,
+              });
+            }
+            lotesAtendidosFinais = Array.from(aggMap.values());
+          }
+        }
+      } else {
+        // Etapa pós-baixa (Em separação ou reaberta): movimentar apenas o delta líquido por lote/produto
+        const targetByLote = new Map<number, { lote_id: number | null; numero_lote: string | null; data_validade: string | null; quantidade: number }>();
+
+        if (decisaoFinal === 'aprovado') {
+          if (lotesDispensadosValidos.length > 0) {
+            for (const l of lotesDispensadosValidos) {
+              const loteDb = db.prepare('SELECT * FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(l.lote_id, item.produto_id) as any;
+              if (!loteDb) {
+                throw new Error(`Lote #${l.lote_id} não encontrado para "${item.produto_nome}".`);
+              }
+              const prevEntry = targetByLote.get(loteDb.id);
+              targetByLote.set(loteDb.id, {
+                lote_id: loteDb.id,
+                numero_lote: loteDb.numero_lote,
+                data_validade: loteDb.data_validade || null,
+                quantidade: round4((prevEntry?.quantidade || 0) + l.quantidade),
+              });
+            }
+          } else if (!hasRealLotesProd) {
+            targetByLote.set(0, {
+              lote_id: null,
+              numero_lote: null,
+              data_validade: null,
+              quantidade: qtdTarget,
+            });
+          } else {
+            // Distribuição automática quando produto tem lotes reais e não foram enviados explicitamente
+            for (const [k, v] of netMov.byLote.entries()) {
+              targetByLote.set(k, { ...v });
+            }
+            if (qtdTarget > netMov.totalNet + 0.0001) {
+              let faltante = round4(qtdTarget - netMov.totalNet);
+              const lotesValidos = (db.prepare(`
+                SELECT * FROM lotes_estoque
+                WHERE produto_id = ? AND quantidade_atual > 0
+                  AND UPPER(TRIM(COALESCE(numero_lote, ''))) NOT IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
+                ORDER BY CASE WHEN data_validade IS NULL THEN 1 ELSE 0 END ASC, data_validade ASC, id ASC
+              `).all(item.produto_id) as any[]).filter((l) => !l.data_validade || String(l.data_validade).slice(0, 10) >= hojeStr);
+
+              for (const l of lotesValidos) {
+                if (faltante <= 0.0001) break;
+                const abater = round4(Math.min(round4(l.quantidade_atual), faltante));
+                if (abater > 0.0001) {
+                  const cur = targetByLote.get(l.id);
+                  targetByLote.set(l.id, {
+                    lote_id: l.id,
+                    numero_lote: l.numero_lote,
+                    data_validade: l.data_validade || null,
+                    quantidade: round4((cur?.quantidade || 0) + abater),
+                  });
+                  faltante = round4(faltante - abater);
+                }
+              }
+              if (faltante > 0.0001) {
+                throw new Error(
+                  `Saldo insuficiente nos lotes reais válidos de "${item.produto_nome}" para adicionar +${round4(qtdTarget - netMov.totalNet)} ${item.unidade_medida}.`
+                );
+              }
+            } else if (qtdTarget < netMov.totalNet - 0.0001) {
+              let reduzir = round4(netMov.totalNet - qtdTarget);
+              const keysDesc = Array.from(targetByLote.keys()).reverse();
+              for (const k of keysDesc) {
+                if (reduzir <= 0.0001) break;
+                const cur = targetByLote.get(k)!;
+                const tirar = round4(Math.min(cur.quantidade, reduzir));
+                const novoQ = round4(cur.quantidade - tirar);
+                if (novoQ <= 0.0001) {
+                  targetByLote.delete(k);
+                } else {
+                  targetByLote.set(k, { ...cur, quantidade: novoQ });
+                }
+                reduzir = round4(reduzir - tirar);
+              }
+            }
+          }
+        }
+
+        // Calcula deltas por lote / geral
+        const allKeys = new Set<number>([...netMov.byLote.keys(), ...targetByLote.keys()]);
+        const returns: Array<{ key: number; lote_id: number | null; numero_lote: string | null; data_validade: string | null; qty: number }> = [];
+        const deductions: Array<{ key: number; lote_id: number | null; numero_lote: string | null; data_validade: string | null; qty: number }> = [];
+        let totalReturn = 0;
+        let totalDeduct = 0;
+
+        for (const key of allKeys) {
+          const prevEntry = netMov.byLote.get(key);
+          const nextEntry = targetByLote.get(key);
+          const prevQ = prevEntry?.quantidade || 0;
+          const nextQ = nextEntry?.quantidade || 0;
+          const diff = round4(nextQ - prevQ);
+
+          if (diff < -0.0001) {
+            const retQty = round4(Math.abs(diff));
+            returns.push({
+              key,
+              lote_id: prevEntry?.lote_id ?? null,
+              numero_lote: prevEntry?.numero_lote ?? null,
+              data_validade: prevEntry?.data_validade ?? null,
+              qty: retQty,
+            });
+            totalReturn = round4(totalReturn + retQty);
+          } else if (diff > 0.0001) {
+            deductions.push({
+              key,
+              lote_id: nextEntry?.lote_id ?? null,
+              numero_lote: nextEntry?.numero_lote ?? null,
+              data_validade: nextEntry?.data_validade ?? null,
+              qty: diff,
+            });
+            totalDeduct = round4(totalDeduct + diff);
+          }
+        }
+
+        // Exige confirmação explícita de devolução/estorno ao estoque quando houver redução
+        if (returns.length > 0 && confirmar_devolucao_estoque !== true) {
+          throw new Error(
+            'A alteração reduz quantidade ou substitui lote com baixa já registrada. Marque a confirmação explícita de devolução/estorno físico ao estoque para prosseguir.'
+          );
+        }
+
+        // Valida todas as novas baixas antes de qualquer alteração
+        for (const ded of deductions) {
+          if (ded.lote_id) {
+            const loteDb = db.prepare('SELECT * FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(ded.lote_id, item.produto_id) as any;
+            if (!loteDb) {
+              throw new Error(`Lote #${ded.lote_id} não encontrado para "${item.produto_nome}".`);
+            }
+            if (loteDb.data_validade && String(loteDb.data_validade).slice(0, 10) < hojeStr) {
+              throw new Error(
+                `BLOQUEIO DE VENCIMENTO: O lote "${loteDb.numero_lote}" do produto "${item.produto_nome}" venceu em ${loteDb.data_validade}.`
+              );
+            }
+            if (!hasSufficientStock(loteDb.quantidade_atual, ded.qty)) {
+              throw new Error(
+                `Saldo insuficiente no lote "${loteDb.numero_lote}" (${item.produto_nome}). Disponível: ${round4(loteDb.quantidade_atual)}, Necessário adicional: ${ded.qty}.`
+              );
+            }
+          }
+        }
+
+        const netProdDelta = round4(totalDeduct - totalReturn);
+        if (netProdDelta > 0.0001 && !hasSufficientStock(item.saldo_atual, netProdDelta)) {
+          throw new Error(
+            `Saldo insuficiente em estoque geral para "${item.produto_nome}". Disponível: ${round4(item.saldo_atual)} ${item.unidade_medida}, Baixa adicional necessária: ${netProdDelta} ${item.unidade_medida}.`
+          );
+        }
+
+        const insMovEstorno = db.prepare(`
+          INSERT INTO movimentacoes (
+            tipo, motivo_diverso, produto_id, lote_id, quantidade, centro_custo_id,
+            usuario_id, responsavel_nome, documento_referencia, numero_lote, data_validade, observacao, requisicao_id
+          )
+          VALUES ('estorno_saida', 'Estorno de Requisição', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insMovSaida = db.prepare(`
+          INSERT INTO movimentacoes (
+            tipo, motivo_diverso, produto_id, lote_id, quantidade, centro_custo_id,
+            usuario_id, responsavel_nome, documento_referencia, numero_lote, data_validade, observacao, requisicao_id
+          )
+          VALUES ('saida', 'Atendimento de Requisição', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        // 1) Executa retornos primeiro (preserva histórico original no Kardex com novo estorno_saida)
+        for (const ret of returns) {
+          let loteNumFinal = ret.numero_lote;
+          let loteValFinal = ret.data_validade;
+          if (ret.lote_id) {
+            const loteDb = db.prepare('SELECT * FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(ret.lote_id, item.produto_id) as any;
+            if (loteDb) {
+              loteNumFinal = loteDb.numero_lote;
+              loteValFinal = loteDb.data_validade || null;
+              if (!isPlaceholderLoteNumero(loteDb.numero_lote)) {
+                const novoSaldoLote = safeAddStock(loteDb.quantidade_atual, ret.qty);
+                db.prepare('UPDATE lotes_estoque SET quantidade_atual = ? WHERE id = ?').run(novoSaldoLote, loteDb.id);
+              }
+            }
+          }
+          const prodAtual = db.prepare('SELECT quantidade_atual FROM produtos WHERE id = ?').get(item.produto_id) as any;
+          const novoSaldoProd = safeAddStock(prodAtual.quantidade_atual, ret.qty);
+          db.prepare('UPDATE produtos SET quantidade_atual = ? WHERE id = ?').run(novoSaldoProd, item.produto_id);
+
+          insMovEstorno.run(
+            item.produto_id,
+            ret.lote_id || null,
+            ret.qty,
+            reqRow.centro_custo_id,
+            user.id,
+            user.nome,
+            reqRow.numero_requisicao,
+            loteNumFinal || null,
+            loteValFinal || null,
+            `Estorno por edição individual de item na requisição ${reqRow.numero_requisicao} (${user.nome}): ${justificativaEdicaoFinal}`,
+            id
+          );
+
+          movimentacoesExecutadas.push(
+            `Estorno +${ret.qty} ${item.unidade_medida}${loteNumFinal ? ` (Lote ${loteNumFinal})` : ''}`
+          );
+        }
+
+        // 2) Executa baixas adicionais
+        for (const ded of deductions) {
+          let loteNumFinal = ded.numero_lote;
+          let loteValFinal = ded.data_validade;
+          if (ded.lote_id) {
+            const loteDb = db.prepare('SELECT * FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(ded.lote_id, item.produto_id) as any;
+            if (!loteDb) {
+              throw new Error(`Lote #${ded.lote_id} não encontrado durante a baixa de "${item.produto_nome}".`);
+            }
+            loteNumFinal = loteDb.numero_lote;
+            loteValFinal = loteDb.data_validade || null;
+            const novoSaldoLote = safeSubtractStock(loteDb.quantidade_atual, ded.qty);
+            const resLote = db.prepare(
+              'UPDATE lotes_estoque SET quantidade_atual = ? WHERE id = ? AND ROUND(quantidade_atual, 4) + 0.00001 >= ?'
+            ).run(novoSaldoLote, loteDb.id, ded.qty);
+            if (resLote.changes === 0) {
+              throw new Error(`Falha de concorrência ao debitar lote "${loteDb.numero_lote}".`);
+            }
+          }
+
+          const resProd = db.prepare(
+            'UPDATE produtos SET quantidade_atual = MAX(0, ROUND(quantidade_atual - ?, 4)) WHERE id = ? AND ROUND(quantidade_atual, 4) + 0.00001 >= ?'
+          ).run(ded.qty, item.produto_id, ded.qty);
+          if (resProd.changes === 0) {
+            throw new Error(`Falha de concorrência ao debitar estoque geral de "${item.produto_nome}".`);
+          }
+
+          insMovSaida.run(
+            item.produto_id,
+            ded.lote_id || null,
+            ded.qty,
+            reqRow.centro_custo_id,
+            user.id,
+            user.nome,
+            reqRow.numero_requisicao,
+            loteNumFinal || null,
+            loteValFinal || null,
+            `Baixa adicional por edição individual de item na requisição ${reqRow.numero_requisicao} (${user.nome}): ${justificativaEdicaoFinal}`,
+            id
+          );
+
+          movimentacoesExecutadas.push(
+            `Saída -${ded.qty} ${item.unidade_medida}${loteNumFinal ? ` (Lote ${loteNumFinal})` : ''}`
+          );
+        }
+
+        for (const [, v] of targetByLote.entries()) {
+          if (v.lote_id && v.quantidade > 0) {
+            lotesAtendidosFinais.push({
+              lote_id: v.lote_id,
+              numero_lote: v.numero_lote || 'N/A',
+              data_validade: v.data_validade || null,
+              quantidade: v.quantidade,
+            });
+          }
+        }
+      }
+
+      const novoStatusItem = decisaoFinal === 'negado' ? 'negado' : 'aprovado';
+      const novaQtdAtend = decisaoFinal === 'negado' ? 0 : qtdTarget;
+      const motivoItemFinal =
+        motivoFinal ||
+        (decisaoFinal === 'negado'
+          ? 'Item negado na edição individual.'
+          : 'Item conferido, aprovado e dispensado pelo almoxarifado.');
+      const lotesJsonFinal = lotesAtendidosFinais.length > 0 ? JSON.stringify(lotesAtendidosFinais) : null;
+
+      db.prepare(`
+        UPDATE itens_requisicao
+        SET quantidade_atendida = ?, status_item = ?, analisado_por_id = ?, data_analise = CURRENT_TIMESTAMP,
+            motivo_decisao = ?, lotes_atendidos = ?
+        WHERE id = ? AND requisicao_id = ?
+      `).run(novaQtdAtend, novoStatusItem, user.id, motivoItemFinal, lotesJsonFinal, item.id, id);
+
+      const fmtLotes = (arr: Array<{ numero_lote?: string | null; quantidade?: number }>) =>
+        arr.length > 0
+          ? arr.map((l) => `${l.numero_lote || 'N/A'}: ${l.quantidade ?? 0}`).join(', ')
+          : 'Sem lote específico';
+
+      const movTexto =
+        movimentacoesExecutadas.length > 0
+          ? `Movimentação de estoque: ${movimentacoesExecutadas.join('; ')}.`
+          : shouldMoveStock
+          ? 'Sem alteração líquida de estoque.'
+          : 'Conferência salva sem baixa de estoque.';
+
+      const detalhesHist =
+        `Item EDITADO individualmente por ${user.nome} (${user.perfil.toUpperCase()}): ` +
+        `${item.produto_codigo} - ${item.produto_nome}. ` +
+        `Decisão: ${String(prevStatus).toUpperCase()} → ${novoStatusItem.toUpperCase()} | ` +
+        `Qtd atendida: ${prevQtd} → ${novaQtdAtend} ${item.unidade_medida} (Solicitado: ${item.quantidade_solicitada} ${item.unidade_medida}) | ` +
+        `Lotes: [${fmtLotes(prevLotesList)}] → [${fmtLotes(lotesAtendidosFinais)}]. ${movTexto}`;
+
+      const histInfo = db.prepare(`
+        INSERT INTO historico_requisicoes (
+          requisicao_id, item_requisicao_id, produto_id, usuario_id, acao,
+          status_anterior, status_novo, quantidade_solicitada, quantidade_atendida,
+          detalhes, justificativa
+        ) VALUES (?, ?, ?, ?, 'edicao_item', ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        item.id,
+        item.produto_id,
+        user.id,
+        prevStatus,
+        novoStatusItem,
+        item.quantidade_solicitada,
+        novaQtdAtend,
+        detalhesHist,
+        justificativaEdicaoFinal || motivoItemFinal
+      );
+
+      const updatedRawItem = db.prepare(`
+        SELECT 
+          ir.id, ir.requisicao_id, ir.produto_id, ir.quantidade_solicitada, ir.quantidade_atendida,
+          ir.status_item, ir.analisado_por_id, ir.data_analise, ir.motivo_decisao, ir.lotes_atendidos,
+          u_ana.nome as analisado_por_nome, u_ana.login as analisado_por_login, u_ana.perfil as analisado_por_perfil,
+          p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida, p.tipo,
+          p.quantidade_atual as saldo_atual_estoque, p.valor_unitario
+        FROM itens_requisicao ir
+        JOIN produtos p ON ir.produto_id = p.id
+        LEFT JOIN usuarios u_ana ON ir.analisado_por_id = u_ana.id
+        WHERE ir.id = ?
+      `).get(item.id) as any;
+
+      const enrichedItem = buildEnrichedRequisitionItem(reqRow, updatedRawItem, false, hojeStr);
+
+      const histRow = db.prepare(`
+        SELECT 
+          hr.id, hr.requisicao_id, hr.item_requisicao_id, hr.produto_id, hr.usuario_id,
+          hr.acao, hr.status_anterior, hr.status_novo, hr.quantidade_solicitada, hr.quantidade_atendida,
+          hr.detalhes, hr.justificativa, hr.data_registro,
+          u.nome as usuario_nome, u.login as usuario_login, u.perfil as usuario_perfil,
+          p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida
+        FROM historico_requisicoes hr
+        JOIN usuarios u ON hr.usuario_id = u.id
+        LEFT JOIN produtos p ON hr.produto_id = p.id
+        WHERE hr.id = ?
+      `).get(histInfo.lastInsertRowid);
+
+      const countsRow = db.prepare(`
+        SELECT
+          (SELECT COUNT(*) FROM itens_requisicao WHERE requisicao_id = ?) as total_itens,
+          (SELECT COUNT(*) FROM itens_requisicao WHERE requisicao_id = ? AND status_item = 'aprovado') as itens_aprovados,
+          (SELECT COUNT(*) FROM itens_requisicao WHERE requisicao_id = ? AND status_item = 'negado') as itens_negados
+      `).get(id, id, id) as any;
+
+      return {
+        message:
+          movimentacoesExecutadas.length > 0
+            ? `Item "${item.produto_nome}" atualizado com ajuste de estoque (${movimentacoesExecutadas.join('; ')}).`
+            : `Item "${item.produto_nome}" atualizado individualmente com sucesso.`,
+        item: enrichedItem,
+        historico_novo: histRow,
+        movimentacoes_executadas: movimentacoesExecutadas,
+        requisicao: {
+          id: Number(id),
+          status: reqRow.status,
+          estoque_ja_baixado: getRequisitionTotalNetDeducted(id, reqRow.numero_requisicao) > 0.0001,
+          total_itens: countsRow?.total_itens ?? 0,
+          itens_aprovados: countsRow?.itens_aprovados ?? 0,
+          itens_negados: countsRow?.itens_negados ?? 0,
+        },
+      };
+    });
+
+    if (idempKey) {
+      itemEditIdempotencyCache.set(idempKey, { ts: Date.now(), payload: result });
+    }
+
+    res.json(result);
+  } catch (err: any) {
+    const code = err?.statusCode || 400;
+    res.status(code).json({ error: err.message || 'Erro ao editar item da requisição.' });
+  }
+});
+
 apiRouter.post('/requisicoes/:id/rejeitar', (req, res) => {
   const user = authenticateRequest(req);
   if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
@@ -8310,6 +9174,13 @@ apiRouter.post('/requisicoes/:id/rejeitar', (req, res) => {
     }
     if (reqRow.status !== 'pendente' && reqRow.status !== 'aguardando_atendimento' && reqRow.status !== 'em_separacao') {
       res.status(400).json({ error: `Esta requisição não pode ser rejeitada pois seu status atual é "${reqRow.status}"` });
+      return;
+    }
+
+    if (getRequisitionTotalNetDeducted(id, reqRow.numero_requisicao) > 0.0001) {
+      res.status(400).json({
+        error: 'Esta requisição já possui itens com baixa de estoque realizada. Utilize "EDITAR ITEM" com confirmação de retorno ao estoque para negar ou ajustar os itens.',
+      });
       return;
     }
 
@@ -8401,100 +9272,68 @@ apiRouter.post('/requisicoes/:id/reabrir', (req, res) => {
         throw new Error('Requisição não encontrada');
       }
 
-      if (reqRow.status === 'pendente' || reqRow.status === 'aguardando_atendimento') {
-        throw new Error('Esta requisição já está aberta e aguardando atendimento.');
+      const closedStatuses = ['atendida', 'aprovada_atendida', 'nao_atendida', 'rejeitada'];
+      if (!closedStatuses.includes(reqRow.status)) {
+        throw new Error(
+          `A reabertura para edição só é permitida após o encerramento efetivo da requisição (Atendida ou Não atendida). Status atual: "${reqRow.status}".`
+        );
+      }
+
+      const motivoFinal = motivo_reabertura ? String(motivo_reabertura).trim() : '';
+      if (!motivoFinal) {
+        throw new Error('Informe a justificativa obrigatória para reabrir a requisição para edição.');
       }
 
       const statusAnterior = reqRow.status;
+      const totalNetDeducted = getRequisitionTotalNetDeducted(id, reqRow.numero_requisicao);
 
-      // 1. Busca todos os itens da requisição
-      const itens = db.prepare('SELECT * FROM itens_requisicao WHERE requisicao_id = ?').all(id) as any[];
+      // Reabertura NÃO estorna estoque, NÃO apaga movimentacoes e PRESERVA integralmente todos os itens,
+      // quantidades solicitadas/atendidas, decisões, justificativas e lotes selecionados.
+      const novoStatus: 'em_separacao' | 'aguardando_atendimento' =
+        (statusAnterior === 'nao_atendida' || statusAnterior === 'rejeitada') && totalNetDeducted <= 0.0001
+          ? 'aguardando_atendimento'
+          : 'em_separacao';
 
-      // 2. Se a requisição foi atendida/separada com baixa de estoque, estorna o saldo nos produtos e lotes
-      for (const it of itens) {
-        if (it.status_item === 'aprovado' && it.quantidade_atendida > 0) {
-          // Devolve para os lotes específicos caso existam
-          if (it.lotes_atendidos) {
-            try {
-              const lotesConsumidos = JSON.parse(it.lotes_atendidos);
-              if (Array.isArray(lotesConsumidos)) {
-                for (const l of lotesConsumidos) {
-                  if (l.lote_id && l.quantidade > 0) {
-                    db.prepare('UPDATE lotes_estoque SET quantidade_atual = quantidade_atual + ? WHERE id = ?').run(
-                      l.quantidade,
-                      l.lote_id
-                    );
-                  }
-                }
-              }
-            } catch (e) {
-              console.warn('[Reabrir Requisição] Aviso ao ler lotes_atendidos:', e);
-            }
-          }
-
-          // Devolve a quantidade para o produto geral
-          db.prepare('UPDATE produtos SET quantidade_atual = quantidade_atual + ? WHERE id = ?').run(
-            it.quantidade_atendida,
-            it.produto_id
-          );
-        }
-
-        // Reseta o item para status pendente e quantidade atendida = 0 (mantém quantidade_solicitada)
-        db.prepare(`
-          UPDATE itens_requisicao 
-          SET quantidade_atendida = 0, status_item = 'pendente', analisado_por_id = NULL, data_analise = NULL, motivo_decisao = NULL, lotes_atendidos = NULL
-          WHERE id = ?
-        `).run(it.id);
-      }
-
-      // 3. Remove movimentações de saída associadas a este atendimento
-      db.prepare(`
-        DELETE FROM movimentacoes 
-        WHERE (requisicao_id = ? OR documento_referencia = ?) 
-          AND tipo = 'saida' 
-          AND (motivo_diverso LIKE '%Atendimento%' OR observacao LIKE '%Atendimento%' OR observacao LIKE '%dispensado%')
-      `).run(id, reqRow.numero_requisicao);
-
-      // 4. Volta status da requisição para 'aguardando_atendimento'
       db.prepare(`
         UPDATE requisicoes 
-        SET status = 'aguardando_atendimento', data_atendimento = NULL, almoxarife_id = NULL, motivo_rejeicao = NULL
+        SET status = ?, almoxarife_id = COALESCE(almoxarife_id, ?)
         WHERE id = ?
-      `).run(id);
+      `).run(novoStatus, user.id, id);
 
-      // 5. Registra auditoria da reabertura
-      const motivoFinal = motivo_reabertura?.trim() || 'Reabertura autorizada para conferência e nova dispensação';
       db.prepare(`
         INSERT INTO historico_requisicoes (
           requisicao_id, item_requisicao_id, produto_id, usuario_id, acao,
           status_anterior, status_novo, quantidade_solicitada, quantidade_atendida,
           detalhes, justificativa
-        ) VALUES (?, NULL, NULL, ?, 'reabertura', ?, 'aguardando_atendimento', NULL, NULL, ?, ?)
+        ) VALUES (?, NULL, NULL, ?, 'reabertura', ?, ?, NULL, NULL, ?, ?)
       `).run(
         id,
         user.id,
         statusAnterior,
-        `Requisição ${reqRow.numero_requisicao} REABERTA por ${user.nome} (${user.perfil.toUpperCase()}). Saldo estornado ao estoque para nova separação e conferência.`,
+        novoStatus,
+        `Requisição ${reqRow.numero_requisicao} REABERTA PARA EDIÇÃO por ${user.nome} (${user.perfil.toUpperCase()}). Status anterior: "${statusAnterior}". Quantidades atendidas, decisões, lotes e movimentações do Kardex foram preservados integralmente.`,
         motivoFinal
       );
 
       return {
         numero_requisicao: reqRow.numero_requisicao,
         status_anterior: statusAnterior,
+        status_novo: novoStatus,
       };
     });
 
     res.json({
-      message: `Requisição ${result.numero_requisicao} reaberta com sucesso! Saldo estornado e requisição retornada para Aguardando atendimento.`,
+      message: `Requisição ${result.numero_requisicao} reaberta para edição com todas as conferências, lotes e movimentações preservados.`,
       id,
-      status: 'aguardando_atendimento',
+      status: result.status_novo,
+      status_anterior: result.status_anterior,
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Erro ao reabrir requisição.' });
   }
 });
 
-// Endpoint: Confirmar Entrega do Material -> Transição para 'atendida'
+// Endpoint: Confirmar Entrega do Material -> Transição para 'atendida' (nunca duplica baixa de estoque)
 apiRouter.post('/requisicoes/:id/entregar', (req, res) => {
   const user = authenticateRequest(req);
   if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
@@ -8516,6 +9355,12 @@ apiRouter.post('/requisicoes/:id/entregar', (req, res) => {
         throw new Error('Esta requisição já está finalizada como Atendida.');
       }
 
+      if (reqRow.status !== 'em_separacao') {
+        throw new Error(
+          `A confirmação de entrega só pode ser concluída quando a requisição está "Em separação" (status atual: "${reqRow.status}").`
+        );
+      }
+
       const statusAnterior = reqRow.status;
 
       db.prepare(`
@@ -8527,7 +9372,7 @@ apiRouter.post('/requisicoes/:id/entregar', (req, res) => {
         WHERE id = ?
       `).run(user.id, id);
 
-      const detalhes = `Material entregue e requisição ENCERRADA por ${user.nome} (${user.perfil.toUpperCase()}). Avaliação de atendimento mantida em aberto para o solicitante.${responsavel_recebimento ? ` Recebido por: ${responsavel_recebimento}.` : ''}`;
+      const detalhes = `Material entregue e requisição ENCERRADA por ${user.nome} (${user.perfil.toUpperCase()}). Baixas de estoque previamente registradas mantidas sem duplicidade. Avaliação de atendimento mantida em aberto para o solicitante.${responsavel_recebimento ? ` Recebido por: ${responsavel_recebimento}.` : ''}`;
 
       db.prepare(`
         INSERT INTO historico_requisicoes (
@@ -8587,34 +9432,21 @@ apiRouter.post('/requisicoes/:id/alterar-status', (req, res) => {
         return { id: Number(id), numero_requisicao: reqRow.numero_requisicao, status: novo_status };
       }
 
-      // Se voltar para aguardando_atendimento a partir de em_separacao/atendida, estorna estoque
-      if (novo_status === 'aguardando_atendimento' && (statusAnterior === 'em_separacao' || statusAnterior === 'atendida' || statusAnterior === 'aprovada_atendida')) {
-        const itens = db.prepare('SELECT * FROM itens_requisicao WHERE requisicao_id = ?').all(id) as any[];
-        for (const it of itens) {
-          if (it.quantidade_atendida > 0) {
-            if (it.lotes_atendidos) {
-              try {
-                const lotes = JSON.parse(it.lotes_atendidos);
-                for (const l of lotes) {
-                  if (l.lote_id && l.quantidade > 0) {
-                    db.prepare('UPDATE lotes_estoque SET quantidade_atual = quantidade_atual + ? WHERE id = ?').run(l.quantidade, l.lote_id);
-                  }
-                }
-              } catch {}
-            }
-            db.prepare('UPDATE produtos SET quantidade_atual = quantidade_atual + ? WHERE id = ?').run(it.quantidade_atendida, it.produto_id);
-          }
-          db.prepare("UPDATE itens_requisicao SET quantidade_atendida = 0, status_item = 'pendente', lotes_atendidos = NULL WHERE id = ?").run(it.id);
-        }
-        db.prepare("DELETE FROM movimentacoes WHERE (requisicao_id = ? OR documento_referencia = ?) AND tipo = 'saida'").run(id, reqRow.numero_requisicao);
+      const totalNetDeducted = getRequisitionTotalNetDeducted(id, reqRow.numero_requisicao);
+
+      // Protege histórico do Kardex e decisões individuais: nunca apaga movimentacoes ou zera itens
+      if (novo_status === 'aguardando_atendimento' && totalNetDeducted > 0.0001) {
+        throw new Error(
+          'Esta requisição já possui baixa de estoque registrada no Kardex. Para preservar as quantidades, lotes e histórico, mantenha a requisição em "Em separação" (ou utilize Reabrir para Edição) e edite apenas os itens necessários via "EDITAR ITEM".'
+        );
       }
 
       db.prepare(`
         UPDATE requisicoes 
         SET status = ?, almoxarife_id = COALESCE(almoxarife_id, ?),
-            data_atendimento = CASE WHEN ? = 'atendida' OR ? = 'em_separacao' THEN CURRENT_TIMESTAMP ELSE data_atendimento END,
+            data_atendimento = CASE WHEN ? = 'atendida' OR ? = 'em_separacao' THEN COALESCE(data_atendimento, CURRENT_TIMESTAMP) ELSE data_atendimento END,
             avaliacao_status = CASE WHEN ? = 'atendida' THEN COALESCE(avaliacao_status, 'pendente') ELSE avaliacao_status END,
-            motivo_rejeicao = CASE WHEN ? = 'nao_atendida' THEN ? ELSE motivo_rejeicao END
+            motivo_rejeicao = CASE WHEN ? = 'nao_atendida' THEN COALESCE(?, motivo_rejeicao) ELSE motivo_rejeicao END
         WHERE id = ?
       `).run(novo_status, user.id, novo_status, novo_status, novo_status, novo_status, justificativa || null, id);
 
@@ -8639,7 +9471,7 @@ apiRouter.post('/requisicoes/:id/alterar-status', (req, res) => {
         user.id,
         statusAnterior,
         novo_status,
-        `Etapa da requisição alterada por ${user.nome} (${user.perfil.toUpperCase()}) de "${statusNomes[statusAnterior] || statusAnterior}" para "${statusNomes[novo_status]}".`,
+        `Etapa da requisição alterada por ${user.nome} (${user.perfil.toUpperCase()}) de "${statusNomes[statusAnterior] || statusAnterior}" para "${statusNomes[novo_status]}". Itens e movimentações existentes preservados.`,
         justificativa ? String(justificativa).trim() : null
       );
 
@@ -8674,13 +9506,21 @@ apiRouter.post('/requisicoes/:id/salvar-rascunho', (req, res) => {
   const { decisoes_itens, observacao_atendimento, prioridade } = req.body || {};
 
   try {
-    runInTransaction(() => {
+    const statusAtual = runInTransaction(() => {
       const reqRow = db.prepare('SELECT * FROM requisicoes WHERE id = ?').get(id) as any;
       if (!reqRow) {
         throw new Error('Requisição não encontrada');
       }
-      if (reqRow.status !== 'pendente' && reqRow.status !== 'aguardando_atendimento' && reqRow.status !== 'em_separacao') {
-        throw new Error('Apenas requisições abertas ou em separação podem ter rascunho de conferência salvo');
+      if (reqRow.status !== 'pendente' && reqRow.status !== 'aguardando_atendimento') {
+        throw new Error(
+          'Rascunho em lote é permitido apenas enquanto a requisição está aguardando atendimento sem baixa de estoque. Para alterar itens em separação, utilize "EDITAR ITEM".'
+        );
+      }
+
+      if (getRequisitionTotalNetDeducted(id, reqRow.numero_requisicao) > 0.0001) {
+        throw new Error(
+          'Esta requisição já possui baixa de estoque registrada. Utilize "EDITAR ITEM" para alterar itens individualmente.'
+        );
       }
 
       if (prioridade === 'normal' || prioridade === 'urgente') {
@@ -8718,18 +9558,22 @@ apiRouter.post('/requisicoes/:id/salvar-rascunho', (req, res) => {
           requisicao_id, item_requisicao_id, produto_id, usuario_id, acao,
           status_anterior, status_novo, quantidade_solicitada, quantidade_atendida,
           detalhes, justificativa
-        ) VALUES (?, NULL, NULL, ?, 'salvar_rascunho', 'pendente', 'pendente', NULL, NULL, ?, NULL)
+        ) VALUES (?, NULL, NULL, ?, 'salvar_rascunho', ?, ?, NULL, NULL, ?, NULL)
       `).run(
         id,
         user.id,
+        reqRow.status,
+        reqRow.status,
         `Conferência parcial salva em rascunho por ${user.nome} (${user.perfil.toUpperCase()}). Saldo em estoque não foi debitado.`
       );
+
+      return reqRow.status;
     });
 
     res.json({
       message: 'Rascunho de conferência salvo com sucesso!',
       id,
-      status: 'pendente',
+      status: statusAtual,
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Erro ao salvar rascunho.' });

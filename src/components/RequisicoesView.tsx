@@ -35,7 +35,10 @@ import {
   Save,
   Unlock,
   Calendar,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Pencil,
+  Maximize2,
+  Minimize2
 } from 'lucide-react';
 import type {
   Requisicao,
@@ -109,8 +112,16 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
     return status === 'aguardando_atendimento' || status === 'pendente' || status === 'em_separacao';
   };
 
+  const isReqPreBaixa = (status?: string): boolean => {
+    return status === 'aguardando_atendimento' || status === 'pendente';
+  };
+
   const isReqFinalizada = (status?: string): boolean => {
     return status === 'atendida' || status === 'aprovada_atendida' || status === 'nao_atendida' || status === 'rejeitada' || status === 'cancelada';
+  };
+
+  const canReabrirRequisicao = (status?: string): boolean => {
+    return status === 'atendida' || status === 'aprovada_atendida' || status === 'nao_atendida' || status === 'rejeitada';
   };
 
   const activeFiltersCount = useMemo(() => {
@@ -273,6 +284,20 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
   const [isStatusModalOpen, setIsStatusModalOpen] = useState(false);
   const [targetStatusToChange, setTargetStatusToChange] = useState<string>('em_separacao');
   const [justificativaStatusChange, setJustificativaStatusChange] = useState<string>('');
+  const [isModalMaximized, setIsModalMaximized] = useState(false);
+  const detailScrollRef = useRef<HTMLDivElement | null>(null);
+  const itemsTableScrollRef = useRef<HTMLDivElement | null>(null);
+  const [editingItemDraft, setEditingItemDraft] = useState<{
+    itemId: number;
+    decisao: 'aprovado' | 'negado';
+    quantidade_atendida: number;
+    motivo_decisao: string;
+    justificativa_edicao: string;
+    lotes_distribuicao: Record<number, number>;
+    confirmar_devolucao_estoque: boolean;
+  } | null>(null);
+  const [isSavingItemEdit, setIsSavingItemEdit] = useState(false);
+  const editRequestIdRef = useRef<string | null>(null);
 
   const { toast } = useToast();
 
@@ -644,6 +669,7 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
     setActionError(null);
     setReqDetails(null);
     setItemDecisoes({});
+    setEditingItemDraft(null);
 
     try {
       const res = await fetch(`/api/requisicoes/${req.id}`, {
@@ -977,9 +1003,221 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
     }
   };
 
-  // Ação Almoxarife: Reabrir Requisição Atendida/Rejeitada para Edição
+  // Auxiliares para Edição Individual de Item
+  const handleIniciarEdicaoItem = (it: ItemRequisicao) => {
+    const decAtual = itemDecisoes[it.id];
+    const lotes = it.lotes_disponiveis || [];
+    const dist: Record<number, number> = {};
+
+    if (decAtual?.lotes_distribuicao && Object.keys(decAtual.lotes_distribuicao).length > 0) {
+      for (const l of lotes) {
+        dist[l.id] = Number(decAtual.lotes_distribuicao[l.id] ?? 0);
+      }
+    } else if (Array.isArray(it.lotes_atendidos) && it.lotes_atendidos.length > 0) {
+      for (const l of lotes) {
+        const found = it.lotes_atendidos.find((la) => Number(la.lote_id) === Number(l.id));
+        dist[l.id] = found ? Number(found.quantidade || 0) : 0;
+      }
+    } else if (Array.isArray(it.lotes_baixados) && it.lotes_baixados.length > 0) {
+      for (const l of lotes) {
+        const found = it.lotes_baixados.find((la) => Number(la.lote_id) === Number(l.id));
+        dist[l.id] = found ? Number(found.quantidade || 0) : 0;
+      }
+    }
+
+    const decisaoInicial: 'aprovado' | 'negado' =
+      it.status_item === 'negado'
+        ? 'negado'
+        : it.status_item === 'aprovado'
+        ? 'aprovado'
+        : decAtual?.decisao || 'aprovado';
+
+    const qtdInicial =
+      it.status_item === 'aprovado' || it.status_item === 'negado'
+        ? Number(it.quantidade_atendida ?? 0)
+        : Number(decAtual?.quantidade_atendida ?? it.quantidade_solicitada);
+
+    editRequestIdRef.current =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `edit-${it.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    setActionError(null);
+    setEditingItemDraft({
+      itemId: it.id,
+      decisao: decisaoInicial,
+      quantidade_atendida: qtdInicial,
+      motivo_decisao:
+        it.motivo_decisao ??
+        decAtual?.motivo_decisao ??
+        (decisaoInicial === 'negado' ? '' : 'Item conferido, aprovado e dispensado pelo almoxarifado.'),
+      justificativa_edicao: '',
+      lotes_distribuicao: dist,
+      confirmar_devolucao_estoque: false,
+    });
+  };
+
+  const hasStockReductionOnDraft = (it: ItemRequisicao, draft: NonNullable<typeof editingItemDraft>): boolean => {
+    const jaBaixadoTotal = Number(it.saldo_baixado_estoque || 0);
+    if (jaBaixadoTotal <= 0.0001) return false;
+    if (draft.decisao === 'negado') return true;
+    const lotes = it.lotes_disponiveis || [];
+    if (lotes.length > 0) {
+      const baixados = it.lotes_baixados || [];
+      for (const lb of baixados) {
+        const novoQtd = Number(draft.lotes_distribuicao?.[lb.lote_id] || 0);
+        if (novoQtd < Number(lb.quantidade) - 0.0001) return true;
+      }
+      return false;
+    }
+    return Number(draft.quantidade_atendida || 0) < jaBaixadoTotal - 0.0001;
+  };
+
+  const handleSalvarEdicaoItem = async (it: ItemRequisicao) => {
+    if (!selectedReq || !reqDetails || !editingItemDraft || editingItemDraft.itemId !== it.id || isSavingItemEdit) return;
+
+    const draftEdit = editingItemDraft;
+    const requiresStockMovement = Boolean(it.ja_teve_baixa || selectedReq.status === 'em_separacao');
+    const hasReduction = hasStockReductionOnDraft(it, draftEdit);
+
+    if (draftEdit.decisao === 'aprovado' && Number(draftEdit.quantidade_atendida) <= 0) {
+      const msg = `A quantidade atendida para "${it.produto_nome}" deve ser maior que zero quando aprovado (ou marque como Negado).`;
+      setActionError(msg);
+      toast.error('Quantidade Inválida', msg);
+      return;
+    }
+    if (draftEdit.decisao === 'negado' && !draftEdit.motivo_decisao.trim()) {
+      const msg = `Informe o motivo/parecer técnico para negar o item "${it.produto_nome}".`;
+      setActionError(msg);
+      toast.error('Parecer Obrigatório', msg);
+      return;
+    }
+    if (requiresStockMovement && !draftEdit.justificativa_edicao.trim()) {
+      const msg = 'Informe a justificativa da alteração para salvar a edição deste item.';
+      setActionError(msg);
+      toast.error('Justificativa Obrigatória', msg);
+      return;
+    }
+    if (hasReduction && !draftEdit.confirmar_devolucao_estoque) {
+      const msg = 'Marque a confirmação explícita de retorno/estorno físico ao estoque para reduzir quantidades ou substituir lotes já baixados.';
+      setActionError(msg);
+      toast.error('Confirmação de Estorno Obrigatória', msg);
+      return;
+    }
+
+    const lotesDispensadosPayload: Array<{
+      lote_id: number;
+      numero_lote: string;
+      data_validade?: string | null;
+      quantidade: number;
+    }> = [];
+
+    if (draftEdit.decisao === 'aprovado' && draftEdit.lotes_distribuicao) {
+      for (const [lIdStr, qtd] of Object.entries(draftEdit.lotes_distribuicao)) {
+        const q = Number(qtd);
+        if (q > 0) {
+          const lotObj = it.lotes_disponiveis?.find((l) => Number(l.id) === Number(lIdStr));
+          lotesDispensadosPayload.push({
+            lote_id: Number(lIdStr),
+            numero_lote: lotObj?.numero_lote || '',
+            data_validade: lotObj?.data_validade || null,
+            quantidade: q,
+          });
+        }
+      }
+    }
+
+    const prevModalScroll = detailScrollRef.current?.scrollTop ?? 0;
+    const prevTableScroll = itemsTableScrollRef.current?.scrollTop ?? 0;
+
+    setIsSavingItemEdit(true);
+    setActionError(null);
+
+    try {
+      const res = await fetch(`/api/requisicoes/${selectedReq.id}/itens/${it.id}`, {
+        method: 'PATCH',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          decisao: draftEdit.decisao,
+          quantidade_atendida: draftEdit.decisao === 'aprovado' ? Number(draftEdit.quantidade_atendida) : 0,
+          motivo_decisao: draftEdit.motivo_decisao.trim(),
+          justificativa_edicao: draftEdit.justificativa_edicao.trim(),
+          lotes_dispensados: lotesDispensadosPayload.length > 0 ? lotesDispensadosPayload : undefined,
+          confirmar_devolucao_estoque: draftEdit.confirmar_devolucao_estoque,
+          expected_quantidade_atendida: it.quantidade_atendida,
+          expected_status_item: it.status_item || 'pendente',
+          client_request_id: editRequestIdRef.current,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Erro ao salvar alteração individual do item.');
+      }
+
+      const updatedItem: ItemRequisicao = data.item;
+      const newDist: Record<number, number> = {};
+      if (Array.isArray(updatedItem.lotes_atendidos)) {
+        for (const la of updatedItem.lotes_atendidos) {
+          if (la.lote_id) newDist[Number(la.lote_id)] = Number(la.quantidade || 0);
+        }
+      }
+
+      // Atualiza SOMENTE o item editado e anexa o evento ao histórico, preservando os demais itens e o scroll
+      setReqDetails((prev) => {
+        if (!prev) return prev;
+        const nextHist =
+          data.historico_novo && !prev.historico?.some((h) => h.id === data.historico_novo.id)
+            ? [...(prev.historico || []), data.historico_novo]
+            : prev.historico || [];
+        return {
+          ...prev,
+          requisicao: {
+            ...prev.requisicao,
+            ...(data.requisicao || {}),
+          },
+          itens: prev.itens.map((row) => (row.id === updatedItem.id ? updatedItem : row)),
+          historico: nextHist,
+        };
+      });
+
+      setItemDecisoes((prev) => ({
+        ...prev,
+        [updatedItem.id]: {
+          decisao: updatedItem.status_item === 'negado' ? 'negado' : 'aprovado',
+          quantidade_atendida: Number(updatedItem.quantidade_atendida ?? 0),
+          motivo_decisao: updatedItem.motivo_decisao || '',
+          lotes_distribuicao: newDist,
+        },
+      }));
+
+      setEditingItemDraft(null);
+      toast.success('Item Atualizado', data.message || `Item "${it.produto_nome}" atualizado com sucesso.`);
+      onRefresh();
+
+      requestAnimationFrame(() => {
+        if (detailScrollRef.current) detailScrollRef.current.scrollTop = prevModalScroll;
+        if (itemsTableScrollRef.current) itemsTableScrollRef.current.scrollTop = prevTableScroll;
+      });
+    } catch (err: any) {
+      const msg = err.message || 'Falha ao salvar alteração individual do item.';
+      setActionError(msg);
+      toast.error('Erro ao Editar Item', msg);
+    } finally {
+      setIsSavingItemEdit(false);
+    }
+  };
+
+  // Ação Almoxarife: Reabrir Requisição Atendida/Rejeitada para Edição (sem estorno automático)
   const handleReabrirRequisicao = async () => {
     if (!selectedReq) return;
+
+    if (!motivoReabertura.trim()) {
+      const msg = 'Informe a justificativa obrigatória para reabrir a requisição.';
+      setActionError(msg);
+      toast.error('Justificativa Obrigatória', msg);
+      return;
+    }
 
     setIsProcessing(true);
     setActionError(null);
@@ -989,7 +1227,7 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          motivo_reabertura: motivoReabertura.trim() || 'Reabertura para nova conferência e ajuste de dispensação',
+          motivo_reabertura: motivoReabertura.trim(),
         }),
       });
 
@@ -999,17 +1237,17 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
       }
 
       toast.success(
-        'Requisição Reaberta com Sucesso',
-        data.message || `A requisição ${selectedReq.numero_requisicao} foi reaberta. O estoque foi estornado e a requisição está livre para nova conferência.`
+        'Requisição Reaberta para Edição',
+        data.message || `A requisição ${selectedReq.numero_requisicao} foi reaberta preservando todas as quantidades, lotes e movimentações.`
       );
 
       setIsReopenModalOpen(false);
       setMotivoReabertura('');
 
+      const novoStatus = (data.status || 'em_separacao') as any;
       const updatedReq = {
         ...selectedReq,
-        status: 'aguardando_atendimento' as any,
-        data_atendimento: null,
+        status: novoStatus,
       };
       setSelectedReq(updatedReq);
       await handleAbrirAnalise(updatedReq, 'conferencia');
@@ -2106,9 +2344,15 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
           MODAL DE ANÁLISE / ATENDIMENTO DO ALMOXARIFE E LOG DE AUDITORIA POR ITEM
          ========================================================================= */}
       {selectedReq && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn">
-          <div className="bg-white rounded-xl shadow-2xl border border-slate-300 w-full max-w-5xl max-h-[92vh] flex flex-col overflow-visible">
-            <div className="px-6 py-4 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
+        <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm animate-fadeIn ${isModalMaximized ? 'p-0' : 'p-2 sm:p-4'}`}>
+          <div
+            className={`bg-white shadow-2xl flex flex-col overflow-hidden transition-all ${
+              isModalMaximized
+                ? 'w-screen h-screen max-w-none max-h-none rounded-none border-0'
+                : 'w-[96vw] max-w-[96vw] h-[94vh] max-h-[94vh] rounded-xl border border-slate-300'
+            }`}
+          >
+            <div className="px-5 py-3.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between shrink-0">
               <div>
                 <span className="text-[10px] font-bold uppercase tracking-wider bg-teal-100 text-teal-800 px-2 py-0.5 rounded">
                   Conferência de Dispensação e Trilha de Auditoria Hospitalar
@@ -2118,21 +2362,38 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                 </h2>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setSelectedReq(null)}
-                className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setIsModalMaximized((v) => !v)}
+                  title={isModalMaximized ? 'Restaurar tamanho padrão (96%)' : 'Maximizar janela (tela cheia)'}
+                  className="px-2.5 py-1.5 text-slate-600 hover:text-slate-900 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-semibold border border-slate-300 bg-white"
+                >
+                  {isModalMaximized ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                  <span className="hidden sm:inline">{isModalMaximized ? 'Restaurar' : 'Maximizar'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedReq(null);
+                    setReqDetails(null);
+                    setEditingItemDraft(null);
+                  }}
+                  title="Fechar janela"
+                  className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             {/* Abas do Modal: 1. Conferência e Decisão por Item | 2. Log de Auditoria e Histórico */}
-            <div className="flex border-b border-slate-200 px-6 bg-slate-50">
+            <div className="flex border-b border-slate-200 px-6 bg-slate-50 shrink-0 overflow-x-auto">
               <button
                 type="button"
                 onClick={() => setActiveDetailTab('conferencia')}
-                className={`px-4 py-3 text-xs font-bold uppercase tracking-wider border-b-2 flex items-center gap-2 transition-all cursor-pointer ${
+                className={`px-4 py-3 text-xs font-bold uppercase tracking-wider border-b-2 flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap ${
                   activeDetailTab === 'conferencia'
                     ? 'border-[#00237D] text-[#00237D] bg-white'
                     : 'border-transparent text-slate-500 hover:text-slate-700'
@@ -2148,7 +2409,7 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
               <button
                 type="button"
                 onClick={() => setActiveDetailTab('historico')}
-                className={`px-4 py-3 text-xs font-bold uppercase tracking-wider border-b-2 flex items-center gap-2 transition-all cursor-pointer ${
+                className={`px-4 py-3 text-xs font-bold uppercase tracking-wider border-b-2 flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap ${
                   activeDetailTab === 'historico'
                     ? 'border-[#00237D] text-[#00237D] bg-white'
                     : 'border-transparent text-slate-500 hover:text-slate-700'
@@ -2162,7 +2423,7 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-6 space-y-6">
+            <div ref={detailScrollRef} className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5">
               {actionError && (
                 <div className="p-3.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -2325,7 +2586,7 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                       </p>
                     </div>
 
-                    {isAlmoxarifeOrAdmin && isReqEmAberto(selectedReq.status) && reqDetails?.itens && (
+                    {isAlmoxarifeOrAdmin && isReqPreBaixa(selectedReq.status) && reqDetails?.itens && (
                       <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
@@ -2362,9 +2623,14 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                     )}
                   </div>
 
-                  <div className="border border-slate-200 rounded-lg overflow-hidden">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-slate-100 text-slate-700 font-bold uppercase tracking-wider border-b border-slate-200">
+                  <div
+                    ref={itemsTableScrollRef}
+                    className={`border border-slate-200 rounded-lg overflow-auto ${
+                      isModalMaximized ? 'max-h-[70vh]' : 'max-h-[60vh]'
+                    }`}
+                  >
+                    <table className="w-full min-w-[980px] text-left text-xs">
+                      <thead className="bg-slate-100 text-slate-700 font-bold uppercase tracking-wider border-b border-slate-200 sticky top-0 z-10 shadow-2xs">
                         <tr>
                           <th className="py-2.5 px-3">Código / Produto</th>
                           <th className="py-2.5 px-3 text-center">UN</th>
@@ -2385,7 +2651,17 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                             motivo_decisao: '',
                             lotes_distribuicao: {},
                           };
-                          const suficiente = saldo >= (isReqEmAberto(selectedReq.status) ? dec.quantidade_atendida : it.quantidade_solicitada);
+                          const isEditingThisItem = Boolean(editingItemDraft && editingItemDraft.itemId === it.id);
+                          const isBatchModeRow = isAlmoxarifeOrAdmin && isReqPreBaixa(selectedReq.status) && !isEditingThisItem;
+                          const isEditableRow = isEditingThisItem || isBatchModeRow;
+
+                          const activeQtdDisplay = isEditingThisItem
+                            ? editingItemDraft!.quantidade_atendida
+                            : isBatchModeRow
+                            ? dec.quantidade_atendida
+                            : it.quantidade_atendida;
+
+                          const suficiente = saldo >= (isReqEmAberto(selectedReq.status) ? activeQtdDisplay : it.quantidade_solicitada);
                           const statusAuditado = it.status_item || (
                             selectedReq.status === 'aprovada_atendida' || selectedReq.status === 'atendida'
                               ? 'aprovado'
@@ -2399,7 +2675,6 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                           const singleLot = hasSingleLot ? lotes[0] : null;
                           const isFracionavel = isUnidadeFracionavel(it.unidade_medida);
 
-                          // Parse seguro dos lotes atendidos quando já finalizada
                           let lotesAtendidosList: any[] = [];
                           if (Array.isArray(it.lotes_atendidos)) {
                             lotesAtendidosList = it.lotes_atendidos;
@@ -2411,46 +2686,129 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                             }
                           }
 
+                          const activeDecisao = isEditingThisItem
+                            ? editingItemDraft!.decisao
+                            : dec.decisao;
+                          const activeMotivo = isEditingThisItem
+                            ? editingItemDraft!.motivo_decisao
+                            : dec.motivo_decisao;
+                          const activeLotesDist = isEditingThisItem
+                            ? editingItemDraft!.lotes_distribuicao
+                            : dec.lotes_distribuicao;
+
+                          const getMaxForLot = (l: typeof lotes[number]) => {
+                            if (isEditingThisItem && it.ja_teve_baixa) {
+                              return Number((Number(l.quantidade_atual || 0) + Number(l.ja_dispensado || 0)).toFixed(4));
+                            }
+                            return Number(l.quantidade_atual || 0);
+                          };
+
+                          const getMaxForGeneralItem = () => {
+                            if (isEditingThisItem && it.ja_teve_baixa) {
+                              return Number((Number(saldo || 0) + Number(it.saldo_baixado_estoque || 0)).toFixed(4));
+                            }
+                            return Number(saldo ?? 999999);
+                          };
+
+                          const updateActiveItemQty = (newQty: number) => {
+                            const q = Math.max(0, newQty);
+                            if (isEditingThisItem) {
+                              setEditingItemDraft((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      quantidade_atendida: q,
+                                      decisao: q > 0 ? 'aprovado' : prev.decisao,
+                                    }
+                                  : prev
+                              );
+                            } else {
+                              handleItemQuantityChange(it.id, q);
+                            }
+                          };
+
+                          const updateActiveLotQty = (loteId: number, newQty: number) => {
+                            const q = Math.max(0, newQty);
+                            if (isEditingThisItem) {
+                              setEditingItemDraft((prev) => {
+                                if (!prev) return prev;
+                                const updatedDist = { ...(prev.lotes_distribuicao || {}), [loteId]: q };
+                                const soma = Number(Object.values(updatedDist).reduce((a, b) => a + b, 0).toFixed(4));
+                                return {
+                                  ...prev,
+                                  quantidade_atendida: soma,
+                                  lotes_distribuicao: updatedDist,
+                                  decisao: soma > 0 ? 'aprovado' : prev.decisao,
+                                };
+                              });
+                            } else {
+                              handleLotQuantityChange(it.id, loteId, q);
+                            }
+                          };
+
+                          const requiresJustificativaEdit = Boolean(it.ja_teve_baixa || selectedReq.status === 'em_separacao');
+                          const draftHasReduction = isEditingThisItem && hasStockReductionOnDraft(it, editingItemDraft!);
+                          const prevBaixado = Number(it.saldo_baixado_estoque || 0);
+                          const novoTargetVal = isEditingThisItem
+                            ? editingItemDraft!.decisao === 'negado'
+                              ? 0
+                              : Number(editingItemDraft!.quantidade_atendida || 0)
+                            : 0;
+                          const deltaPreview = Number((novoTargetVal - prevBaixado).toFixed(4));
+
                           return (
                             <React.Fragment key={it.id}>
                               <tr
                                 className={
-                                  isReqEmAberto(selectedReq.status) && isAlmoxarifeOrAdmin
-                                    ? dec.decisao === 'negado'
+                                  isEditingThisItem
+                                    ? 'bg-indigo-50/70 ring-1 ring-inset ring-indigo-300'
+                                    : isReqEmAberto(selectedReq.status) && isAlmoxarifeOrAdmin
+                                    ? (isBatchModeRow ? dec.decisao === 'negado' : statusAuditado === 'negado')
                                       ? 'bg-rose-50/40'
                                       : 'bg-emerald-50/15'
                                     : 'hover:bg-slate-50'
                                 }
                               >
-                                <td className="py-2.5 px-3">
-                                  <div className="font-mono font-bold text-slate-800">{it.produto_codigo}</div>
+                                <td className="py-2.5 px-3 align-top">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-mono font-bold text-slate-800">{it.produto_codigo}</span>
+                                    {!isRequisitante && it.ja_teve_baixa && (
+                                      <span className="text-[10px] font-bold bg-teal-100 text-teal-800 border border-teal-300 px-1.5 py-0.2 rounded">
+                                        Estoque baixado: {it.saldo_baixado_estoque} {it.unidade_medida}
+                                      </span>
+                                    )}
+                                    {isEditingThisItem && (
+                                      <span className="text-[10px] font-bold bg-indigo-600 text-white px-1.5 py-0.2 rounded uppercase">
+                                        Em Edição Individual
+                                      </span>
+                                    )}
+                                  </div>
                                   <div className="text-slate-700 font-medium">{it.produto_nome}</div>
 
-                                  {/* Visibilidade restrita: Requisitantes NÃO visualizam lotes, validades ou saldos de lotes */}
                                   {!isRequisitante && (
                                     <>
-                                      {/* Caso 1: Produto com lote único em análise */}
-                                      {isReqEmAberto(selectedReq.status) && hasSingleLot && singleLot && (
+                                      {isEditableRow && hasSingleLot && singleLot && (
                                         <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
                                           <Tag className="w-3 h-3 text-emerald-600 shrink-0" />
-                                          <span>Lote único selecionado: <strong>{singleLot.numero_lote}</strong></span>
+                                          <span>Lote: <strong>{singleLot.numero_lote}</strong></span>
                                           <span>•</span>
                                           <span>Val: {formatDataValidade(singleLot.data_validade)}</span>
                                           <span>•</span>
-                                          <span>Saldo do Lote: <strong>{singleLot.quantidade_atual} {it.unidade_medida}</strong></span>
+                                          <span>
+                                            Saldo do Lote: <strong>{singleLot.quantidade_atual} {it.unidade_medida}</strong>
+                                            {singleLot.ja_dispensado ? ` (+${singleLot.ja_dispensado} já separado)` : ''}
+                                          </span>
                                         </div>
                                       )}
 
-                                      {/* Caso 2: Produto com múltiplos lotes em análise */}
-                                      {isReqEmAberto(selectedReq.status) && hasMultipleLots && (
+                                      {isEditableRow && hasMultipleLots && (
                                         <div className="mt-1 flex items-center gap-1.5 text-[11px] font-medium text-teal-800 bg-teal-50 px-2 py-0.5 rounded border border-teal-200">
                                           <Layers className="w-3 h-3 text-teal-600 shrink-0" />
-                                          <span>{lotes.length} lotes disponíveis com saldo (Sugestão FEFO ativa abaixo)</span>
+                                          <span>{lotes.length} lote(s) disponíveis para seleção abaixo</span>
                                         </div>
                                       )}
 
-                                      {/* Caso 3: Produto atendido com registro de lotes dispensados */}
-                                      {(selectedReq.status === 'aprovada_atendida' || selectedReq.status === 'atendida' || selectedReq.status === 'em_separacao') && lotesAtendidosList.length > 0 && (
+                                      {!isEditableRow && lotesAtendidosList.length > 0 && (
                                         <div className="mt-1 flex flex-wrap items-center gap-1.5">
                                           {lotesAtendidosList.map((la: any, laIdx: number) => (
                                             <div
@@ -2470,48 +2828,51 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                   )}
                                 </td>
 
-                                <td className="py-2.5 px-3 text-center font-bold text-slate-600">{it.unidade_medida}</td>
+                                <td className="py-2.5 px-3 text-center font-bold text-slate-600 align-top">{it.unidade_medida}</td>
 
                                 {!isRequisitante && (
-                                  <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-700">
+                                  <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-700 align-top">
                                     <div>{saldo}</div>
                                     {isReqEmAberto(selectedReq.status) && (
                                       <span
                                         className={`text-[10px] font-semibold ${
-                                          suficiente ? 'text-emerald-700' : 'text-rose-700'
+                                          suficiente || (isEditingThisItem && getMaxForGeneralItem() >= activeQtdDisplay)
+                                            ? 'text-emerald-700'
+                                            : 'text-rose-700'
                                         }`}
                                       >
-                                        {suficiente ? 'Disponível' : 'Insuficiente'}
+                                        {suficiente || (isEditingThisItem && getMaxForGeneralItem() >= activeQtdDisplay)
+                                          ? 'Disponível'
+                                          : 'Insuficiente'}
                                       </span>
                                     )}
                                   </td>
                                 )}
 
-                                <td className="py-2.5 px-3 text-right font-mono font-bold text-teal-800">
+                                <td className="py-2.5 px-3 text-right font-mono font-bold text-teal-800 align-top">
                                   {it.quantidade_solicitada}
                                 </td>
 
-                                {/* Coluna Qtd Atendida com Stepper e Ponderação */}
-                                <td className="py-2.5 px-3 text-right font-mono font-bold">
-                                  {isAlmoxarifeOrAdmin && isReqEmAberto(selectedReq.status) ? (
-                                    dec.decisao === 'aprovado' ? (
+                                {/* Coluna Qtd Atendida */}
+                                <td className="py-2.5 px-3 text-right font-mono font-bold align-top">
+                                  {isEditableRow ? (
+                                    activeDecisao === 'aprovado' ? (
                                       hasMultipleLots ? (
-                                        /* Para múltiplos lotes: mostra a soma total dos lotes escolhidos */
                                         <div className="flex flex-col items-end gap-1">
                                           <div className="font-mono text-sm font-bold text-teal-800">
-                                            {dec.quantidade_atendida} {it.unidade_medida}
+                                            {activeQtdDisplay} {it.unidade_medida}
                                           </div>
-                                          {dec.quantidade_atendida === it.quantidade_solicitada ? (
+                                          {activeQtdDisplay === it.quantidade_solicitada ? (
                                             <span className="text-[10px] text-emerald-700 font-semibold bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
-                                              Integral ({dec.quantidade_atendida})
+                                              Integral ({activeQtdDisplay})
                                             </span>
-                                          ) : dec.quantidade_atendida > it.quantidade_solicitada ? (
+                                          ) : activeQtdDisplay > it.quantidade_solicitada ? (
                                             <span className="text-[10px] text-blue-700 font-semibold bg-blue-50 px-1.5 py-0.2 rounded border border-blue-200">
-                                              Ponderada (+{Number((dec.quantidade_atendida - it.quantidade_solicitada).toFixed(2))})
+                                              Ponderada (+{Number((activeQtdDisplay - it.quantidade_solicitada).toFixed(2))})
                                             </span>
-                                          ) : dec.quantidade_atendida > 0 ? (
+                                          ) : activeQtdDisplay > 0 ? (
                                             <span className="text-[10px] text-amber-700 font-semibold bg-amber-50 px-1.5 py-0.2 rounded border border-amber-200">
-                                              Parcial ({dec.quantidade_atendida}/{it.quantidade_solicitada})
+                                              Parcial ({activeQtdDisplay}/{it.quantidade_solicitada})
                                             </span>
                                           ) : (
                                             <span className="text-[10px] text-rose-700 font-semibold bg-rose-50 px-1.5 py-0.2 rounded border border-rose-200">
@@ -2520,46 +2881,44 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                           )}
                                         </div>
                                       ) : hasSingleLot && singleLot ? (
-                                        /* Para lote único: stepper direto limitado ao saldo do lote */
                                         <div className="flex flex-col items-end gap-1">
                                           <QuantityStepper
-                                            value={dec.lotes_distribuicao?.[singleLot.id] ?? dec.quantidade_atendida}
+                                            value={activeLotesDist?.[singleLot.id] ?? activeQtdDisplay}
                                             min={0}
-                                            max={Number(singleLot.quantidade_atual)}
+                                            max={getMaxForLot(singleLot)}
                                             step={isFracionavel ? 0.01 : 1}
                                             isFractionable={isFracionavel}
-                                            onChange={(val) => handleLotQuantityChange(it.id, singleLot.id, val)}
+                                            onChange={(val) => updateActiveLotQty(singleLot.id, val)}
                                           />
-                                          {dec.quantidade_atendida > it.quantidade_solicitada && (
+                                          {activeQtdDisplay > it.quantidade_solicitada && (
                                             <span className="text-[10px] text-blue-700 font-semibold bg-blue-50 px-1.5 py-0.2 rounded border border-blue-200">
-                                              Ponderada (+{Number((dec.quantidade_atendida - it.quantidade_solicitada).toFixed(2))})
+                                              Ponderada (+{Number((activeQtdDisplay - it.quantidade_solicitada).toFixed(2))})
                                             </span>
                                           )}
-                                          {dec.quantidade_atendida < it.quantidade_solicitada && dec.quantidade_atendida > 0 && (
+                                          {activeQtdDisplay < it.quantidade_solicitada && activeQtdDisplay > 0 && (
                                             <span className="text-[10px] text-amber-700 font-semibold bg-amber-50 px-1.5 py-0.2 rounded border border-amber-200">
-                                              Parcial ({dec.quantidade_atendida}/{it.quantidade_solicitada})
+                                              Parcial ({activeQtdDisplay}/{it.quantidade_solicitada})
                                             </span>
                                           )}
                                         </div>
                                       ) : (
-                                        /* Para item sem lotes específicos: stepper direto limitado ao saldo geral */
                                         <div className="flex flex-col items-end gap-1">
                                           <QuantityStepper
-                                            value={dec.quantidade_atendida}
+                                            value={activeQtdDisplay}
                                             min={0}
-                                            max={it.saldo_atual_estoque ?? 999999}
+                                            max={getMaxForGeneralItem()}
                                             step={isFracionavel ? 0.01 : 1}
                                             isFractionable={isFracionavel}
-                                            onChange={(val) => handleItemQuantityChange(it.id, val)}
+                                            onChange={(val) => updateActiveItemQty(val)}
                                           />
-                                          {dec.quantidade_atendida > it.quantidade_solicitada && (
+                                          {activeQtdDisplay > it.quantidade_solicitada && (
                                             <span className="text-[10px] text-blue-700 font-semibold bg-blue-50 px-1.5 py-0.2 rounded border border-blue-200">
-                                              Ponderada (+{Number((dec.quantidade_atendida - it.quantidade_solicitada).toFixed(2))})
+                                              Ponderada (+{Number((activeQtdDisplay - it.quantidade_solicitada).toFixed(2))})
                                             </span>
                                           )}
-                                          {dec.quantidade_atendida < it.quantidade_solicitada && dec.quantidade_atendida > 0 && (
+                                          {activeQtdDisplay < it.quantidade_solicitada && activeQtdDisplay > 0 && (
                                             <span className="text-[10px] text-amber-700 font-semibold bg-amber-50 px-1.5 py-0.2 rounded border border-amber-200">
-                                              Parcial ({dec.quantidade_atendida}/{it.quantidade_solicitada})
+                                              Parcial ({activeQtdDisplay}/{it.quantidade_solicitada})
                                             </span>
                                           )}
                                         </div>
@@ -2574,115 +2933,164 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                   )}
                                 </td>
 
-                                 {/* Coluna Decisão do Item */}
-                                <td className="py-2.5 px-3 text-center">
-                                  {isAlmoxarifeOrAdmin && isReqEmAberto(selectedReq.status) ? (
-                                    <div className="inline-flex rounded border border-slate-300 overflow-hidden shadow-xs">
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          // Restaura aprovação e distribuição sugerida FEFO
-                                          const dist: Record<number, number> = {};
-                                          let restante = it.quantidade_solicitada;
-                                          for (const l of lotes) {
-                                            if (restante <= 0) {
-                                              dist[l.id] = 0;
-                                            } else {
-                                              const abater = Math.min(Number(l.quantidade_atual), restante);
-                                              dist[l.id] = abater;
-                                              restante -= abater;
+                                {/* Coluna Decisão do Item + Botão EDITAR ITEM */}
+                                <td className="py-2.5 px-3 text-center align-top">
+                                  <div className="flex flex-col items-center gap-1.5">
+                                    {isEditableRow ? (
+                                      <div className="inline-flex rounded border border-slate-300 overflow-hidden shadow-xs">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const dist: Record<number, number> = {};
+                                            let restante = it.quantidade_solicitada;
+                                            for (const l of lotes) {
+                                              if (restante <= 0) {
+                                                dist[l.id] = 0;
+                                              } else {
+                                                const abater = Math.min(getMaxForLot(l), restante);
+                                                dist[l.id] = abater;
+                                                restante -= abater;
+                                              }
                                             }
-                                          }
-                                          const soma = Object.values(dist).reduce((a, b) => a + b, 0);
-                                          setItemDecisoes((prev) => ({
-                                            ...prev,
-                                            [it.id]: {
-                                              decisao: 'aprovado',
-                                              quantidade_atendida: lotes.length > 0 ? soma : it.quantidade_solicitada,
-                                              motivo_decisao: prev[it.id]?.motivo_decisao || 'Item conferido, aprovado e dispensado pelo almoxarifado.',
-                                              lotes_distribuicao: dist,
-                                            },
-                                          }));
-                                        }}
-                                        className={`px-2.5 py-1 text-[10px] font-bold uppercase flex items-center gap-1 cursor-pointer transition-colors ${
-                                          dec.decisao === 'aprovado'
-                                            ? 'bg-emerald-600 text-white'
-                                            : 'bg-white text-slate-600 hover:bg-slate-100'
-                                        }`}
-                                      >
-                                        <Check className="w-3 h-3" />
-                                        <span>Aprovar</span>
-                                      </button>
+                                            const soma = Object.values(dist).reduce((a, b) => a + b, 0);
+                                            if (isEditingThisItem) {
+                                              setEditingItemDraft((prev) =>
+                                                prev
+                                                  ? {
+                                                      ...prev,
+                                                      decisao: 'aprovado',
+                                                      quantidade_atendida: lotes.length > 0 ? soma : it.quantidade_solicitada,
+                                                      motivo_decisao: prev.motivo_decisao || 'Item conferido, aprovado e dispensado pelo almoxarifado.',
+                                                      lotes_distribuicao: dist,
+                                                    }
+                                                  : prev
+                                              );
+                                            } else {
+                                              setItemDecisoes((prev) => ({
+                                                ...prev,
+                                                [it.id]: {
+                                                  decisao: 'aprovado',
+                                                  quantidade_atendida: lotes.length > 0 ? soma : it.quantidade_solicitada,
+                                                  motivo_decisao: prev[it.id]?.motivo_decisao || 'Item conferido, aprovado e dispensado pelo almoxarifado.',
+                                                  lotes_distribuicao: dist,
+                                                },
+                                              }));
+                                            }
+                                          }}
+                                          className={`px-2.5 py-1 text-[10px] font-bold uppercase flex items-center gap-1 cursor-pointer transition-colors ${
+                                            activeDecisao === 'aprovado'
+                                              ? 'bg-emerald-600 text-white'
+                                              : 'bg-white text-slate-600 hover:bg-slate-100'
+                                          }`}
+                                        >
+                                          <Check className="w-3 h-3" />
+                                          <span>Aprovar</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (isEditingThisItem) {
+                                              setEditingItemDraft((prev) =>
+                                                prev
+                                                  ? {
+                                                      ...prev,
+                                                      decisao: 'negado',
+                                                      quantidade_atendida: 0,
+                                                      motivo_decisao: prev.decisao === 'negado' && prev.motivo_decisao ? prev.motivo_decisao : '',
+                                                      lotes_distribuicao: Object.keys(prev.lotes_distribuicao || {}).reduce(
+                                                        (acc, k) => ({ ...acc, [k]: 0 }),
+                                                        {}
+                                                      ),
+                                                    }
+                                                  : prev
+                                              );
+                                            } else {
+                                              setItemDecisoes((prev) => ({
+                                                ...prev,
+                                                [it.id]: {
+                                                  decisao: 'negado',
+                                                  quantidade_atendida: 0,
+                                                  motivo_decisao:
+                                                    dec.decisao === 'negado' && dec.motivo_decisao
+                                                      ? dec.motivo_decisao
+                                                      : '',
+                                                  lotes_distribuicao: Object.keys(prev[it.id]?.lotes_distribuicao || {}).reduce(
+                                                    (acc, k) => ({ ...acc, [k]: 0 }),
+                                                    {}
+                                                  ),
+                                                },
+                                              }));
+                                            }
+                                          }}
+                                          className={`px-2.5 py-1 text-[10px] font-bold uppercase flex items-center gap-1 cursor-pointer transition-colors ${
+                                            activeDecisao === 'negado'
+                                              ? 'bg-rose-600 text-white'
+                                              : 'bg-white text-slate-600 hover:bg-slate-100'
+                                          }`}
+                                        >
+                                          <X className="w-3 h-3" />
+                                          <span>Negar</span>
+                                        </button>
+                                      </div>
+                                    ) : statusAuditado === 'aprovado' ? (
+                                      <span className="inline-flex items-center gap-1 text-emerald-800 font-bold bg-emerald-50 px-2 py-0.5 rounded text-[10px] border border-emerald-300">
+                                        <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                        <span>APROVADO</span>
+                                      </span>
+                                    ) : statusAuditado === 'negado' ? (
+                                      <span className="inline-flex items-center gap-1 text-rose-800 font-bold bg-rose-50 px-2 py-0.5 rounded text-[10px] border border-rose-300">
+                                        <XCircle className="w-3 h-3 text-rose-600" />
+                                        <span>NEGADO</span>
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center gap-1 text-amber-800 font-bold bg-amber-50 px-2 py-0.5 rounded text-[10px] border border-amber-300">
+                                        <Clock className="w-3 h-3 text-amber-600" />
+                                        <span>PENDENTE</span>
+                                      </span>
+                                    )}
+
+                                    {/* Botão EDITAR ITEM abaixo de APROVAR / NEGAR em etapas editáveis */}
+                                    {isAlmoxarifeOrAdmin && isReqEmAberto(selectedReq.status) && !isEditingThisItem && (
                                       <button
                                         type="button"
-                                        onClick={() =>
-                                          setItemDecisoes((prev) => ({
-                                            ...prev,
-                                            [it.id]: {
-                                              decisao: 'negado',
-                                              quantidade_atendida: 0,
-                                              motivo_decisao:
-                                                dec.decisao === 'negado' && dec.motivo_decisao
-                                                  ? dec.motivo_decisao
-                                                  : '',
-                                              lotes_distribuicao: Object.keys(prev[it.id]?.lotes_distribuicao || {}).reduce(
-                                                (acc, k) => ({ ...acc, [k]: 0 }),
-                                                {}
-                                              ),
-                                            },
-                                          }))
-                                        }
-                                        className={`px-2.5 py-1 text-[10px] font-bold uppercase flex items-center gap-1 cursor-pointer transition-colors ${
-                                          dec.decisao === 'negado'
-                                            ? 'bg-rose-600 text-white'
-                                            : 'bg-white text-slate-600 hover:bg-slate-100'
-                                        }`}
+                                        onClick={() => handleIniciarEdicaoItem(it)}
+                                        disabled={isSavingItemEdit || isProcessing}
+                                        className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-300 rounded text-[10px] font-bold uppercase tracking-wide flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
+                                        title="Editar exclusivamente este item sem alterar os demais"
                                       >
-                                        <X className="w-3 h-3" />
-                                        <span>Negar</span>
+                                        <Pencil className="w-3 h-3" />
+                                        <span>EDITAR ITEM</span>
                                       </button>
-                                    </div>
-                                  ) : statusAuditado === 'aprovado' ? (
-                                    <span className="inline-flex items-center gap-1 text-emerald-800 font-bold bg-emerald-50 px-2 py-0.5 rounded text-[10px] border border-emerald-300">
-                                      <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                                      <span>APROVADO</span>
-                                    </span>
-                                  ) : statusAuditado === 'negado' ? (
-                                    <span className="inline-flex items-center gap-1 text-rose-800 font-bold bg-rose-50 px-2 py-0.5 rounded text-[10px] border border-rose-300">
-                                      <XCircle className="w-3 h-3 text-rose-600" />
-                                      <span>NEGADO</span>
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center gap-1 text-amber-800 font-bold bg-amber-50 px-2 py-0.5 rounded text-[10px] border border-amber-300">
-                                      <Clock className="w-3 h-3 text-amber-600" />
-                                      <span>PENDENTE</span>
-                                    </span>
-                                  )}
+                                    )}
+                                  </div>
                                 </td>
 
                                 {/* Coluna Auditoria / Justificativa do Item */}
-                                <td className="py-2.5 px-3">
-                                  {isAlmoxarifeOrAdmin && isReqEmAberto(selectedReq.status) ? (
-                                    dec.decisao === 'negado' ? (
+                                <td className="py-2.5 px-3 align-top">
+                                  {isEditableRow ? (
+                                    activeDecisao === 'negado' ? (
                                       <div className="space-y-1.5 min-w-[220px]">
                                         <select
                                           value={
-                                            MOTIVOS_NEGACAO_CURTA.find((m) => dec.motivo_decisao.startsWith(m)) ||
-                                            (dec.motivo_decisao ? 'Outro' : 'Sem estoque')
+                                            MOTIVOS_NEGACAO_CURTA.find((m) => activeMotivo.startsWith(m)) ||
+                                            (activeMotivo ? 'Outro' : 'Sem estoque')
                                           }
                                           onChange={(e) => {
                                             const selectedM = e.target.value;
-                                            const currentObs = dec.motivo_decisao.includes(':')
-                                              ? dec.motivo_decisao.split(':').slice(1).join(':').trim()
+                                            const currentObs = activeMotivo.includes(':')
+                                              ? activeMotivo.split(':').slice(1).join(':').trim()
                                               : '';
                                             const updatedMotivo = currentObs ? `${selectedM}: ${currentObs}` : selectedM;
-                                            setItemDecisoes((prev) => ({
-                                              ...prev,
-                                              [it.id]: {
-                                                ...dec,
-                                                motivo_decisao: updatedMotivo,
-                                              },
-                                            }));
+                                            if (isEditingThisItem) {
+                                              setEditingItemDraft((prev) =>
+                                                prev ? { ...prev, motivo_decisao: updatedMotivo } : prev
+                                              );
+                                            } else {
+                                              setItemDecisoes((prev) => ({
+                                                ...prev,
+                                                [it.id]: { ...dec, motivo_decisao: updatedMotivo },
+                                              }));
+                                            }
                                           }}
                                           className="w-full px-2 py-1 bg-white border border-rose-300 text-rose-900 rounded text-xs focus:border-rose-500 font-semibold"
                                         >
@@ -2695,22 +3103,25 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                         <input
                                           type="text"
                                           value={
-                                            dec.motivo_decisao.includes(':')
-                                              ? dec.motivo_decisao.split(':').slice(1).join(':').trim()
-                                              : (MOTIVOS_NEGACAO_CURTA.includes(dec.motivo_decisao) ? '' : dec.motivo_decisao)
+                                            activeMotivo.includes(':')
+                                              ? activeMotivo.split(':').slice(1).join(':').trim()
+                                              : (MOTIVOS_NEGACAO_CURTA.includes(activeMotivo) ? '' : activeMotivo)
                                           }
                                           onChange={(e) => {
                                             const obs = e.target.value;
                                             const baseM =
-                                              MOTIVOS_NEGACAO_CURTA.find((m) => dec.motivo_decisao.startsWith(m)) || 'Sem estoque';
+                                              MOTIVOS_NEGACAO_CURTA.find((m) => activeMotivo.startsWith(m)) || 'Sem estoque';
                                             const updatedMotivo = obs.trim() ? `${baseM}: ${obs.trim()}` : baseM;
-                                            setItemDecisoes((prev) => ({
-                                              ...prev,
-                                              [it.id]: {
-                                                ...dec,
-                                                motivo_decisao: updatedMotivo,
-                                              },
-                                            }));
+                                            if (isEditingThisItem) {
+                                              setEditingItemDraft((prev) =>
+                                                prev ? { ...prev, motivo_decisao: updatedMotivo } : prev
+                                              );
+                                            } else {
+                                              setItemDecisoes((prev) => ({
+                                                ...prev,
+                                                [it.id]: { ...dec, motivo_decisao: updatedMotivo },
+                                              }));
+                                            }
                                           }}
                                           placeholder="Observação opcional..."
                                           className="w-full px-2 py-1 bg-white border border-slate-200 text-slate-700 rounded text-[11px] focus:border-rose-400 placeholder:text-slate-400"
@@ -2719,17 +3130,21 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                     ) : (
                                       <input
                                         type="text"
-                                        value={dec.motivo_decisao}
-                                        onChange={(e) =>
-                                          setItemDecisoes((prev) => ({
-                                            ...prev,
-                                            [it.id]: {
-                                              ...dec,
-                                              motivo_decisao: e.target.value,
-                                            },
-                                          }))
-                                        }
-                                        placeholder="Parecer de aprovação (opcional)..."
+                                        value={activeMotivo}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          if (isEditingThisItem) {
+                                            setEditingItemDraft((prev) =>
+                                              prev ? { ...prev, motivo_decisao: val } : prev
+                                            );
+                                          } else {
+                                            setItemDecisoes((prev) => ({
+                                              ...prev,
+                                              [it.id]: { ...dec, motivo_decisao: val },
+                                            }));
+                                          }
+                                        }}
+                                        placeholder="Parecer / observação do item..."
                                         className="w-full px-2.5 py-1 rounded text-xs border bg-white border-slate-300 text-slate-700 focus:border-teal-500"
                                       />
                                     )
@@ -2761,8 +3176,106 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                 </td>
                               </tr>
 
-                              {/* Linha de Sub-Tabela: Escolha de Lotes quando o produto tiver mais de 1 lote disponível */}
-                              {isReqEmAberto(selectedReq.status) && isAlmoxarifeOrAdmin && dec.decisao === 'aprovado' && hasMultipleLots && (
+                              {/* Painel exclusivo da Edição Individual do Item (justificativa, estorno se aplicável e SALVAR ALTERAÇÕES / CANCELAR) */}
+                              {isEditingThisItem && editingItemDraft && (
+                                <tr className="bg-indigo-50/90 border-b border-indigo-200">
+                                  <td colSpan={isRequisitante ? 6 : 7} className="px-4 py-3">
+                                    <div className="bg-white border border-indigo-300 rounded-lg p-3.5 shadow-sm space-y-3">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2 text-xs font-bold text-indigo-900 uppercase tracking-wide">
+                                          <Pencil className="w-4 h-4 text-indigo-600" />
+                                          <span>Edição Individual: {it.produto_codigo} — {it.produto_nome}</span>
+                                        </div>
+
+                                        <div className="text-[11px] font-mono">
+                                          {requiresJustificativaEdit ? (
+                                            <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-700">
+                                              Baixado antes: <strong>{prevBaixado}</strong> → Novo: <strong>{novoTargetVal}</strong>{' '}
+                                              {deltaPreview > 0 ? (
+                                                <span className="text-teal-700 font-bold">(+{deltaPreview} saída)</span>
+                                              ) : deltaPreview < 0 ? (
+                                                <span className="text-amber-700 font-bold">({Math.abs(deltaPreview)} estorno)</span>
+                                              ) : (
+                                                <span className="text-slate-500">(saldo total mantido)</span>
+                                              )}
+                                            </span>
+                                          ) : (
+                                            <span className="px-2 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-800">
+                                              Conferência pré-baixa (não movimenta estoque agora)
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                        <div>
+                                          <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                                            Justificativa da Alteração {requiresJustificativaEdit ? '* (Obrigatória)' : '(Opcional)'}
+                                          </label>
+                                          <input
+                                            type="text"
+                                            value={editingItemDraft.justificativa_edicao}
+                                            onChange={(e) =>
+                                              setEditingItemDraft((prev) =>
+                                                prev ? { ...prev, justificativa_edicao: e.target.value } : prev
+                                              )
+                                            }
+                                            placeholder={
+                                              requiresJustificativaEdit
+                                                ? 'Ex: Ajuste de quantidade separada / substituição de lote...'
+                                                : 'Motivo opcional do ajuste individual...'
+                                            }
+                                            className="w-full px-3 py-1.5 border border-slate-300 rounded text-xs text-slate-800 focus:border-indigo-500"
+                                          />
+                                        </div>
+
+                                        {draftHasReduction && (
+                                          <div className="flex items-center p-2.5 bg-amber-50 border border-amber-300 rounded-lg">
+                                            <label className="flex items-start gap-2 text-xs text-amber-950 cursor-pointer select-none">
+                                              <input
+                                                type="checkbox"
+                                                checked={editingItemDraft.confirmar_devolucao_estoque}
+                                                onChange={(e) =>
+                                                  setEditingItemDraft((prev) =>
+                                                    prev ? { ...prev, confirmar_devolucao_estoque: e.target.checked } : prev
+                                                  )
+                                                }
+                                                className="mt-0.5 rounded border-amber-400 text-amber-700 focus:ring-amber-500 cursor-pointer"
+                                              />
+                                              <span>
+                                                <strong>Confirmar retorno/estorno físico ao estoque</strong> para a redução de quantidade ou troca de lote já baixado.
+                                              </span>
+                                            </label>
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-200">
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingItemDraft(null)}
+                                          disabled={isSavingItemEdit}
+                                          className="px-3.5 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded text-xs font-semibold uppercase tracking-wide cursor-pointer disabled:opacity-50"
+                                        >
+                                          CANCELAR
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleSalvarEdicaoItem(it)}
+                                          disabled={isSavingItemEdit}
+                                          className="px-4 py-1.5 bg-indigo-700 hover:bg-indigo-800 text-white rounded text-xs font-bold uppercase tracking-wide shadow cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                                        >
+                                          <Save className="w-3.5 h-3.5" />
+                                          <span>{isSavingItemEdit ? 'SALVANDO...' : 'SALVAR ALTERAÇÕES'}</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  </td>
+                                </tr>
+                              )}
+
+                              {/* Linha de Sub-Tabela: Escolha de Lotes quando o produto tiver mais de 1 lote disponível (ou lote único em edição pós-baixa com múltiplos lotes) */}
+                              {isEditableRow && isAlmoxarifeOrAdmin && activeDecisao === 'aprovado' && hasMultipleLots && (
                                 <tr className="bg-slate-50/80 border-b border-slate-200">
                                   <td colSpan={7} className="px-4 py-3">
                                     <div className="bg-white border border-teal-200 rounded-lg p-3 shadow-xs">
@@ -2778,7 +3291,7 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                         </span>
                                       </div>
 
-                                      <div className="border border-slate-200 rounded-md overflow-hidden">
+                                      <div className="border border-slate-200 rounded-md overflow-x-auto">
                                         <table className="w-full text-left text-xs">
                                           <thead className="bg-slate-100 text-slate-700 font-bold text-[11px] border-b border-slate-200">
                                             <tr>
@@ -2790,8 +3303,9 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                           </thead>
                                           <tbody className="divide-y divide-slate-200">
                                             {lotes.map((l, lIdx) => {
-                                              const loteQty = dec.lotes_distribuicao?.[l.id] ?? 0;
+                                              const loteQty = activeLotesDist?.[l.id] ?? 0;
                                               const isSugerido = lIdx === 0;
+                                              const maxLot = getMaxForLot(l);
                                               return (
                                                 <tr
                                                   key={l.id}
@@ -2803,6 +3317,11 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                                       {isSugerido && (
                                                         <span className="text-[10px] bg-emerald-100 text-emerald-800 px-1.5 py-0.2 rounded font-sans font-semibold border border-emerald-300">
                                                           Sugestão FEFO (Vence 1º)
+                                                        </span>
+                                                      )}
+                                                      {Boolean(l.ja_dispensado) && (
+                                                        <span className="text-[10px] bg-indigo-100 text-indigo-800 px-1.5 py-0.2 rounded font-sans font-semibold border border-indigo-200">
+                                                          Já separado: {l.ja_dispensado}
                                                         </span>
                                                       )}
                                                     </div>
@@ -2825,17 +3344,15 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                                       <QuantityStepper
                                                         value={loteQty}
                                                         min={0}
-                                                        max={Number(l.quantidade_atual)}
+                                                        max={maxLot}
                                                         step={isFracionavel ? 0.01 : 1}
                                                         isFractionable={isFracionavel}
-                                                        onChange={(newQ) => handleLotQuantityChange(it.id, l.id, newQ)}
+                                                        onChange={(newQ) => updateActiveLotQty(l.id, newQ)}
                                                         size="sm"
                                                       />
                                                       <button
                                                         type="button"
-                                                        onClick={() =>
-                                                          handleLotQuantityChange(it.id, l.id, Number(l.quantidade_atual))
-                                                        }
+                                                        onClick={() => updateActiveLotQty(l.id, maxLot)}
                                                         title="Dispensar saldo total disponível deste lote"
                                                         className="px-2 py-1 text-[10px] font-semibold text-slate-600 hover:text-teal-700 bg-slate-100 hover:bg-teal-50 border border-slate-200 rounded cursor-pointer transition-colors"
                                                       >
@@ -2844,7 +3361,7 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                                       {loteQty > 0 && (
                                                         <button
                                                           type="button"
-                                                          onClick={() => handleLotQuantityChange(it.id, l.id, 0)}
+                                                          onClick={() => updateActiveLotQty(l.id, 0)}
                                                           title="Zerar quantidade deste lote"
                                                           className="px-2 py-1 text-[10px] font-semibold text-rose-600 hover:text-rose-800 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded cursor-pointer transition-colors"
                                                         >
@@ -2862,33 +3379,45 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
 
                                       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 px-1">
                                         <div className="text-[11px]">
-                                          Soma dispensada dos lotes: <strong className="text-teal-800 font-mono">{dec.quantidade_atendida} {it.unidade_medida}</strong> (Solicitado: <span className="font-mono">{it.quantidade_solicitada} {it.unidade_medida}</span>)
+                                          Soma dispensada dos lotes: <strong className="text-teal-800 font-mono">{activeQtdDisplay} {it.unidade_medida}</strong> (Solicitado: <span className="font-mono">{it.quantidade_solicitada} {it.unidade_medida}</span>)
                                         </div>
                                         <button
                                           type="button"
                                           onClick={() => {
-                                            // Restaura a sugestão padrão FEFO
                                             const dist: Record<number, number> = {};
                                             let restante = it.quantidade_solicitada;
                                             for (const l of lotes) {
                                               if (restante <= 0) {
                                                 dist[l.id] = 0;
                                               } else {
-                                                const abater = Math.min(Number(l.quantidade_atual), restante);
+                                                const abater = Math.min(getMaxForLot(l), restante);
                                                 dist[l.id] = abater;
                                                 restante -= abater;
                                               }
                                             }
                                             const soma = Object.values(dist).reduce((a, b) => a + b, 0);
-                                            setItemDecisoes((prev) => ({
-                                              ...prev,
-                                              [it.id]: {
-                                                ...dec,
-                                                quantidade_atendida: soma,
-                                                lotes_distribuicao: dist,
-                                                decisao: soma > 0 ? 'aprovado' : dec.decisao,
-                                              },
-                                            }));
+                                            if (isEditingThisItem) {
+                                              setEditingItemDraft((prev) =>
+                                                prev
+                                                  ? {
+                                                      ...prev,
+                                                      quantidade_atendida: soma,
+                                                      lotes_distribuicao: dist,
+                                                      decisao: soma > 0 ? 'aprovado' : prev.decisao,
+                                                    }
+                                                  : prev
+                                              );
+                                            } else {
+                                              setItemDecisoes((prev) => ({
+                                                ...prev,
+                                                [it.id]: {
+                                                  ...dec,
+                                                  quantidade_atendida: soma,
+                                                  lotes_distribuicao: dist,
+                                                  decisao: soma > 0 ? 'aprovado' : dec.decisao,
+                                                },
+                                              }));
+                                            }
                                           }}
                                           className="text-[11px] text-teal-700 hover:text-teal-900 font-semibold underline cursor-pointer"
                                         >
@@ -2925,9 +3454,9 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                       </span>
                     </div>
 
-                    <div className="border border-slate-200 rounded-lg overflow-hidden bg-white">
-                      <table className="w-full text-left text-xs">
-                        <thead className="bg-slate-100 text-slate-700 font-bold uppercase tracking-wider border-b border-slate-200">
+                    <div className="border border-slate-200 rounded-lg overflow-auto max-h-[44vh] bg-white">
+                      <table className="w-full min-w-[900px] text-left text-xs">
+                        <thead className="bg-slate-100 text-slate-700 font-bold uppercase tracking-wider border-b border-slate-200 sticky top-0 z-10">
                           <tr>
                             <th className="py-2 px-3">Item / Material</th>
                             <th className="py-2 px-3 text-right">Solicitado</th>
@@ -3057,13 +3586,17 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                       {(reqDetails?.historico || [])
                         .filter((ev) => {
                           if (historicoFiltro === 'itens') {
-                            return ev.acao === 'aprovacao_item' || ev.acao === 'negacao_item' || ev.acao === 'inclusao_item';
+                            return ev.acao === 'aprovacao_item' || ev.acao === 'negacao_item' || ev.acao === 'inclusao_item' || ev.acao === 'edicao_item';
                           }
                           if (historicoFiltro === 'fluxo') {
                             return (
                               ev.acao === 'criacao_requisicao' ||
                               ev.acao === 'aprovacao_total' ||
                               ev.acao === 'aprovacao_parcial' ||
+                              ev.acao === 'separacao_estoque' ||
+                              ev.acao === 'entrega_material' ||
+                              ev.acao === 'alteracao_status' ||
+                              ev.acao === 'reabertura' ||
                               ev.acao === 'rejeicao_total' ||
                               ev.acao === 'cancelamento'
                             );
@@ -3071,19 +3604,24 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                           return true;
                         })
                         .map((ev) => {
-                          const isApprove = ev.acao === 'aprovacao_item' || ev.acao === 'aprovacao_total';
+                          const isApprove = ev.acao === 'aprovacao_item' || ev.acao === 'aprovacao_total' || ev.acao === 'entrega_material';
                           const isDeny = ev.acao === 'negacao_item' || ev.acao === 'rejeicao_total' || ev.acao === 'cancelamento';
                           const isPartial = ev.acao === 'aprovacao_parcial';
                           const isReopen = ev.acao === 'reabertura';
                           const isDraft = ev.acao === 'salvar_rascunho';
+                          const isEdit = ev.acao === 'edicao_item';
 
                           const badgeLabel: Record<string, string> = {
                             criacao_requisicao: 'ABERTURA DE REQUISIÇÃO',
                             inclusao_item: 'ITEM SOLICITADO',
                             aprovacao_item: 'ITEM APROVADO',
                             negacao_item: 'ITEM NEGADO',
+                            edicao_item: 'EDIÇÃO INDIVIDUAL DE ITEM',
                             aprovacao_total: 'APROVAÇÃO INTEGRAL E BAIXA',
                             aprovacao_parcial: 'ATENDIMENTO PARCIAL',
+                            separacao_estoque: 'SEPARAÇÃO DE ESTOQUE',
+                            entrega_material: 'ENTREGA CONFIRMADA',
+                            alteracao_status: 'ALTERAÇÃO DE ETAPA',
                             rejeicao_total: 'REJEIÇÃO DA REQUISIÇÃO',
                             cancelamento: 'CANCELAMENTO',
                             reabertura: 'REABERTURA PARA EDIÇÃO',
@@ -3094,7 +3632,9 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                             <div
                               key={ev.id}
                               className={`p-3.5 rounded-lg border flex flex-col md:flex-row md:items-center justify-between gap-3 ${
-                                isApprove
+                                isEdit
+                                  ? 'bg-indigo-50/50 border-indigo-200'
+                                  : isApprove
                                   ? 'bg-emerald-50/40 border-emerald-200'
                                   : isDeny
                                   ? 'bg-rose-50/40 border-rose-200'
@@ -3111,7 +3651,9 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                                 <div className="flex flex-wrap items-center gap-2">
                                   <span
                                     className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border ${
-                                      isApprove
+                                      isEdit
+                                        ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
+                                        : isApprove
                                         ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
                                         : isDeny
                                         ? 'bg-rose-100 text-rose-800 border-rose-300'
@@ -3178,8 +3720,8 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
               )}
             </div>
 
-            {/* Ações do Almoxarife no Rodapé */}
-            <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            {/* Ações do Almoxarife no Rodapé (permanentemente visível) */}
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
               <div className="flex flex-wrap items-center gap-2">
                 {/* 4.1: Impressão padrão limpa (visível a todos os usuários) */}
                 <button
@@ -3330,9 +3872,9 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                   </button>
                 )}
 
-                {/* Botão de Reabertura para Edição (disponível quando em separação ou já finalizada) */}
+                {/* Botão de Reabertura para Edição (somente após encerramento efetivo) */}
                 {isAlmoxarifeOrAdmin &&
-                  (isReqFinalizada(selectedReq.status) || selectedReq.status === 'em_separacao') && (
+                  canReabrirRequisicao(selectedReq.status) && (
                     <button
                       type="button"
                       onClick={() => {
@@ -3341,7 +3883,7 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                       }}
                       disabled={isProcessing}
                       className="bg-amber-600 hover:bg-amber-700 active:bg-amber-800 text-white font-semibold px-4 py-2 rounded text-xs flex items-center gap-1.5 transition-all shadow uppercase tracking-wide cursor-pointer disabled:opacity-50"
-                      title="Reabrir requisição para permitir nova conferência, ajuste de lotes e correção de decisões"
+                      title="Reabrir requisição encerrada preservando quantidades, lotes, decisões e movimentações para edição individual"
                     >
                       <RotateCcw className="w-4 h-4" />
                       <span>REABRIR PARA EDIÇÃO</span>
@@ -3353,6 +3895,7 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
                   onClick={() => {
                     setSelectedReq(null);
                     setReqDetails(null);
+                    setEditingItemDraft(null);
                   }}
                   className="bg-teal-600 hover:bg-teal-700 text-white font-medium px-4 py-2 rounded text-xs flex items-center gap-1.5 transition-all shadow uppercase tracking-wide cursor-pointer"
                 >
@@ -3375,21 +3918,21 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
             </div>
 
             <div className="p-3 bg-amber-50 border border-amber-200 rounded text-xs text-amber-900 space-y-1">
-              <p className="font-semibold">Atenção para o estorno de segurança:</p>
+              <p className="font-semibold">Reabertura segura com preservação de dados:</p>
               <p>
-                Ao reabrir esta requisição, o status retornará para <strong>Pendente</strong> e as baixas de estoque efetuadas serão <strong>integralmente estornadas</strong> no almoxarifado. Você poderá refazer a conferência, ajustar lotes, aprovar ou negar itens novamente com total flexibilidade.
+                Ao reabrir esta requisição para edição, <strong>todas as quantidades atendidas, decisões (aprovado/negado), justificativas, lotes e movimentações históricas do Kardex serão preservados integralmente</strong>. Nenhuma baixa de estoque será estornada automaticamente. Após reabrir, utilize o botão <strong>EDITAR ITEM</strong> apenas nos produtos que desejar ajustar.
               </p>
             </div>
 
             <div className="space-y-3">
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1">
-                  Justificativa da Reabertura (Opcional)
+                  Justificativa da Reabertura * (Obrigatória)
                 </label>
                 <textarea
                   value={motivoReabertura}
                   onChange={(e) => setMotivoReabertura(e.target.value)}
-                  placeholder="Ex: Correção na separação de lote; alteração de quantidade atendida a pedido do setor..."
+                  placeholder="Ex: Correção pontual em item específico; ajuste de lote ou quantidade atendida após entrega..."
                   rows={3}
                   className="w-full px-3 py-2 border border-slate-300 rounded text-xs text-slate-800 focus:border-amber-500 shadow-xs"
                 />
@@ -3408,7 +3951,7 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
               <button
                 type="button"
                 onClick={handleReabrirRequisicao}
-                disabled={isProcessing}
+                disabled={isProcessing || !motivoReabertura.trim()}
                 className="px-4 py-2 bg-amber-600 hover:bg-amber-700 active:bg-amber-800 text-white rounded text-xs font-bold uppercase tracking-wide shadow cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
               >
                 <RotateCcw className="w-4 h-4" />

@@ -286,6 +286,7 @@ export interface LoteEstoque {
   criado_em?: string;
   dias_para_vencer?: number | null;
   status_validade?: 'vencido' | 'critico_30d' | 'alerta_60d' | 'atencao_90d' | 'regular' | 'sem_validade';
+  ja_dispensado?: number;
 }
 
 export interface Produto {
@@ -336,7 +337,8 @@ export type AcaoHistoricoRequisicao =
   | 'alteracao_prioridade'
   | 'devolucao_setor'
   | 'reabertura'
-  | 'salvar_rascunho';
+  | 'salvar_rascunho'
+  | 'edicao_item';
 
 export interface LoteDispensado {
   lote_id: number;
@@ -369,6 +371,9 @@ export interface ItemRequisicao {
   valor_unitario?: number;
   lotes_atendidos?: LoteDispensado[];
   lotes_disponiveis?: LoteEstoque[];
+  ja_teve_baixa?: boolean;
+  saldo_baixado_estoque?: number;
+  lotes_baixados?: LoteDispensado[];
 }
 
 export interface HistoricoRequisicao {
@@ -418,6 +423,7 @@ export interface Requisicao {
   itens_aprovados?: number;
   itens_negados?: number;
   total_eventos_historico?: number;
+  estoque_ja_baixado?: boolean;
   itens?: ItemRequisicao[];
   historico?: HistoricoRequisicao[];
 }
