@@ -668,14 +668,14 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
             const lotes = it.lotes_disponiveis || [];
             const dist: Record<number, number> = {};
 
-            // Se o item já possui lotes atendidos salvos, restaura-os
+            // Se o item já possui lotes atendidos salvos, restaura-os apenas quando forem lotes reais disponíveis
             let jaTemLotesSalvos = false;
-            if (it.lotes_atendidos) {
+            if (it.lotes_atendidos && lotes.length > 0) {
               try {
                 const parsedLotes = typeof it.lotes_atendidos === 'string' ? JSON.parse(it.lotes_atendidos) : it.lotes_atendidos;
                 if (Array.isArray(parsedLotes) && parsedLotes.length > 0) {
                   for (const pl of parsedLotes) {
-                    if (pl.lote_id) {
+                    if (pl.lote_id && lotes.some((l) => Number(l.id) === Number(pl.lote_id))) {
                       dist[pl.lote_id] = pl.quantidade || 0;
                       jaTemLotesSalvos = true;
                     }

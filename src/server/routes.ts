@@ -17,7 +17,8 @@ import {
   resetOperationalDatabase,
   updateOverdueLoans, 
   registrarLogAcesso,
-  generateNextDocumentNumber 
+  generateNextDocumentNumber,
+  getOrCreateSemLote
 } from './db.ts';
 import { 
   authenticateRequest, 
@@ -293,9 +294,24 @@ export function classificarMovimentacaoKardex(m: any): {
   };
 }
 
+const PLACEHOLDER_LOTE_LABELS = new Set([
+  '',
+  'SEM LOTE',
+  'S/ LOTE',
+  'S/L',
+  'N/A',
+  'LOTE-PADRAO',
+  'PADRAO-SEM-VALIDADE',
+]);
+
+export function isPlaceholderLoteNumero(rawLote: unknown): boolean {
+  const s = String(rawLote ?? '').trim().toUpperCase();
+  return PLACEHOLDER_LOTE_LABELS.has(s);
+}
+
 function normalizeLoteLabel(rawLote: unknown): string {
   const s = String(rawLote || '').trim().toUpperCase();
-  if (!s || ['S/ LOTE', 'SEM LOTE', 'S/L', 'N/A', 'LOTE-PADRAO'].includes(s)) {
+  if (!s || PLACEHOLDER_LOTE_LABELS.has(s)) {
     return 'S/ LOTE';
   }
   return s;
@@ -928,14 +944,18 @@ export function consumirLotesValidosFEFO(
     ORDER BY CASE WHEN data_validade IS NULL THEN 1 ELSE 0 END ASC, data_validade ASC, id ASC
   `).all(produtoId) as any[];
 
-  if (todosLotesAtivos.length === 0) {
+  // Ignora registros auxiliares/placeholders sem lote real (ex.: SEM LOTE, S/ LOTE, LOTE-PADRAO)
+  // mantendo consistência com GET /api/produtos, /api/lotes e /api/inventarios/itens-base.
+  const lotesReaisAtivos = todosLotesAtivos.filter((l) => !isPlaceholderLoteNumero(l.numero_lote));
+
+  if (lotesReaisAtivos.length === 0) {
     return [];
   }
 
-  const lotesValidos = todosLotesAtivos.filter(
+  const lotesValidos = lotesReaisAtivos.filter(
     (l) => !l.data_validade || String(l.data_validade).slice(0, 10) >= hojeStr
   );
-  const lotesVencidos = todosLotesAtivos.filter(
+  const lotesVencidos = lotesReaisAtivos.filter(
     (l) => l.data_validade && String(l.data_validade).slice(0, 10) < hojeStr
   );
 
@@ -952,6 +972,10 @@ export function consumirLotesValidosFEFO(
         `O sistema bloqueia sumariamente a liberação de lotes vencidos para consumo ou empréstimo. Realize a baixa em "Movimentações Diversas > Saída por Vencimento/Descarte".`
       );
     }
+    throw new Error(
+      `Saldo insuficiente nos lotes reais disponíveis de "${prodLabel}". ` +
+      `Disponível nos lotes válidos: ${saldoValido} ${prod?.unidade_medida || 'un.'}, Solicitado: ${qtdReq} ${prod?.unidade_medida || 'un.'}.`
+    );
   }
 
   let restante = qtdReq;
@@ -1446,11 +1470,15 @@ apiRouter.post('/consumos', (req, res) => {
 
         const custoUnit = parseDecimal(it.custo_unitario ?? prod.valor_unitario ?? 0);
 
+        const loteFkConsumoId = loteUsado
+          ? (loteUsado.id || loteUsado.lote_id)
+          : getOrCreateSemLote(prodId).id;
+
         insItem.run(
           consumoId,
           prodId,
-          loteUsado ? (loteUsado.id || loteUsado.lote_id) : null,
-          loteUsado ? loteUsado.numero_lote : null,
+          loteFkConsumoId,
+          loteUsado ? loteUsado.numero_lote : 'SEM LOTE',
           loteUsado ? (loteUsado.data_validade || null) : null,
           qtd,
           custoUnit
@@ -1517,8 +1545,10 @@ apiRouter.post('/consumos/:id/estorno', (req, res) => {
       `);
 
       for (const it of itens) {
-        // Devolve ao lote
-        db.prepare('UPDATE lotes_estoque SET quantidade_atual = quantidade_atual + ? WHERE id = ?').run(it.quantidade, it.lote_id);
+        // Devolve ao lote apenas se for lote real (não placeholder SEM LOTE)
+        if (it.lote_id && !isPlaceholderLoteNumero(it.numero_lote)) {
+          db.prepare('UPDATE lotes_estoque SET quantidade_atual = quantidade_atual + ? WHERE id = ?').run(it.quantidade, it.lote_id);
+        }
         // Devolve ao produto
         db.prepare('UPDATE produtos SET quantidade_atual = quantidade_atual + ? WHERE id = ?').run(it.quantidade, it.produto_id);
 
@@ -7269,6 +7299,7 @@ apiRouter.get('/requisicoes/:id', (req, res) => {
         FROM lotes_estoque le
         LEFT JOIN fornecedores f ON le.fornecedor_id = f.id
         WHERE le.produto_id = ? AND le.quantidade_atual > 0
+          AND UPPER(TRIM(COALESCE(le.numero_lote, ''))) NOT IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
         ORDER BY CASE WHEN le.data_validade IS NULL THEN 1 ELSE 0 END ASC, le.data_validade ASC, le.id ASC
       `).all(item.produto_id) as any[];
 
@@ -7786,9 +7817,28 @@ apiRouter.post('/requisicoes/:id/aprovar', (req, res) => {
             quantidade: number;
           }> = [];
 
-          if (dec.lotes_dispensados && dec.lotes_dispensados.length > 0) {
+          const hasRealLotesProd = Number(
+            (db.prepare(`
+              SELECT COUNT(*) as c FROM lotes_estoque
+              WHERE produto_id = ? AND quantidade_atual > 0
+                AND UPPER(TRIM(COALESCE(numero_lote, ''))) NOT IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
+            `).get(item.produto_id) as any)?.c || 0
+          ) > 0;
+
+          const lotesDispensadosValidos = Array.isArray(dec.lotes_dispensados)
+            ? dec.lotes_dispensados.filter((l) => {
+                if (hasRealLotesProd) return true;
+                const loteInfo = l.lote_id
+                  ? (db.prepare('SELECT numero_lote FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(l.lote_id, item.produto_id) as any)
+                  : null;
+                const numLote = loteInfo?.numero_lote ?? l.numero_lote;
+                return !isPlaceholderLoteNumero(numLote);
+              })
+            : [];
+
+          if (lotesDispensadosValidos.length > 0) {
             // Dispensação com lotes especificamente selecionados pelo almoxarife
-            for (const l of dec.lotes_dispensados) {
+            for (const l of lotesDispensadosValidos) {
               const loteDb = db.prepare('SELECT * FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(l.lote_id, item.produto_id) as any;
               if (!loteDb) {
                 throw new Error(`Lote #${l.lote_id} não encontrado para o produto "${item.produto_nome}".`);
@@ -14419,7 +14469,11 @@ function executarFechamentoInventario(
   if (inv.zera_por_lote === 1) {
     const countedLoteIdsArr = Array.from(countedLoteIds);
     const countedProdIdsArr = Array.from(countedProdIds);
-    let queryLotesNaoContados = 'SELECT * FROM lotes_estoque WHERE quantidade_atual > 0';
+    let queryLotesNaoContados = `
+      SELECT * FROM lotes_estoque
+      WHERE quantidade_atual > 0
+        AND UPPER(TRIM(COALESCE(numero_lote, ''))) NOT IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
+    `;
     const paramsLotes: any[] = [];
     if (countedLoteIdsArr.length > 0) {
       queryLotesNaoContados += ` AND id NOT IN (${countedLoteIdsArr.map(() => '?').join(',')})`;
@@ -14504,24 +14558,36 @@ function executarFechamentoInventario(
     }
   }
 
-  // 3. Sincroniza produtos.quantidade_atual com a soma exata dos lotes reais de cada produto contado que possui lotes
+  // 3. Sincroniza produtos.quantidade_atual com a soma exata dos lotes reais de cada produto contado que possui lotes ativos ou contados no inventário
   for (const prodId of countedProdIds) {
     const lotesReaisInfo = db.prepare(`
       SELECT COUNT(*) as total_lotes,
              COALESCE(SUM(CASE WHEN quantidade_atual > 0 THEN quantidade_atual ELSE 0 END), 0) as soma_saldo
       FROM lotes_estoque
       WHERE produto_id = ?
-        AND UPPER(TRIM(COALESCE(numero_lote, ''))) NOT IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO')
+        AND UPPER(TRIM(COALESCE(numero_lote, ''))) NOT IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
     `).get(prodId) as any;
 
-    if (lotesReaisInfo && Number(lotesReaisInfo.total_lotes) > 0) {
-      const somaReal = round4(parseDecimal(lotesReaisInfo.soma_saldo, 0));
+    const somaReal = round4(parseDecimal(lotesReaisInfo?.soma_saldo, 0));
+    const temLotesReaisNoInv = prodsWithRealLotesInInv.has(prodId);
+
+    if (temLotesReaisNoInv || somaReal > 0) {
       db.prepare('UPDATE produtos SET quantidade_atual = ? WHERE id = ?').run(somaReal, prodId);
       db.prepare(`
         UPDATE lotes_estoque
         SET quantidade_atual = 0
         WHERE produto_id = ?
-          AND UPPER(TRIM(COALESCE(numero_lote, ''))) IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO')
+          AND UPPER(TRIM(COALESCE(numero_lote, ''))) IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
+      `).run(prodId);
+    } else {
+      // Produto contado sem lotes reais ('S/ LOTE'): zera eventuais saldos auxiliares/placeholders
+      // deste produto especificamente contado nesta finalização para evitar divergência posterior com o saldo geral.
+      db.prepare(`
+        UPDATE lotes_estoque
+        SET quantidade_atual = 0
+        WHERE produto_id = ?
+          AND quantidade_atual != 0
+          AND UPPER(TRIM(COALESCE(numero_lote, ''))) IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
       `).run(prodId);
     }
   }
