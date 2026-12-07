@@ -454,6 +454,7 @@ export interface Consumo {
   criado_em: string;
   total_itens?: number;
   valor_total?: number;
+  estornado?: boolean | number;
   itens?: ItemConsumo[];
 }
 

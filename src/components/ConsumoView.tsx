@@ -7,24 +7,27 @@ import {
   Search,
   Filter,
   Calendar,
-  Building2,
   AlertCircle,
   CheckCircle2,
-  FileText,
-  User,
-  Trash2,
   Eye,
   X,
-  Clock,
-  ShieldAlert,
-  Download
+  Download,
+  Trash2,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
-import type { Consumo, ItemConsumo, Produto, LoteEstoque, CentroCusto, Usuario } from '../types/index.ts';
+import type { Consumo, Produto, LoteEstoque, CentroCusto, Usuario } from '../types/index.ts';
 import { SearchableSelect, type SearchableOption } from './SearchableSelect.tsx';
+import { PdfPrintModal } from './PdfPrintModal.tsx';
+import { useToast } from '../context/ToastContext.tsx';
 import { getAuthHeaders } from '../utils/apiUtils.ts';
 import { formatDateTimeBrasilia } from '../utils/dateUtils.ts';
-import { round4, parseDecimal, hasSufficientStock } from '../utils/numberUtils.ts';
-import { generateComprovanteConsumoPDF, type PdfOutputMode } from '../utils/pdfGenerator.ts';
+import { round4, parseDecimal, parseDecimalNullable, hasSufficientStock } from '../utils/numberUtils.ts';
+import {
+  generateComprovanteConsumoPDF,
+  type PdfGeneratedDocument,
+  type PdfOutputMode,
+} from '../utils/pdfGenerator.ts';
 
 interface ConsumoViewProps {
   currentUser: Usuario;
@@ -48,6 +51,32 @@ interface NewConsumoItem {
   custo_unitario: number;
 }
 
+function generateClientRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `cons-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function formatHttpErrorMessage(status: number, rawBody: any, fallback: string): string {
+  const serverMsg =
+    rawBody && typeof rawBody === 'object' && typeof rawBody.error === 'string'
+      ? rawBody.error.trim()
+      : '';
+  if (status === 401) {
+    return serverMsg || 'Sessão expirada ou não autenticada (401). Faça login novamente; os dados preenchidos foram preservados.';
+  }
+  if (status === 403) {
+    return serverMsg || 'Você não possui permissão para realizar esta operação nesta área (403).';
+  }
+  if (status >= 500) {
+    return serverMsg
+      ? `Erro interno no servidor (${status}): ${serverMsg}`
+      : `Erro interno no servidor (${status}). Os dados preenchidos foram preservados; tente novamente.`;
+  }
+  return serverMsg || fallback;
+}
+
 export const ConsumoView: React.FC<ConsumoViewProps> = ({
   currentUser,
   activeAreaSigla = 'ALM',
@@ -56,11 +85,24 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
   produtos,
   onRefresh,
 }) => {
+  const { toast } = useToast();
+
   const [consumos, setConsumos] = useState<Consumo[]>([]);
   const [catalogoProdutos, setCatalogoProdutos] = useState<Produto[]>(produtos);
-  const [loading, setLoading] = useState(false);
+  const [loadingList, setLoadingList] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isEstornando, setIsEstornando] = useState(false);
+  const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [estornoError, setEstornoError] = useState<string | null>(null);
+
+  // Recuperação caso o consumo seja salvo mas falhe a geração de PDF
+  const [pendingReceiptConsumo, setPendingReceiptConsumo] = useState<Consumo | null>(null);
+  const [receiptErrorMsg, setReceiptErrorMsg] = useState<string | null>(null);
+  const [pdfPreviewDoc, setPdfPreviewDoc] = useState<PdfGeneratedDocument | null>(null);
 
   // Filtros
   const [searchTerm, setSearchTerm] = useState('');
@@ -82,7 +124,6 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
   const [isNovoModalOpen, setIsNovoModalOpen] = useState(false);
   const [isDetalhesModalOpen, setIsDetalhesModalOpen] = useState(false);
   const [isEstornoModalOpen, setIsEstornoModalOpen] = useState(false);
-  const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
 
   // Dados do Consumo Selecionado / Detalhes
   const [selectedConsumo, setSelectedConsumo] = useState<Consumo | null>(null);
@@ -98,10 +139,13 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
   const [prodSelectId, setProdSelectId] = useState<number>(0);
   const [lotesProduto, setLotesProduto] = useState<LoteEstoque[]>([]);
   const [loteSelectId, setLoteSelectId] = useState<number>(0);
-  const [itemQuantidade, setItemQuantidade] = useState<number>(1);
+  const [itemQuantidadeInput, setItemQuantidadeInput] = useState<string>('1');
   const [loadingLotes, setLoadingLotes] = useState(false);
 
-  const printRef = useRef<HTMLDivElement>(null);
+  // Travas síncronas contra clique duplo e chave idempotente para retentativas após queda de conexão
+  const submittingRef = useRef(false);
+  const estornandoRef = useRef(false);
+  const clientRequestIdRef = useRef<string>('');
 
   const isAlmoxarifeOrAdmin =
     currentUser.perfil === 'admin' ||
@@ -109,7 +153,7 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
     currentUser.perfil === 'almoxarife';
 
   const fetchConsumos = async () => {
-    setLoading(true);
+    setLoadingList(true);
     try {
       let url = '/api/consumos?';
       if (filtroCcId) url += `centro_custo_id=${filtroCcId}&`;
@@ -120,13 +164,17 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
       const res = await fetch(url, {
         headers: getAuthHeaders({ 'X-Area-Sigla': activeAreaSigla }),
       });
-      if (!res.ok) throw new Error('Falha ao carregar registros de consumo.');
+      if (!res.ok) {
+        let body: any = null;
+        try { body = await res.json(); } catch {}
+        throw new Error(formatHttpErrorMessage(res.status, body, 'Falha ao carregar registros de consumo.'));
+      }
       const data = await res.json();
-      setConsumos(data);
+      setConsumos(Array.isArray(data) ? data : []);
     } catch (err: any) {
-      setErrorMsg(err.message || 'Erro de conexão.');
+      setErrorMsg(err?.message || 'Falha de conexão ao listar consumos.');
     } finally {
-      setLoading(false);
+      setLoadingList(false);
     }
   };
 
@@ -146,7 +194,7 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
         }
       }
     } catch {
-      // fallback silencioso ao estado atual
+      // fallback ao catálogo em memória
     }
   };
 
@@ -163,8 +211,7 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
 
   const filterRealLotes = (rawLotes: LoteEstoque[] | undefined | null): LoteEstoque[] => {
     if (!Array.isArray(rawLotes)) return [];
-    // Filtra apenas lotes reais que possuam saldo positivo (> 0). Lotes zerados nunca devem aparecer.
-    const reais = rawLotes.filter((l) => {
+    return rawLotes.filter((l) => {
       const saldo = round4(parseDecimal(l.quantidade_atual, 0));
       if (saldo <= 0) return false;
       const num = String(l.numero_lote || '').trim().toUpperCase();
@@ -174,11 +221,11 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
         num !== 'S/ LOTE' &&
         num !== 'S/L' &&
         num !== 'N/A' &&
-        num !== 'LOTE-PADRAO';
+        num !== 'LOTE-PADRAO' &&
+        num !== 'PADRAO-SEM-VALIDADE';
       const hasValidade = Boolean(l.data_validade && String(l.data_validade).trim() !== '');
       return hasRealNum || hasValidade;
     });
-    return reais;
   };
 
   const formatValidadeShort = (val?: string | null): string => {
@@ -191,7 +238,7 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
     return clean;
   };
 
-  // Carrega lotes válidos apenas quando o produto selecionado ou a área mudarem (evita loop cíclico com polling de fundo)
+  // Carrega lotes válidos quando o produto selecionado ou a área mudarem
   useEffect(() => {
     if (!prodSelectId) {
       setLotesProduto([]);
@@ -220,7 +267,6 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
 
     let cancelled = false;
     const loadLotes = async () => {
-      // Só exibe indicador de carregamento se ainda não houver lotes locais pré-carregados
       if (lotesLocais.length === 0) {
         setLoadingLotes(true);
       }
@@ -272,62 +318,116 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
     };
   }, [prodSelectId, activeAreaSigla]);
 
-  const handleAddItem = () => {
+  const handleOpenNovoModal = () => {
     setErrorMsg(null);
+    setModalError(null);
+    clientRequestIdRef.current = generateClientRequestId();
+    setIsNovoModalOpen(true);
+  };
+
+  const handleAddItem = () => {
+    setModalError(null);
     if (!prodSelectId) {
-      setErrorMsg('Selecione um produto.');
+      const msg = 'Selecione um produto antes de adicionar.';
+      setModalError(msg);
+      toast.error('Produto obrigatório', msg);
       return;
     }
-    if (itemQuantidade <= 0) {
-      setErrorMsg('A quantidade deve ser maior que zero.');
+
+    const qtdParsed = parseDecimalNullable(itemQuantidadeInput);
+    if (qtdParsed === null || qtdParsed <= 0) {
+      const msg = 'Informe uma quantidade válida maior que zero.';
+      setModalError(msg);
+      toast.error('Quantidade inválida', msg);
       return;
     }
 
     const prod = catalogoProdutos.find((p) => Number(p.id) === Number(prodSelectId));
-    if (!prod) return;
+    if (!prod) {
+      const msg = 'Produto selecionado não localizado no catálogo da área.';
+      setModalError(msg);
+      return;
+    }
+
+    const hojeStr = new Date().toISOString().slice(0, 10);
+    const jaAdicionadoTotalProd = round4(
+      itensNovoConsumo
+        .filter((i) => Number(i.produto_id) === Number(prod.id))
+        .reduce((acc, curr) => acc + curr.quantidade, 0)
+    );
+    const saldoGeralDisponivel = round4(parseDecimal(prod.quantidade_atual, 0) - jaAdicionadoTotalProd);
 
     let lote: LoteEstoque | undefined;
     if (loteSelectId > 0) {
       lote = lotesProduto.find((l) => Number(l.id) === Number(loteSelectId));
       if (!lote) {
-        setErrorMsg('Lote selecionado inválido.');
+        const msg = 'Lote selecionado inválido ou sem saldo.';
+        setModalError(msg);
+        toast.error('Lote inválido', msg);
         return;
       }
-      // Bloqueia lote vencido
-      const hojeStr = new Date().toISOString().slice(0, 10);
-      if (lote.data_validade && lote.data_validade.slice(0, 10) < hojeStr) {
-        setErrorMsg(`O lote "${lote.numero_lote}" está VENCIDO (${formatValidadeShort(lote.data_validade)}) e não pode ser dispensado para consumo.`);
+      if (lote.data_validade && String(lote.data_validade).slice(0, 10) < hojeStr) {
+        const msg = `O lote "${lote.numero_lote}" está VENCIDO (${formatValidadeShort(lote.data_validade)}) e não pode ser dispensado para consumo.`;
+        setModalError(msg);
+        toast.error('Lote vencido', msg);
         return;
       }
 
-      // Valida saldo disponível exclusivamente no lote selecionado
-      const jaAdicionado = round4(
+      const jaAdicionadoLote = round4(
         itensNovoConsumo
           .filter((i) => Number(i.lote_id) === Number(lote!.id))
           .reduce((acc, curr) => acc + curr.quantidade, 0)
       );
+      const saldoLoteReal = round4(parseDecimal(lote.quantidade_atual, 0) - jaAdicionadoLote);
 
-      const baseSaldo = round4(parseDecimal(lote.quantidade_atual, 0));
-      const saldoReal = round4(baseSaldo - jaAdicionado);
-      const qtdNorm = round4(parseDecimal(itemQuantidade, 0));
+      if (!hasSufficientStock(saldoLoteReal, qtdParsed)) {
+        const msg = `Saldo insuficiente no lote "${lote.numero_lote}". Disponível: ${saldoLoteReal} ${prod.unidade_medida}, Solicitado: ${qtdParsed} ${prod.unidade_medida}.`;
+        setModalError(msg);
+        toast.error('Saldo insuficiente no lote', msg);
+        return;
+      }
 
-      if (!hasSufficientStock(saldoReal, qtdNorm)) {
-        setErrorMsg(`Saldo insuficiente neste lote (${lote.numero_lote}). Disponível: ${saldoReal}, Solicitado: ${qtdNorm}`);
+      if (!hasSufficientStock(saldoGeralDisponivel, qtdParsed)) {
+        const msg = `Divergência entre saldo geral e lote para "${prod.codigo} - ${prod.nome}": saldo geral disponível é ${saldoGeralDisponivel} ${prod.unidade_medida}, mas o lote possui ${saldoLoteReal} ${prod.unidade_medida}.`;
+        setModalError(msg);
+        toast.error('Divergência de saldo', msg);
         return;
       }
     } else {
-      // Sem lote específico: valida estoque geral do produto (com tolerância de 4 casas decimais)
-      const jaAdicionado = round4(
-        itensNovoConsumo
-          .filter((i) => Number(i.produto_id) === Number(prod.id) && (!i.lote_id || i.lote_id === 0))
-          .reduce((acc, curr) => acc + curr.quantidade, 0)
-      );
+      // Sem lote específico selecionado: verifica se existem lotes reais cadastrados
+      if (lotesProduto.length > 0) {
+        const lotesValidos = lotesProduto.filter(
+          (l) => !l.data_validade || String(l.data_validade).slice(0, 10) >= hojeStr
+        );
+        const jaAdicionadoSemLoteEsp = round4(
+          itensNovoConsumo
+            .filter((i) => Number(i.produto_id) === Number(prod.id))
+            .reduce((acc, curr) => acc + curr.quantidade, 0)
+        );
+        const saldoValidoLotes = round4(
+          lotesValidos.reduce((acc, l) => acc + parseDecimal(l.quantidade_atual, 0), 0) - jaAdicionadoSemLoteEsp
+        );
+        if (lotesValidos.length === 0) {
+          const msg = `Todos os lotes ativos de "${prod.codigo} - ${prod.nome}" estão VENCIDOS e bloqueados para consumo.`;
+          setModalError(msg);
+          toast.error('Lote vencido', msg);
+          return;
+        }
+        if (!hasSufficientStock(saldoValidoLotes, qtdParsed)) {
+          const msg =
+            Math.abs(saldoGeralDisponivel - saldoValidoLotes) > 0.0001
+              ? `Divergência entre saldo geral (${saldoGeralDisponivel}) e lotes válidos (${saldoValidoLotes}) para "${prod.codigo} - ${prod.nome}". Solicitado: ${qtdParsed}.`
+              : `Saldo insuficiente nos lotes válidos de "${prod.codigo} - ${prod.nome}". Disponível: ${saldoValidoLotes}, Solicitado: ${qtdParsed}.`;
+          setModalError(msg);
+          toast.error('Saldo insuficiente', msg);
+          return;
+        }
+      }
 
-      const saldoReal = round4(parseDecimal(prod.quantidade_atual, 0) - jaAdicionado);
-      const qtdNorm = round4(parseDecimal(itemQuantidade, 0));
-
-      if (!hasSufficientStock(saldoReal, qtdNorm)) {
-        setErrorMsg(`Saldo insuficiente no estoque geral do produto. Disponível: ${saldoReal}, Solicitado: ${qtdNorm}`);
+      if (!hasSufficientStock(saldoGeralDisponivel, qtdParsed)) {
+        const msg = `Saldo insuficiente no estoque geral de "${prod.codigo} - ${prod.nome}". Disponível: ${saldoGeralDisponivel} ${prod.unidade_medida}, Solicitado: ${qtdParsed} ${prod.unidade_medida}.`;
+        setModalError(msg);
+        toast.error('Saldo insuficiente', msg);
         return;
       }
     }
@@ -338,43 +438,108 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
       produto_nome: prod.nome,
       unidade_medida: prod.unidade_medida,
       lote_id: lote ? lote.id : 0,
-      numero_lote: lote ? lote.numero_lote : 'SEM LOTE',
+      numero_lote: lote ? lote.numero_lote : lotesProduto.length > 0 ? 'FEFO AUTOMÁTICO' : 'SEM LOTE',
       data_validade: lote ? (lote.data_validade || null) : null,
       saldo_disponivel: lote
         ? round4(parseDecimal(lote.quantidade_atual, 0))
         : round4(parseDecimal(prod.quantidade_atual, 0)),
-      quantidade: round4(parseDecimal(itemQuantidade, 0)),
+      quantidade: qtdParsed,
       custo_unitario: round4(prod.valor_unitario || prod.custo_unitario || 0),
     };
 
-    setItensNovoConsumo([...itensNovoConsumo, newItem]);
-    // Limpa campos do item
+    // Rotaciona clientRequestId se o usuário editou os itens após erro de validação
+    clientRequestIdRef.current = generateClientRequestId();
+    setItensNovoConsumo((prev) => [...prev, newItem]);
     setProdSelectId(0);
     setLoteSelectId(0);
-    setItemQuantidade(1);
+    setItemQuantidadeInput('1');
   };
 
   const handleRemoveItem = (index: number) => {
-    setItensNovoConsumo(itensNovoConsumo.filter((_, idx) => idx !== index));
+    setModalError(null);
+    clientRequestIdRef.current = generateClientRequestId();
+    setItensNovoConsumo((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleEmitirPdfConsumo = async (
+    c: Consumo,
+    mode: PdfOutputMode = 'print'
+  ): Promise<boolean> => {
+    setIsGeneratingPdf(true);
+    setReceiptErrorMsg(null);
+    try {
+      let fullConsumo = c;
+      if (!c.itens || c.itens.length === 0) {
+        const res = await fetch(`/api/consumos/${c.id}`, {
+          headers: getAuthHeaders({ 'X-Area-Sigla': activeAreaSigla }),
+        });
+        if (!res.ok) {
+          let body: any = null;
+          try { body = await res.json(); } catch {}
+          throw new Error(formatHttpErrorMessage(res.status, body, 'Falha ao buscar itens do consumo para o comprovante.'));
+        }
+        fullConsumo = await res.json();
+      }
+      setSelectedConsumo(fullConsumo);
+      const generated = await generateComprovanteConsumoPDF(
+        fullConsumo,
+        { sigla: activeAreaSigla, nome: activeAreaNome },
+        mode
+      );
+      if (mode === 'print') {
+        setPdfPreviewDoc(generated);
+      }
+      setPendingReceiptConsumo(null);
+      setReceiptErrorMsg(null);
+      return true;
+    } catch (err: any) {
+      console.error('Erro ao gerar PDF do consumo:', err);
+      const msg = `O consumo ${c.numero_consumo} foi gravado com sucesso, mas houve falha ao gerar o comprovante PDF (${err?.message || 'erro desconhecido'}). Use o botão "Reemitir Comprovante" para gerar novamente sem nova baixa.`;
+      setPendingReceiptConsumo(c);
+      setReceiptErrorMsg(msg);
+      toast.warning('Comprovante pendente de emissão', msg);
+      return false;
+    } finally {
+      setIsGeneratingPdf(false);
+    }
   };
 
   const handleCreateConsumo = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!novoCentroCustoId) {
-      setErrorMsg('Selecione o Setor / Centro de Custo atendido.');
+    if (submittingRef.current || isSubmitting) return;
+
+    setModalError(null);
+
+    if (!novoCentroCustoId || Number(novoCentroCustoId) <= 0) {
+      const msg = 'Selecione o Setor Atendido (Centro de Custo).';
+      setModalError(msg);
+      toast.error('Campo obrigatório', msg);
       return;
     }
     if (!novoResponsavel.trim()) {
-      setErrorMsg('Informe o nome do Responsável pelo Recebimento.');
+      const msg = 'Informe o nome do Responsável pelo Recebimento.';
+      setModalError(msg);
+      toast.error('Campo obrigatório', msg);
       return;
     }
     if (itensNovoConsumo.length === 0) {
-      setErrorMsg('Adicione pelo menos 1 item ao consumo.');
+      const msg = prodSelectId
+        ? 'Clique no botão "+" para incluir o produto selecionado na lista antes de confirmar a entrega.'
+        : 'Adicione pelo menos 1 item à entrega antes de confirmar.';
+      setModalError(msg);
+      toast.error('Nenhum item na entrega', msg);
       return;
     }
 
-    setLoading(true);
+    if (!clientRequestIdRef.current) {
+      clientRequestIdRef.current = generateClientRequestId();
+    }
+
+    submittingRef.current = true;
+    setIsSubmitting(true);
     setErrorMsg(null);
+
+    let keepSameIdempotencyKey = false;
 
     try {
       const res = await fetch('/api/consumos', {
@@ -387,6 +552,7 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
           centro_custo_id: novoCentroCustoId,
           responsavel_recebimento: novoResponsavel.trim(),
           observacao: novaObservacao.trim(),
+          client_request_id: clientRequestIdRef.current,
           itens: itensNovoConsumo.map((i) => ({
             produto_id: i.produto_id,
             lote_id: i.lote_id,
@@ -396,31 +562,81 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Erro ao registrar entrega de consumo.');
+      let data: any = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
 
-      setSuccessMsg(`Consumo ${data.numero_consumo} registrado com sucesso!`);
+      if (!res.ok) {
+        if (res.status >= 500) {
+          keepSameIdempotencyKey = true;
+        }
+        const errMessage = formatHttpErrorMessage(
+          res.status,
+          data,
+          'Erro ao registrar entrega de consumo direto.'
+        );
+        throw new Error(errMessage);
+      }
+
+      if (!data || !data.id || !data.numero_consumo) {
+        keepSameIdempotencyKey = true;
+        throw new Error('Resposta inválida recebida do servidor ao confirmar consumo.');
+      }
+
+      // Entrega confirmada no banco: limpa formulário e fecha modal
+      clientRequestIdRef.current = '';
+      setSuccessMsg(`Consumo ${data.numero_consumo} registrado com sucesso! Estoque e Kardex atualizados.`);
+      toast.success(
+        'Entrega Confirmada',
+        `Consumo ${data.numero_consumo} registrado com sucesso.`
+      );
       setIsNovoModalOpen(false);
+      setModalError(null);
       setNovoCentroCustoId(0);
       setNovoResponsavel('');
       setNovaObservacao('');
       setItensNovoConsumo([]);
+      setProdSelectId(0);
+      setLoteSelectId(0);
+      setItemQuantidadeInput('1');
 
-      // Gera e aciona impressão direta em PDF (mesmo padrão da Requisição)
       setSelectedConsumo(data);
-      await handleEmitirPdfConsumo(data, 'print');
-
       fetchConsumos();
       fetchCatalogoProdutos();
       if (onRefresh) onRefresh();
+
+      // Emissão isolada do comprovante PDF (se falhar, não desfaz nem duplica o consumo salvo)
+      await handleEmitirPdfConsumo(data, 'print');
     } catch (err: any) {
-      setErrorMsg(err.message || 'Erro ao registrar consumo.');
+      const isNetworkFailure =
+        err instanceof TypeError ||
+        /failed to fetch|networkerror|network request failed|load failed|aborted/i.test(String(err?.message || ''));
+
+      if (isNetworkFailure) {
+        keepSameIdempotencyKey = true;
+      }
+
+      const displayMsg = isNetworkFailure
+        ? 'Falha de conexão com o servidor. Os dados preenchidos foram preservados; ao tentar novamente, o sistema evita baixas duplicadas.'
+        : (err?.message || 'Erro inesperado ao registrar consumo.');
+
+      setModalError(displayMsg);
+      setErrorMsg(displayMsg);
+      toast.error('Não foi possível confirmar a entrega', displayMsg);
     } finally {
-      setLoading(false);
+      if (!keepSameIdempotencyKey && isNovoModalOpen) {
+        // Em erros de regra de negócio (400), mantém chave nova se o usuário ajustar os itens
+      }
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
   const handleOpenDetalhes = async (c: Consumo) => {
+    setErrorMsg(null);
     try {
       const res = await fetch(`/api/consumos/${c.id}`, {
         headers: getAuthHeaders({ 'X-Area-Sigla': activeAreaSigla }),
@@ -429,78 +645,64 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
         const fullConsumo = await res.json();
         setSelectedConsumo(fullConsumo);
         setIsDetalhesModalOpen(true);
+        return;
       }
     } catch {
-      setSelectedConsumo(c);
-      setIsDetalhesModalOpen(true);
+      // fallback abaixo
     }
-  };
-
-  const handleEmitirPdfConsumo = async (
-    c: Consumo,
-    mode: PdfOutputMode = 'print'
-  ) => {
-    try {
-      let fullConsumo = c;
-      if (!c.itens || c.itens.length === 0) {
-        const res = await fetch(`/api/consumos/${c.id}`, {
-          headers: getAuthHeaders({ 'X-Area-Sigla': activeAreaSigla }),
-        });
-        if (res.ok) {
-          fullConsumo = await res.json();
-        }
-      }
-      setSelectedConsumo(fullConsumo);
-      await generateComprovanteConsumoPDF(
-        fullConsumo,
-        { sigla: activeAreaSigla, nome: activeAreaNome },
-        mode
-      );
-    } catch (err) {
-      console.error('Erro ao gerar PDF do consumo:', err);
-      setErrorMsg('Não foi possível gerar o PDF do comprovante de consumo.');
-    }
-  };
-
-  const handleOpenPrint = async (c: Consumo) => {
-    await handleEmitirPdfConsumo(c, 'print');
+    setSelectedConsumo(c);
+    setIsDetalhesModalOpen(true);
   };
 
   const handleConfirmEstorno = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedConsumo) return;
+    if (!selectedConsumo || estornandoRef.current || isEstornando) return;
+    setEstornoError(null);
+
     if (!justificativaEstorno.trim()) {
-      alert('A justificativa é obrigatória para o estorno.');
+      const msg = 'A justificativa é obrigatória para confirmar o estorno.';
+      setEstornoError(msg);
+      toast.error('Campo obrigatório', msg);
       return;
     }
 
-    setLoading(true);
+    estornandoRef.current = true;
+    setIsEstornando(true);
     try {
       const res = await fetch(`/api/consumos/${selectedConsumo.id}/estorno`, {
         method: 'POST',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        headers: getAuthHeaders({
+          'Content-Type': 'application/json',
+          'X-Area-Sigla': activeAreaSigla,
+        }),
         body: JSON.stringify({ justificativa: justificativaEstorno.trim() }),
       });
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Erro ao estornar consumo.');
+      let data: any = null;
+      try { data = await res.json(); } catch {}
+      if (!res.ok) {
+        throw new Error(formatHttpErrorMessage(res.status, data, 'Erro ao estornar consumo.'));
+      }
 
-      setSuccessMsg(`Consumo ${selectedConsumo.numero_consumo} estornado com sucesso. Saldo devolvido ao estoque.`);
+      const okMsg = `Consumo ${selectedConsumo.numero_consumo} estornado com sucesso. Saldo devolvido ao estoque e registrado no Kardex.`;
+      setSuccessMsg(okMsg);
+      toast.success('Estorno Concluído', okMsg);
       setIsEstornoModalOpen(false);
+      setEstornoError(null);
       setJustificativaEstorno('');
       fetchConsumos();
       fetchCatalogoProdutos();
       if (onRefresh) onRefresh();
     } catch (err: any) {
-      alert(err.message || 'Erro ao estornar.');
+      const msg =
+        err instanceof TypeError
+          ? 'Falha de conexão ao tentar estornar o consumo.'
+          : (err?.message || 'Erro ao estornar.');
+      setEstornoError(msg);
+      toast.error('Falha no estorno', msg);
     } finally {
-      setLoading(false);
-    }
-  };
-
-  const triggerDirectPrint = () => {
-    if (selectedConsumo) {
-      handleEmitirPdfConsumo(selectedConsumo, 'print');
+      estornandoRef.current = false;
+      setIsEstornando(false);
     }
   };
 
@@ -513,7 +715,7 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
         label: `${p.codigo} - ${p.nome}`,
         secondaryLabel: `Saldo: ${round4(p.quantidade_atual)} ${p.unidade_medida}${
           lotesReais.length > 0 ? ` • ${lotesReais.length} lote(s)` : ''
-        }`,
+        }${p.controla_validade === 1 ? ' • Validade controlada' : ''}`,
       };
     });
 
@@ -568,7 +770,7 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
           {isAlmoxarifeOrAdmin && (
             <button
               type="button"
-              onClick={() => setIsNovoModalOpen(true)}
+              onClick={handleOpenNovoModal}
               className="flex items-center gap-1.5 px-3.5 py-2 bg-[#00237D] hover:bg-[#001c66] text-white text-xs font-semibold rounded-lg shadow-sm transition-all cursor-pointer"
             >
               <Plus className="w-4 h-4" />
@@ -578,17 +780,68 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
         </div>
       </div>
 
-      {/* Alertas */}
-      {errorMsg && (
-        <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-lg text-rose-700 text-xs flex items-start gap-2">
-          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{errorMsg}</span>
+      {/* Alertas na listagem */}
+      {errorMsg && !isNovoModalOpen && (
+        <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-lg text-rose-700 text-xs flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{errorMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            className="text-rose-400 hover:text-rose-600 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
       {successMsg && (
-        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-800 text-xs flex items-start gap-2">
-          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{successMsg}</span>
+        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-800 text-xs flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{successMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSuccessMsg(null)}
+            className="text-emerald-500 hover:text-emerald-700 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Recuperação de comprovante sem nova baixa de estoque */}
+      {pendingReceiptConsumo && receiptErrorMsg && (
+        <div className="p-4 bg-amber-50 border border-amber-300 rounded-xl text-amber-900 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+            <div>
+              <div className="font-bold">Comprovante pendente — Consumo {pendingReceiptConsumo.numero_consumo} já registrado</div>
+              <div className="mt-0.5">{receiptErrorMsg}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isGeneratingPdf}
+              onClick={() => handleEmitirPdfConsumo(pendingReceiptConsumo, 'print')}
+              className="px-3 py-1.5 bg-[#00237D] hover:bg-[#001c66] text-white font-bold rounded-lg flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {isGeneratingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              <span>Reemitir Comprovante</span>
+            </button>
+            <button
+              type="button"
+              disabled={isGeneratingPdf}
+              onClick={() => handleEmitirPdfConsumo(pendingReceiptConsumo, 'download')}
+              className="px-3 py-1.5 bg-white border border-amber-300 hover:bg-amber-100 text-amber-900 font-bold rounded-lg flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Baixar PDF</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -706,14 +959,21 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
             {consumos.length === 0 ? (
               <tr>
                 <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
-                  {loading ? 'Carregando entregas de consumo...' : 'Nenhum registro de consumo localizado para a área ativa.'}
+                  {loadingList ? 'Carregando entregas de consumo...' : 'Nenhum registro de consumo localizado para a área ativa.'}
                 </td>
               </tr>
             ) : (
               consumos.map((c) => (
                 <tr key={c.id} className="hover:bg-slate-50/60 transition-colors">
                   <td className="px-4 py-3 font-mono font-bold text-[#00237D]">
-                    {c.numero_consumo}
+                    <div className="flex items-center gap-2">
+                      <span>{c.numero_consumo}</span>
+                      {c.estornado && (
+                        <span className="px-1.5 py-0.5 text-[10px] font-sans font-bold uppercase bg-rose-100 text-rose-700 border border-rose-200 rounded">
+                          Estornado
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="px-4 py-3 text-slate-600">
                     {formatDateTimeBrasilia(c.data_consumo, { hideSeconds: true })}
@@ -749,8 +1009,9 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
 
                     <button
                       type="button"
+                      disabled={isGeneratingPdf}
                       onClick={() => handleEmitirPdfConsumo(c, 'print')}
-                      className="p-1.5 text-slate-600 hover:text-[#00237D] hover:bg-slate-100 rounded transition-colors cursor-pointer"
+                      className="p-1.5 text-slate-600 hover:text-[#00237D] hover:bg-slate-100 rounded transition-colors cursor-pointer disabled:opacity-50"
                       title="Imprimir Comprovante em PDF"
                     >
                       <Printer className="w-4 h-4 inline" />
@@ -758,18 +1019,21 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
 
                     <button
                       type="button"
+                      disabled={isGeneratingPdf}
                       onClick={() => handleEmitirPdfConsumo(c, 'download')}
-                      className="p-1.5 text-slate-600 hover:text-teal-700 hover:bg-teal-50 rounded transition-colors cursor-pointer"
+                      className="p-1.5 text-slate-600 hover:text-teal-700 hover:bg-teal-50 rounded transition-colors cursor-pointer disabled:opacity-50"
                       title="Baixar Comprovante em PDF"
                     >
                       <Download className="w-4 h-4 inline" />
                     </button>
 
-                    {isAlmoxarifeOrAdmin && (
+                    {isAlmoxarifeOrAdmin && !c.estornado && (
                       <button
                         type="button"
                         onClick={() => {
                           setSelectedConsumo(c);
+                          setEstornoError(null);
+                          setJustificativaEstorno('');
                           setIsEstornoModalOpen(true);
                         }}
                         className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
@@ -801,14 +1065,38 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setIsNovoModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600"
+                disabled={isSubmitting}
+                onClick={() => {
+                  setModalError(null);
+                  setIsNovoModalOpen(false);
+                }}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer disabled:opacity-40"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleCreateConsumo} className="space-y-4">
+            {/* Banner de erro visível DENTRO do modal */}
+            {modalError && (
+              <div
+                role="alert"
+                className="mb-4 p-3.5 bg-rose-50 border border-rose-300 rounded-lg text-rose-800 text-xs flex items-start justify-between gap-2"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                  <span className="font-medium leading-relaxed">{modalError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setModalError(null)}
+                  className="text-rose-400 hover:text-rose-700 cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            <form onSubmit={handleCreateConsumo} noValidate className="space-y-4">
               {/* Setor e Recebedor */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -818,8 +1106,12 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
                   <SearchableSelect
                     options={ccOptions}
                     value={novoCentroCustoId}
-                    onChange={(val) => setNovoCentroCustoId(Number(val))}
+                    onChange={(val) => {
+                      setModalError(null);
+                      setNovoCentroCustoId(Number(val) || 0);
+                    }}
                     placeholder="Selecione o Setor / Centro de Custo..."
+                    disabled={isSubmitting}
                   />
                 </div>
 
@@ -830,10 +1122,13 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
                   <input
                     type="text"
                     value={novoResponsavel}
-                    onChange={(e) => setNovoResponsavel(e.target.value)}
+                    onChange={(e) => {
+                      setModalError(null);
+                      setNovoResponsavel(e.target.value);
+                    }}
+                    disabled={isSubmitting}
                     placeholder="Nome de quem recebeu o material no setor"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-[#00237D]"
-                    required
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-[#00237D] disabled:bg-slate-100"
                   />
                 </div>
               </div>
@@ -846,8 +1141,9 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
                   type="text"
                   value={novaObservacao}
                   onChange={(e) => setNovaObservacao(e.target.value)}
+                  disabled={isSubmitting}
                   placeholder="Ex: Entrega urgente para plantão, reposição emergencial..."
-                  className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-[#00237D]"
+                  className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-[#00237D] disabled:bg-slate-100"
                 />
               </div>
 
@@ -865,8 +1161,12 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
                     <SearchableSelect
                       options={productOptions}
                       value={prodSelectId}
-                      onChange={(val) => setProdSelectId(Number(val))}
+                      onChange={(val) => {
+                        setModalError(null);
+                        setProdSelectId(Number(val) || 0);
+                      }}
                       placeholder="Buscar produto..."
+                      disabled={isSubmitting}
                     />
                   </div>
 
@@ -885,9 +1185,12 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
                     </label>
                     <select
                       value={loteSelectId}
-                      onChange={(e) => setLoteSelectId(Number(e.target.value))}
-                      disabled={loadingLotes}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs focus:outline-none focus:border-[#00237D]"
+                      onChange={(e) => {
+                        setModalError(null);
+                        setLoteSelectId(Number(e.target.value));
+                      }}
+                      disabled={loadingLotes || isSubmitting}
+                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs focus:outline-none focus:border-[#00237D] disabled:bg-slate-100"
                     >
                       {lotesProduto.map((l) => {
                         const saldoExibido = round4(parseDecimal(l.quantidade_atual, 0));
@@ -910,20 +1213,25 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
                       Quantidade
                     </label>
                     <input
-                      type="number"
-                      step="any"
-                      min="0.0001"
-                      value={itemQuantidade}
-                      onChange={(e) => setItemQuantidade(round4(parseDecimal(e.target.value, 0)))}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs focus:outline-none focus:border-[#00237D]"
+                      type="text"
+                      inputMode="decimal"
+                      value={itemQuantidadeInput}
+                      onChange={(e) => {
+                        setModalError(null);
+                        setItemQuantidadeInput(e.target.value);
+                      }}
+                      disabled={isSubmitting}
+                      placeholder="1"
+                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs focus:outline-none focus:border-[#00237D] disabled:bg-slate-100"
                     />
                   </div>
 
                   <div className="md:col-span-1">
                     <button
                       type="button"
+                      disabled={isSubmitting}
                       onClick={handleAddItem}
-                      className="w-full py-1.5 bg-slate-900 hover:bg-[#00237D] text-white rounded text-xs font-bold transition-colors cursor-pointer"
+                      className="w-full py-1.5 bg-slate-900 hover:bg-[#00237D] text-white rounded text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
                       title="Incluir Item"
                     >
                       +
@@ -959,15 +1267,16 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
                             <div className="text-[10px] text-slate-400 font-mono">{item.produto_codigo}</div>
                           </td>
                           <td className="px-3 py-2 font-mono">{item.numero_lote}</td>
-                          <td className="px-3 py-2">{item.data_validade || 'SEM VALIDADE'}</td>
+                          <td className="px-3 py-2">{item.data_validade ? formatValidadeShort(item.data_validade) : 'SEM VALIDADE'}</td>
                           <td className="px-3 py-2 text-right font-bold text-slate-900">
                             {item.quantidade} {item.unidade_medida}
                           </td>
                           <td className="px-3 py-2 text-center">
                             <button
                               type="button"
+                              disabled={isSubmitting}
                               onClick={() => handleRemoveItem(idx)}
-                              className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
+                              className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer disabled:opacity-40"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -983,17 +1292,24 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
               <div className="flex justify-end gap-2 pt-4 border-t border-slate-200">
                 <button
                   type="button"
-                  onClick={() => setIsNovoModalOpen(false)}
-                  className="px-3.5 py-2 text-xs text-slate-600 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+                  disabled={isSubmitting}
+                  onClick={() => {
+                    setModalError(null);
+                    setIsNovoModalOpen(false);
+                  }}
+                  className="px-3.5 py-2 text-xs text-slate-600 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer disabled:opacity-40"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  disabled={loading || itensNovoConsumo.length === 0}
-                  className="px-5 py-2 text-xs font-bold text-white bg-[#00237D] hover:bg-[#001c66] rounded-lg transition-colors shadow-sm cursor-pointer disabled:opacity-50"
+                  disabled={isSubmitting}
+                  className="px-5 py-2 text-xs font-bold text-white bg-[#00237D] hover:bg-[#001c66] rounded-lg transition-colors shadow-sm cursor-pointer disabled:opacity-60 flex items-center gap-2"
                 >
-                  {loading ? 'Processando baixa...' : 'Confirmar Entrega e Gerar Comprovante'}
+                  {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>
+                    {isSubmitting ? 'Processando baixa...' : 'Confirmar Entrega e Gerar Comprovante'}
+                  </span>
                 </button>
               </div>
             </form>
@@ -1007,9 +1323,16 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
           <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full p-6 border border-slate-200">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 mb-4">
               <div>
-                <h3 className="text-base font-bold text-slate-900 font-mono text-[#00237D]">
-                  {selectedConsumo.numero_consumo}
-                </h3>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-base font-bold font-mono text-[#00237D]">
+                    {selectedConsumo.numero_consumo}
+                  </h3>
+                  {selectedConsumo.estornado && (
+                    <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase bg-rose-100 text-rose-700 border border-rose-200 rounded">
+                      Estornado
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-slate-500">
                   Data: {formatDateTimeBrasilia(selectedConsumo.data_consumo)}
                 </p>
@@ -1017,7 +1340,7 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
               <button
                 type="button"
                 onClick={() => setIsDetalhesModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600"
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1062,7 +1385,7 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
                         {it.produto_nome || `Produto #${it.produto_id}`}
                       </td>
                       <td className="px-3 py-2 font-mono">{it.numero_lote || '—'}</td>
-                      <td className="px-3 py-2">{it.data_validade || 'SEM VALIDADE'}</td>
+                      <td className="px-3 py-2">{it.data_validade ? formatValidadeShort(it.data_validade) : 'SEM VALIDADE'}</td>
                       <td className="px-3 py-2 text-right font-bold text-slate-900">
                         {it.quantidade} {it.unidade_medida || 'UN'}
                       </td>
@@ -1075,8 +1398,9 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
             <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
               <button
                 type="button"
+                disabled={isGeneratingPdf}
                 onClick={() => handleEmitirPdfConsumo(selectedConsumo, 'print')}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
                 title="Imprimir Comprovante em PDF"
               >
                 <Printer className="w-4 h-4" />
@@ -1084,8 +1408,9 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
               </button>
               <button
                 type="button"
+                disabled={isGeneratingPdf}
                 onClick={() => handleEmitirPdfConsumo(selectedConsumo, 'download')}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors cursor-pointer"
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
                 title="Baixar Arquivo PDF do Comprovante"
               >
                 <Download className="w-4 h-4" />
@@ -1114,7 +1439,17 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
               Consumo: <strong className="font-mono">{selectedConsumo.numero_consumo}</strong>
             </p>
 
-            <form onSubmit={handleConfirmEstorno} className="space-y-4">
+            {estornoError && (
+              <div
+                role="alert"
+                className="mb-3 p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                <span>{estornoError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleConfirmEstorno} noValidate className="space-y-4">
               <div>
                 <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
                   Justificativa Obrigatória do Estorno *
@@ -1122,10 +1457,13 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
                 <textarea
                   rows={3}
                   value={justificativaEstorno}
-                  onChange={(e) => setJustificativaEstorno(e.target.value)}
+                  onChange={(e) => {
+                    setEstornoError(null);
+                    setJustificativaEstorno(e.target.value);
+                  }}
+                  disabled={isEstornando}
                   placeholder="Explique o motivo do cancelamento ou estorno da entrega..."
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-[#00237D]"
-                  required
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:outline-none focus:border-[#00237D] disabled:bg-slate-100"
                 />
               </div>
 
@@ -1139,17 +1477,22 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
                 <button
                   type="button"
-                  onClick={() => setIsEstornoModalOpen(false)}
-                  className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+                  disabled={isEstornando}
+                  onClick={() => {
+                    setEstornoError(null);
+                    setIsEstornoModalOpen(false);
+                  }}
+                  className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer disabled:opacity-40"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="px-4 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                  disabled={isEstornando}
+                  className="px-4 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
                 >
-                  {loading ? 'Processando...' : 'Confirmar Estorno'}
+                  {isEstornando && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isEstornando ? 'Processando...' : 'Confirmar Estorno'}</span>
                 </button>
               </div>
             </form>
@@ -1157,146 +1500,16 @@ export const ConsumoView: React.FC<ConsumoViewProps> = ({
         </div>
       )}
 
-      {/* Modal / Visualizador de Impressão A4 */}
-      {isPrintModalOpen && selectedConsumo && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fadeIn overflow-y-auto">
-          <div className="bg-white rounded-xl shadow-2xl max-w-3xl w-full p-8 border border-slate-300 my-6">
-            <div className="flex items-center justify-between pb-4 border-b border-slate-200 mb-6 print:hidden">
-              <div className="flex items-center gap-2">
-                <Printer className="w-5 h-5 text-[#00237D]" />
-                <h3 className="text-sm font-bold text-slate-900">
-                  Comprovante Oficial de Consumo Direto (Formato A4)
-                </h3>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={triggerDirectPrint}
-                  className="px-3 py-1.5 bg-[#00237D] hover:bg-[#001c66] text-white text-xs font-bold rounded-lg shadow-sm transition-colors cursor-pointer"
-                >
-                  Imprimir Comprovante
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsPrintModalOpen(false)}
-                  className="p-1.5 text-slate-400 hover:text-slate-600 rounded cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-
-            {/* Documento A4 Imprimível */}
-            <div ref={printRef} className="space-y-6 text-slate-800 p-2 print:p-0">
-              {/* Cabeçalho */}
-              <div className="flex items-center justify-between border-b-2 border-slate-800 pb-4">
-                <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 border border-slate-300 rounded flex items-center justify-center p-1">
-                    <img src="/logo.png" alt="Logo" className="max-w-full max-h-full object-contain" />
-                  </div>
-                  <div>
-                    <h2 className="text-lg font-black tracking-tight text-slate-900">
-                      COMPROVANTE DE CONSUMO DIRETO
-                    </h2>
-                    <p className="text-xs font-bold text-slate-600 uppercase tracking-wider">
-                      Área: {activeAreaSigla} — {activeAreaNome}
-                    </p>
-                  </div>
-                </div>
-                <div className="text-right font-mono">
-                  <div className="text-base font-black text-[#00237D]">
-                    {selectedConsumo.numero_consumo}
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    {formatDateTimeBrasilia(selectedConsumo.data_consumo)}
-                  </div>
-                </div>
-              </div>
-
-              {/* Informações da Entrega */}
-              <div className="grid grid-cols-2 gap-4 text-xs border border-slate-300 rounded p-3 bg-slate-50/50">
-                <div>
-                  <span className="font-bold text-slate-600 uppercase text-[10px] block">
-                    Setor Assistencial Atendido:
-                  </span>
-                  <span className="text-sm font-bold text-slate-900">
-                    {selectedConsumo.centro_custo_nome}
-                  </span>
-                  {selectedConsumo.centro_custo_codigo && (
-                    <span className="text-xs text-slate-500 ml-1">
-                      (Cód: {selectedConsumo.centro_custo_codigo})
-                    </span>
-                  )}
-                </div>
-
-                <div>
-                  <span className="font-bold text-slate-600 uppercase text-[10px] block">
-                    Responsável pelo Recebimento:
-                  </span>
-                  <span className="text-sm font-bold text-slate-900">
-                    {selectedConsumo.responsavel_recebimento}
-                  </span>
-                </div>
-              </div>
-
-              {/* Tabela de Itens */}
-              <div>
-                <div className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-1">
-                  Itens Entregues
-                </div>
-                <table className="w-full text-left border-collapse border border-slate-300 text-xs">
-                  <thead>
-                    <tr className="bg-slate-100 border-b border-slate-300 text-[10px] font-bold text-slate-700 uppercase">
-                      <th className="p-2 border-r border-slate-300">Cód.</th>
-                      <th className="p-2 border-r border-slate-300">Descrição do Material</th>
-                      <th className="p-2 border-r border-slate-300">Lote</th>
-                      <th className="p-2 border-r border-slate-300">Validade</th>
-                      <th className="p-2 text-right">Qtd</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {selectedConsumo.itens?.map((it, idx) => (
-                      <tr key={idx} className="border-b border-slate-200">
-                        <td className="p-2 font-mono border-r border-slate-200">{it.produto_codigo || it.produto_id}</td>
-                        <td className="p-2 font-medium border-r border-slate-200">{it.produto_nome}</td>
-                        <td className="p-2 font-mono border-r border-slate-200">{it.numero_lote || 'SEM LOTE'}</td>
-                        <td className="p-2 border-r border-slate-200">{it.data_validade || 'S/V'}</td>
-                        <td className="p-2 text-right font-bold">{it.quantidade} {it.unidade_medida || 'UN'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Bloco de Assinaturas */}
-              <div className="pt-12 grid grid-cols-2 gap-12 text-center text-xs">
-                <div>
-                  <div className="border-t border-slate-800 pt-2 font-semibold">
-                    {selectedConsumo.usuario_nome || 'Almoxarife Responsável'}
-                  </div>
-                  <div className="text-[10px] text-slate-500 uppercase">
-                    Entregue por (Dispensação)
-                  </div>
-                </div>
-
-                <div>
-                  <div className="border-t border-slate-800 pt-2 font-semibold">
-                    {selectedConsumo.responsavel_recebimento}
-                  </div>
-                  <div className="text-[10px] text-slate-500 uppercase">
-                    Recebido por (Setor Atendido)
-                  </div>
-                </div>
-              </div>
-
-              {/* Rodapé Oficial Exigido */}
-              <div className="pt-8 text-center text-[11px] text-slate-400 border-t border-slate-200">
-                Desenvolvido por Bruno Rocha - DPO
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Visualizador Oficial de PDF do Comprovante (Permite reimpressão e download) */}
+      <PdfPrintModal
+        pdfDoc={pdfPreviewDoc}
+        onClose={() => {
+          if (pdfPreviewDoc?.blobUrl) {
+            try { URL.revokeObjectURL(pdfPreviewDoc.blobUrl); } catch {}
+          }
+          setPdfPreviewDoc(null);
+        }}
+      />
     </div>
   );
 };

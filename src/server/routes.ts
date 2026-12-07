@@ -908,7 +908,7 @@ export function consumirLotesValidosFEFO(
 ): Array<{ lote_id: number; numero_lote: string; data_validade: string | null; quantidade_consumida: number }> {
   const qtdReq = round4(qtdNecessaria);
   const hojeStr = new Date().toISOString().slice(0, 10);
-  const prod = db.prepare('SELECT id, codigo, nome, unidade_medida FROM produtos WHERE id = ?').get(produtoId) as any;
+  const prod = db.prepare('SELECT id, codigo, nome, unidade_medida, quantidade_atual FROM produtos WHERE id = ?').get(produtoId) as any;
   const prodLabel = prod ? `${prod.codigo} - ${prod.nome}` : `Produto #${produtoId}`;
 
   if (loteIdEspecifico) {
@@ -972,9 +972,12 @@ export function consumirLotesValidosFEFO(
         `O sistema bloqueia sumariamente a liberação de lotes vencidos para consumo ou empréstimo. Realize a baixa em "Movimentações Diversas > Saída por Vencimento/Descarte".`
       );
     }
+    const saldoGeralProd = round4(prod?.quantidade_atual ?? 0);
+    const hasDivergencia = Math.abs(saldoGeralProd - saldoValido) > 0.0001;
     throw new Error(
-      `Saldo insuficiente nos lotes reais disponíveis de "${prodLabel}". ` +
-      `Disponível nos lotes válidos: ${saldoValido} ${prod?.unidade_medida || 'un.'}, Solicitado: ${qtdReq} ${prod?.unidade_medida || 'un.'}.`
+      (hasDivergencia
+        ? `Divergência entre saldo geral e lotes para "${prodLabel}": o saldo geral indica ${saldoGeralProd} ${prod?.unidade_medida || 'un.'}, porém os lotes reais válidos somam apenas ${saldoValido} ${prod?.unidade_medida || 'un.'} (Solicitado: ${qtdReq} ${prod?.unidade_medida || 'un.'}).`
+        : `Saldo insuficiente nos lotes reais disponíveis de "${prodLabel}". Disponível nos lotes válidos: ${saldoValido} ${prod?.unidade_medida || 'un.'}, Solicitado: ${qtdReq} ${prod?.unidade_medida || 'un.'}.`)
     );
   }
 
@@ -1263,16 +1266,115 @@ apiRouter.put('/areas/:id/relatorios-cruzados', (req, res) => {
 // 1.2 MÓDULO DE CONSUMO DIRETO (ENTREGA SEM REQUISIÇÃO)
 // ============================================================================
 
+function getConsumoCompleto(areaDbConn: any, consumoId: number) {
+  const consumo = areaDbConn.prepare(`
+    SELECT c.*,
+           COALESCE(cc.nome, c.centro_custo_nome) as centro_custo_nome,
+           COALESCE(cc.codigo, c.centro_custo_codigo) as centro_custo_codigo,
+           COALESCE(u.nome, c.usuario_nome) as usuario_nome,
+           EXISTS (
+             SELECT 1 FROM movimentacoes m
+             WHERE m.consumo_id = c.id AND m.tipo = 'estorno_saida'
+           ) as estornado
+    FROM consumos c
+    LEFT JOIN centros_custo cc ON c.centro_custo_id = cc.id
+    LEFT JOIN usuarios u ON c.usuario_id = u.id
+    WHERE c.id = ?
+  `).get(consumoId) as any;
+
+  if (!consumo) return null;
+
+  const itens = areaDbConn.prepare(`
+    SELECT ic.*, p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida,
+           le.numero_lote as lote_numero, le.data_validade as lote_validade
+    FROM itens_consumo ic
+    JOIN produtos p ON ic.produto_id = p.id
+    LEFT JOIN lotes_estoque le ON ic.lote_id = le.id
+    WHERE ic.consumo_id = ?
+    ORDER BY ic.id ASC
+  `).all(consumoId);
+
+  return {
+    ...consumo,
+    estornado: Boolean(consumo.estornado),
+    total_itens: itens.length,
+    itens,
+  };
+}
+
+function getConsumoIdempotencyRecord(
+  userId: number,
+  areaSigla: string,
+  clientRequestId: string
+): { consumo_id?: number } | null {
+  try {
+    const central = getCentralDb();
+    const row = central.prepare(`
+      SELECT dados_json
+      FROM rascunhos_formularios
+      WHERE usuario_id = ? AND UPPER(area_sigla) = UPPER(?) AND modulo = ?
+      ORDER BY id DESC
+      LIMIT 1
+    `).get(userId, areaSigla, `consumo_idemp_${clientRequestId}`) as { dados_json?: string } | undefined;
+    if (!row?.dados_json) return null;
+    const parsed = JSON.parse(row.dados_json);
+    if (parsed && typeof parsed.consumo_id === 'number') {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveConsumoIdempotencyRecord(
+  userId: number,
+  areaSigla: string,
+  clientRequestId: string,
+  consumoId: number,
+  numeroConsumo: string
+) {
+  const central = getCentralDb();
+  const payload = JSON.stringify({
+    consumo_id: consumoId,
+    numero_consumo: numeroConsumo,
+    saved_at: new Date().toISOString(),
+  });
+  const moduloKey = `consumo_idemp_${clientRequestId}`;
+  const existing = central.prepare(`
+    SELECT id FROM rascunhos_formularios
+    WHERE usuario_id = ? AND UPPER(area_sigla) = UPPER(?) AND modulo = ?
+    LIMIT 1
+  `).get(userId, areaSigla, moduloKey) as { id: number } | undefined;
+  if (existing) {
+    central.prepare(`
+      UPDATE rascunhos_formularios
+      SET dados_json = ?, atualizado_em = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(payload, existing.id);
+  } else {
+    central.prepare(`
+      INSERT INTO rascunhos_formularios (usuario_id, area_sigla, modulo, dados_json, atualizado_em)
+      VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+    `).run(userId, areaSigla, moduloKey, payload);
+  }
+}
+
 apiRouter.get('/consumos', (req, res) => {
   const { busca, data_inicio, data_fim, centro_custo_id } = req.query;
 
   let sql = `
     SELECT c.*,
-           cc.nome as centro_custo_nome, cc.codigo as centro_custo_codigo,
-           u.nome as usuario_nome,
+           COALESCE(cc.nome, c.centro_custo_nome) as centro_custo_nome,
+           COALESCE(cc.codigo, c.centro_custo_codigo) as centro_custo_codigo,
+           COALESCE(u.nome, c.usuario_nome) as usuario_nome,
            (SELECT COUNT(*) FROM itens_consumo ic WHERE ic.consumo_id = c.id) as total_itens,
            (SELECT COALESCE(SUM(ic.quantidade), 0) FROM itens_consumo ic WHERE ic.consumo_id = c.id) as total_quantidade,
-           (SELECT COALESCE(SUM(ic.quantidade * ic.custo_unitario), 0) FROM itens_consumo ic WHERE ic.consumo_id = c.id) as valor_total
+           (SELECT COALESCE(SUM(ic.quantidade * ic.custo_unitario), 0) FROM itens_consumo ic WHERE ic.consumo_id = c.id) as valor_total,
+           EXISTS (
+             SELECT 1 FROM movimentacoes m
+             WHERE m.consumo_id = c.id AND m.tipo = 'estorno_saida'
+           ) as estornado
     FROM consumos c
     LEFT JOIN centros_custo cc ON c.centro_custo_id = cc.id
     LEFT JOIN usuarios u ON c.usuario_id = u.id
@@ -1301,7 +1403,10 @@ apiRouter.get('/consumos', (req, res) => {
   sql += ' ORDER BY c.id DESC';
 
   try {
-    const rows = db.prepare(sql).all(...params);
+    const rows = (db.prepare(sql).all(...params) as any[]).map((r) => ({
+      ...r,
+      estornado: Boolean(r.estornado),
+    }));
     res.json(rows);
   } catch (err: any) {
     res.status(500).json({ error: 'Erro ao listar consumos: ' + err.message });
@@ -1311,31 +1416,12 @@ apiRouter.get('/consumos', (req, res) => {
 apiRouter.get('/consumos/:id', (req, res) => {
   const { id } = req.params;
   try {
-    const consumo = db.prepare(`
-      SELECT c.*,
-             cc.nome as centro_custo_nome, cc.codigo as centro_custo_codigo,
-             u.nome as usuario_nome
-      FROM consumos c
-      LEFT JOIN centros_custo cc ON c.centro_custo_id = cc.id
-      LEFT JOIN usuarios u ON c.usuario_id = u.id
-      WHERE c.id = ?
-    `).get(Number(id)) as any;
-
+    const consumo = getConsumoCompleto(db, Number(id));
     if (!consumo) {
       res.status(404).json({ error: 'Registro de consumo não encontrado' });
       return;
     }
-
-    const itens = db.prepare(`
-      SELECT ic.*, p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida,
-             le.numero_lote as lote_numero, le.data_validade as lote_validade
-      FROM itens_consumo ic
-      JOIN produtos p ON ic.produto_id = p.id
-      LEFT JOIN lotes_estoque le ON ic.lote_id = le.id
-      WHERE ic.consumo_id = ?
-    `).all(Number(id));
-
-    res.json({ ...consumo, itens });
+    res.json(consumo);
   } catch (err: any) {
     res.status(500).json({ error: 'Erro ao consultar consumo: ' + err.message });
   }
@@ -1344,35 +1430,67 @@ apiRouter.get('/consumos/:id', (req, res) => {
 apiRouter.post('/consumos', (req, res) => {
   const user = authenticateRequest(req);
   if (!user) {
-    res.status(401).json({ error: 'Não autenticado' });
+    res.status(401).json({ error: 'Sessão expirada ou não autenticada. Faça login novamente.' });
     return;
   }
 
-  if (user.perfil === 'requisitante') {
-    res.status(403).json({ error: 'Perfil Requisitante não possui autorização para lançar entregas de consumo direto.' });
+  if (user.perfil === 'requisitante' || !['admin', 'ti_dpo', 'almoxarife'].includes(user.perfil)) {
+    res.status(403).json({ error: 'Perfil sem autorização para lançar entregas de consumo direto.' });
     return;
   }
 
-  const { centro_custo_id, responsavel_recebimento, observacao, itens } = req.body;
+  const { centro_custo_id, responsavel_recebimento, observacao, itens, client_request_id } = req.body || {};
 
-  if (!centro_custo_id) {
-    res.status(400).json({ error: 'O Setor / Centro de Custo atendido é obrigatório' });
+  if (!centro_custo_id || Number(centro_custo_id) <= 0) {
+    res.status(400).json({ error: 'O Setor / Centro de Custo atendido é obrigatório.' });
     return;
   }
   if (!responsavel_recebimento || !String(responsavel_recebimento).trim()) {
-    res.status(400).json({ error: 'O nome do Responsável pelo Recebimento é obrigatório' });
+    res.status(400).json({ error: 'O nome do Responsável pelo Recebimento é obrigatório.' });
     return;
   }
   if (!Array.isArray(itens) || itens.length === 0) {
-    res.status(400).json({ error: 'O consumo deve conter pelo menos 1 item' });
+    res.status(400).json({ error: 'O consumo deve conter pelo menos 1 item.' });
     return;
   }
 
   const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
   const year = new Date().getFullYear();
+  const clientReqIdNorm =
+    client_request_id && String(client_request_id).trim()
+      ? String(client_request_id).trim().slice(0, 120)
+      : null;
+
+  // Verifica idempotência antes de abrir transação (para retentativas após queda de conexão / duplo clique)
+  if (clientReqIdNorm) {
+    const prev = getConsumoIdempotencyRecord(user.id, areaSigla, clientReqIdNorm);
+    if (prev?.consumo_id) {
+      const existingConsumo = getConsumoCompleto(db, prev.consumo_id);
+      if (existingConsumo) {
+        res.status(200).json({ ...existingConsumo, idempotent_replay: true });
+        return;
+      }
+    }
+  }
 
   try {
     const result = runInTransaction(() => {
+      if (clientReqIdNorm) {
+        const prevInTx = getConsumoIdempotencyRecord(user.id, areaSigla, clientReqIdNorm);
+        if (prevInTx?.consumo_id) {
+          const existingInTx = getConsumoCompleto(db, prevInTx.consumo_id);
+          if (existingInTx) {
+            return { consumo: existingInTx, idempotentReplay: true };
+          }
+        }
+      }
+
+      // 1. Dados desnormalizados do centro de custo
+      const cc = db.prepare('SELECT id, nome, codigo FROM centros_custo WHERE id = ?').get(Number(centro_custo_id)) as any;
+      if (!cc) {
+        throw new Error('Setor / Centro de Custo selecionado não foi encontrado nesta área operacional.');
+      }
+
       const numero_consumo = generateNextDocumentNumber(
         db,
         'consumos',
@@ -1381,10 +1499,9 @@ apiRouter.post('/consumos', (req, res) => {
         4
       );
 
-      // 1. Dados desnormalizados do centro de custo
-      const cc = db.prepare('SELECT nome, codigo FROM centros_custo WHERE id = ?').get(Number(centro_custo_id)) as any;
-      const ccNome = cc ? cc.nome : null;
-      const ccCodigo = cc ? cc.codigo : null;
+      const ccNome = cc.nome;
+      const ccCodigo = cc.codigo;
+      const respTrimmed = String(responsavel_recebimento).trim();
 
       // 2. Insere cabeçalho de consumo
       const insCons = db.prepare(`
@@ -1398,7 +1515,7 @@ apiRouter.post('/consumos', (req, res) => {
         Number(centro_custo_id),
         ccNome,
         ccCodigo,
-        String(responsavel_recebimento).trim(),
+        respTrimmed,
         user.id,
         user.nome,
         observacao ? String(observacao).trim() : null
@@ -1421,108 +1538,200 @@ apiRouter.post('/consumos', (req, res) => {
 
       const hojeStr = new Date().toISOString().slice(0, 10);
 
-      // 3. Processa cada item com FEFO e bloqueio de vencido
+      // 3. Processa cada item atomicamente com FEFO, bloqueio de vencido e checagem de divergência
       for (const it of itens) {
         const prodId = Number(it.produto_id);
         const qtd = parseDecimal(it.quantidade);
-        if (!prodId || qtd <= 0) {
-          throw new Error('Quantidade inválida para o produto.');
+        if (!prodId || prodId <= 0 || qtd <= 0) {
+          throw new Error('Quantidade inválida ou produto não informado.');
         }
 
-        const prod = db.prepare('SELECT * FROM produtos WHERE id = ?').get(prodId) as any;
+        const prod = db.prepare('SELECT * FROM produtos WHERE id = ? AND COALESCE(excluido, 0) = 0').get(prodId) as any;
         if (!prod) {
-          throw new Error(`Produto #${prodId} não encontrado no catálogo da área.`);
+          throw new Error(`Produto #${prodId} não encontrado no catálogo da área ${areaSigla}.`);
         }
 
-        // Se informou lote específico ou FEFO
-        let loteUsado: any = null;
+        const prodLabel = `${prod.codigo} - ${prod.nome}`;
+        const custoUnit = parseDecimal(it.custo_unitario ?? prod.valor_unitario ?? prod.custo_unitario ?? 0);
+
+        let loteEspecifico: any = null;
         if (it.lote_id && Number(it.lote_id) > 0) {
-          loteUsado = db.prepare('SELECT * FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(Number(it.lote_id), prodId) as any;
-          if (!loteUsado) {
-            throw new Error(`Lote #${it.lote_id} não encontrado para o produto "${prod.nome}".`);
+          const loteEncontrado = db
+            .prepare('SELECT * FROM lotes_estoque WHERE id = ? AND produto_id = ?')
+            .get(Number(it.lote_id), prodId) as any;
+          if (!loteEncontrado) {
+            throw new Error(`Lote #${it.lote_id} não encontrado para o produto "${prodLabel}".`);
           }
-          if (loteUsado.data_validade && String(loteUsado.data_validade).slice(0, 10) < hojeStr) {
+          // Se for registro auxiliar/placeholder (SEM LOTE etc.), trata como baixa geral/FEFO sem travar
+          if (!isPlaceholderLoteNumero(loteEncontrado.numero_lote)) {
+            loteEspecifico = loteEncontrado;
+          }
+        }
+
+        if (loteEspecifico) {
+          if (loteEspecifico.data_validade && String(loteEspecifico.data_validade).slice(0, 10) < hojeStr) {
             throw new Error(
-              `BLOQUEIO DE VENCIMENTO: O lote "${loteUsado.numero_lote}" do item "${prod.nome}" está VENCIDO (${loteUsado.data_validade}) e não pode ser dispensado para consumo.`
+              `BLOQUEIO DE VENCIMENTO: O lote "${loteEspecifico.numero_lote}" do item "${prodLabel}" está VENCIDO (${loteEspecifico.data_validade}) e não pode ser dispensado para consumo.`
             );
           }
-          if (!hasSufficientStock(loteUsado.quantidade_atual, qtd)) {
-            throw new Error(`Saldo insuficiente no lote "${loteUsado.numero_lote}" (${prod.nome}). Disponível: ${round4(loteUsado.quantidade_atual)}, Solicitado: ${qtd}.`);
+          if (!hasSufficientStock(loteEspecifico.quantidade_atual, qtd)) {
+            throw new Error(
+              `Saldo insuficiente no lote "${loteEspecifico.numero_lote}" (${prodLabel}). Disponível no lote: ${round4(loteEspecifico.quantidade_atual)}, Solicitado: ${qtd}.`
+            );
           }
-          const novoSaldoLote = safeSubtractStock(loteUsado.quantidade_atual, qtd);
-          db.prepare('UPDATE lotes_estoque SET quantidade_atual = ? WHERE id = ?').run(novoSaldoLote, loteUsado.id);
+          if (!hasSufficientStock(prod.quantidade_atual, qtd)) {
+            throw new Error(
+              `Divergência entre saldo geral e lote para "${prodLabel}": o lote "${loteEspecifico.numero_lote}" possui ${round4(loteEspecifico.quantidade_atual)}, porém o saldo geral do produto é ${round4(prod.quantidade_atual)} (Solicitado: ${qtd}).`
+            );
+          }
+
+          const novoSaldoLote = safeSubtractStock(loteEspecifico.quantidade_atual, qtd);
+          db.prepare('UPDATE lotes_estoque SET quantidade_atual = ? WHERE id = ?').run(novoSaldoLote, loteEspecifico.id);
+
+          const novoSaldoProd = safeSubtractStock(prod.quantidade_atual, qtd);
+          db.prepare('UPDATE produtos SET quantidade_atual = ? WHERE id = ?').run(novoSaldoProd, prodId);
+
+          insItem.run(
+            consumoId,
+            prodId,
+            loteEspecifico.id,
+            loteEspecifico.numero_lote,
+            loteEspecifico.data_validade || null,
+            qtd,
+            custoUnit
+          );
+
+          insMov.run(
+            prodId,
+            loteEspecifico.id,
+            qtd,
+            Number(centro_custo_id),
+            ccNome,
+            ccCodigo,
+            consumoId,
+            user.id,
+            user.nome,
+            numero_consumo,
+            loteEspecifico.numero_lote,
+            loteEspecifico.data_validade || null,
+            custoUnit,
+            `Entrega para ${respTrimmed} (${ccNome || 'Setor'})`
+          );
         } else {
-          // Tenta FEFO automático se houver lotes com saldo
+          // Sem lote específico: tenta FEFO nos lotes reais ativos
           const lotesConsumidos = consumirLotesValidosFEFO(prodId, qtd);
-          if (lotesConsumidos.length > 0) {
-            loteUsado = lotesConsumidos[0];
-          } else {
-            // Produto sem lote: valida estoque geral do produto
-            if (!hasSufficientStock(prod.quantidade_atual, qtd)) {
-              throw new Error(`Estoque insuficiente para o produto "${prod.nome}". Disponível: ${round4(prod.quantidade_atual)}, Solicitado: ${qtd}.`);
+
+          if (!hasSufficientStock(prod.quantidade_atual, qtd)) {
+            if (lotesConsumidos.length > 0) {
+              const somaLotes = round4(lotesConsumidos.reduce((acc, l) => acc + l.quantidade_consumida, 0));
+              throw new Error(
+                `Divergência entre saldo geral e lotes para "${prodLabel}": os lotes reais permitem atender ${somaLotes}, porém o saldo geral do produto é ${round4(prod.quantidade_atual)} (Solicitado: ${qtd}).`
+              );
             }
+            throw new Error(
+              `Estoque insuficiente para o produto "${prodLabel}". Disponível: ${round4(prod.quantidade_atual)}, Solicitado: ${qtd}.`
+            );
+          }
+
+          const novoSaldoProd = safeSubtractStock(prod.quantidade_atual, qtd);
+          db.prepare('UPDATE produtos SET quantidade_atual = ? WHERE id = ?').run(novoSaldoProd, prodId);
+
+          if (lotesConsumidos.length > 0) {
+            for (const lc of lotesConsumidos) {
+              insItem.run(
+                consumoId,
+                prodId,
+                lc.lote_id,
+                lc.numero_lote,
+                lc.data_validade || null,
+                lc.quantidade_consumida,
+                custoUnit
+              );
+
+              insMov.run(
+                prodId,
+                lc.lote_id,
+                lc.quantidade_consumida,
+                Number(centro_custo_id),
+                ccNome,
+                ccCodigo,
+                consumoId,
+                user.id,
+                user.nome,
+                numero_consumo,
+                lc.numero_lote,
+                lc.data_validade || null,
+                custoUnit,
+                `Entrega para ${respTrimmed} (${ccNome || 'Setor'})`
+              );
+            }
+          } else {
+            // Produto sem lotes reais: usa getOrCreateSemLote apenas para satisfazer FK NOT NULL de itens_consumo
+            const loteFkConsumoId = getOrCreateSemLote(prodId).id;
+
+            insItem.run(
+              consumoId,
+              prodId,
+              loteFkConsumoId,
+              'SEM LOTE',
+              null,
+              qtd,
+              custoUnit
+            );
+
+            insMov.run(
+              prodId,
+              null,
+              qtd,
+              Number(centro_custo_id),
+              ccNome,
+              ccCodigo,
+              consumoId,
+              user.id,
+              user.nome,
+              numero_consumo,
+              null,
+              null,
+              custoUnit,
+              `Entrega para ${respTrimmed} (${ccNome || 'Setor'})`
+            );
           }
         }
-
-        // Atualiza quantidade_atual do produto com precisão de 4 casas
-        const novoSaldoProd = safeSubtractStock(prod.quantidade_atual, qtd);
-        db.prepare('UPDATE produtos SET quantidade_atual = ? WHERE id = ?').run(novoSaldoProd, prodId);
-
-        const custoUnit = parseDecimal(it.custo_unitario ?? prod.valor_unitario ?? 0);
-
-        const loteFkConsumoId = loteUsado
-          ? (loteUsado.id || loteUsado.lote_id)
-          : getOrCreateSemLote(prodId).id;
-
-        insItem.run(
-          consumoId,
-          prodId,
-          loteFkConsumoId,
-          loteUsado ? loteUsado.numero_lote : 'SEM LOTE',
-          loteUsado ? (loteUsado.data_validade || null) : null,
-          qtd,
-          custoUnit
-        );
-
-        insMov.run(
-          prodId,
-          loteUsado ? (loteUsado.id || loteUsado.lote_id) : null,
-          qtd,
-          Number(centro_custo_id),
-          ccNome,
-          ccCodigo,
-          consumoId,
-          user.id,
-          user.nome,
-          numero_consumo,
-          loteUsado ? loteUsado.numero_lote : null,
-          loteUsado ? (loteUsado.data_validade || null) : null,
-          custoUnit,
-          `Entrega para ${responsavel_recebimento} (${ccNome || 'Setor'})`
-        );
       }
 
-      return db.prepare('SELECT * FROM consumos WHERE id = ?').get(consumoId);
+      if (clientReqIdNorm) {
+        saveConsumoIdempotencyRecord(user.id, areaSigla, clientReqIdNorm, consumoId, numero_consumo);
+      }
+
+      const created = getConsumoCompleto(db, consumoId);
+      return { consumo: created, idempotentReplay: false };
     });
 
-    res.status(201).json(result);
+    res.status(result.idempotentReplay ? 200 : 201).json({
+      ...result.consumo,
+      ...(result.idempotentReplay ? { idempotent_replay: true } : {}),
+    });
   } catch (err: any) {
-    res.status(400).json({ error: 'Erro ao registrar consumo: ' + err.message });
+    res.status(400).json({ error: err?.message || 'Erro ao registrar consumo.' });
   }
 });
 
 apiRouter.post('/consumos/:id/estorno', (req, res) => {
   const user = authenticateRequest(req);
-  if (!user || (user.perfil !== 'admin' && user.perfil !== 'ti_dpo' && user.perfil !== 'almoxarife')) {
-    res.status(403).json({ error: 'Apenas almoxarifes ou administradores podem estornar consumos' });
+  if (!user) {
+    res.status(401).json({ error: 'Sessão expirada ou não autenticada. Faça login novamente.' });
+    return;
+  }
+  if (user.perfil !== 'admin' && user.perfil !== 'ti_dpo' && user.perfil !== 'almoxarife') {
+    res.status(403).json({ error: 'Apenas almoxarifes ou administradores podem estornar consumos.' });
     return;
   }
 
   const { id } = req.params;
-  const { justificativa } = req.body;
+  const { justificativa } = req.body || {};
 
   if (!justificativa || !String(justificativa).trim()) {
-    res.status(400).json({ error: 'A justificativa do estorno é obrigatória' });
+    res.status(400).json({ error: 'A justificativa do estorno é obrigatória.' });
     return;
   }
 
@@ -1531,6 +1740,13 @@ apiRouter.post('/consumos/:id/estorno', (req, res) => {
       const consumo = db.prepare('SELECT * FROM consumos WHERE id = ?').get(Number(id)) as any;
       if (!consumo) {
         throw new Error('Consumo não encontrado.');
+      }
+
+      const jaEstornado = db
+        .prepare("SELECT id FROM movimentacoes WHERE consumo_id = ? AND tipo = 'estorno_saida' LIMIT 1")
+        .get(Number(id));
+      if (jaEstornado) {
+        throw new Error(`O consumo ${consumo.numero_consumo} já foi estornado anteriormente.`);
       }
 
       const itens = db.prepare('SELECT * FROM itens_consumo WHERE consumo_id = ?').all(Number(id)) as any[];
@@ -1545,16 +1761,25 @@ apiRouter.post('/consumos/:id/estorno', (req, res) => {
       `);
 
       for (const it of itens) {
+        const isPlaceholder = isPlaceholderLoteNumero(it.numero_lote);
         // Devolve ao lote apenas se for lote real (não placeholder SEM LOTE)
-        if (it.lote_id && !isPlaceholderLoteNumero(it.numero_lote)) {
-          db.prepare('UPDATE lotes_estoque SET quantidade_atual = quantidade_atual + ? WHERE id = ?').run(it.quantidade, it.lote_id);
+        if (it.lote_id && !isPlaceholder) {
+          const loteAtual = db.prepare('SELECT quantidade_atual FROM lotes_estoque WHERE id = ?').get(it.lote_id) as any;
+          if (loteAtual) {
+            const novoSaldoLote = safeAddStock(loteAtual.quantidade_atual, it.quantidade);
+            db.prepare('UPDATE lotes_estoque SET quantidade_atual = ? WHERE id = ?').run(novoSaldoLote, it.lote_id);
+          }
         }
-        // Devolve ao produto
-        db.prepare('UPDATE produtos SET quantidade_atual = quantidade_atual + ? WHERE id = ?').run(it.quantidade, it.produto_id);
+        // Devolve ao produto com precisão de 4 casas
+        const prodAtual = db.prepare('SELECT quantidade_atual FROM produtos WHERE id = ?').get(it.produto_id) as any;
+        if (prodAtual) {
+          const novoSaldoProd = safeAddStock(prodAtual.quantidade_atual, it.quantidade);
+          db.prepare('UPDATE produtos SET quantidade_atual = ? WHERE id = ?').run(novoSaldoProd, it.produto_id);
+        }
 
         insMovEstorno.run(
           it.produto_id,
-          it.lote_id,
+          isPlaceholder ? null : it.lote_id,
           it.quantidade,
           consumo.centro_custo_id,
           consumo.centro_custo_nome,
@@ -1563,17 +1788,17 @@ apiRouter.post('/consumos/:id/estorno', (req, res) => {
           user.id,
           user.nome,
           `EST-${consumo.numero_consumo}`,
-          it.numero_lote,
-          it.data_validade,
+          isPlaceholder ? null : it.numero_lote,
+          isPlaceholder ? null : it.data_validade,
           it.custo_unitario,
-          `Estorno de consumo: ${justificativa.trim()}`
+          `Estorno de consumo: ${String(justificativa).trim()}`
         );
       }
     });
 
     res.json({ message: 'Consumo estornado com sucesso. Quantidades devolvidas aos lotes e estoque.' });
   } catch (err: any) {
-    res.status(500).json({ error: 'Erro ao estornar consumo: ' + err.message });
+    res.status(400).json({ error: err?.message || 'Erro ao estornar consumo.' });
   }
 });
 
