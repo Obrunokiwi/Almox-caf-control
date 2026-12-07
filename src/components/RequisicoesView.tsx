@@ -536,8 +536,24 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
   const [ratingOrigin, setRatingOrigin] = useState<'nova_requisicao' | 'encerrar' | 'avaliar'>('avaliar');
   const [showIndicadoresQualidade, setShowIndicadoresQualidade] = useState(false);
 
-  // Abre criação de nova requisição (a avaliação de pedidos anteriores permanece em aberto na listagem, sem bloquear novos pedidos)
-  const handleAbrirCriacao = () => {
+  // Abre criação de nova requisição verificando obrigatoriamente se há avaliações pendentes
+  const handleAbrirCriacao = async () => {
+    setActionError(null);
+    try {
+      const res = await fetch('/api/requisicoes/pendente-avaliacao', {
+        headers: getAuthHeaders(),
+      });
+      if (res.ok) {
+        const pending = await res.json();
+        if (pending && pending.id) {
+          setPendingReqToRate(pending);
+          setRatingOrigin('nova_requisicao');
+          setIsRatingModalOpen(true);
+          return;
+        }
+      }
+    } catch {}
+
     abrirFormularioNovaRequisicao();
   };
 

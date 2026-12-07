@@ -7097,10 +7097,10 @@ apiRouter.get('/requisicoes/pendente-avaliacao', (req, res) => {
         r.status, r.avaliacao_status, r.avaliacao_agilidade, r.avaliacao_qualidade, r.avaliacao_entrega,
         r.avaliacao_media, r.avaliacao_sugestao, r.avaliacao_data
       FROM requisicoes r
-      WHERE r.status IN ('aprovada_atendida', 'atendida', 'parcial')
-        AND (r.avaliacao_status IS NULL OR r.avaliacao_status = 'pendente')
+      WHERE r.status IN ('aprovada_atendida', 'atendida')
+        AND (r.avaliacao_status IS NULL OR r.avaliacao_status != 'avaliado')
         AND r.solicitante_id = ?
-      ORDER BY r.id DESC LIMIT 1
+      ORDER BY r.id ASC LIMIT 1
     `;
 
     const pendingRow = db.prepare(query).get(user.id) as any;
@@ -7803,6 +7803,31 @@ apiRouter.post('/requisicoes', (req, res) => {
   }
 
   const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+
+  // Validação obrigatória: Verifica se o usuário possui alguma requisição entregue sem avaliação pendente na área ativa
+  try {
+    const pendingEval = db.prepare(`
+      SELECT id, numero_requisicao 
+      FROM requisicoes 
+      WHERE status IN ('aprovada_atendida', 'atendida')
+        AND (avaliacao_status IS NULL OR avaliacao_status != 'avaliado')
+        AND solicitante_id = ?
+      ORDER BY id ASC LIMIT 1
+    `).get(user.id) as any;
+
+    if (pendingEval) {
+      res.status(422).json({
+        error: `Para criar uma nova requisição na área ${areaSigla}, é necessário avaliar o atendimento da requisição anterior (${pendingEval.numero_requisicao}) já entregue.`,
+        pending_requisition_id: pendingEval.id,
+        pending_numero_requisicao: pendingEval.numero_requisicao,
+      });
+      return;
+    }
+  } catch (err: any) {
+    res.status(500).json({ error: 'Erro ao verificar avaliações pendentes: ' + err.message });
+    return;
+  }
+
   const year = new Date().getFullYear();
 
   try {
