@@ -4150,7 +4150,18 @@ export const RequisicoesView: React.FC<RequisicoesViewProps> = ({
         isOpen={isRatingModalOpen}
         requisicao={pendingReqToRate}
         encerrarRequisicao={ratingOrigin === 'encerrar'}
-        onClose={() => setIsRatingModalOpen(false)}
+        isOptionalInvitation={ratingOrigin === 'nova_requisicao'}
+        onClose={() => {
+          setIsRatingModalOpen(false);
+          if (ratingOrigin === 'nova_requisicao') {
+            abrirFormularioNovaRequisicao();
+          }
+        }}
+        onContinuarSemAvaliar={() => {
+          setIsRatingModalOpen(false);
+          setPendingReqToRate(null);
+          abrirFormularioNovaRequisicao();
+        }}
         onAvaliacaoConcluida={async () => {
           const reqRated = pendingReqToRate;
           const origem = ratingOrigin;
