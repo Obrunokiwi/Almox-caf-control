@@ -2230,9 +2230,10 @@ export async function generateDashboardBIPDF(params: {
     return y + 3;
   };
 
+  const granLabel = (data.periodo.granularidade_aplicada || 'mensal').toUpperCase();
   const titulo = 'Dashboard BI — Central de Inteligência Gerencial';
   const protocolo = `BI-${areaSigla}-${Date.now().toString().slice(-6)}`;
-  const sub = `Área: ${areaSigla} • Período: ${fmtDateBR(data.periodo.data_inicio)} a ${fmtDateBR(data.periodo.data_fim)}${
+  const sub = `Área: ${areaSigla} • Período: ${fmtDateBR(data.periodo.data_inicio)} a ${fmtDateBR(data.periodo.data_fim)} • Granularidade: ${granLabel}${
     filtroDescricao ? ` • ${filtroDescricao}` : ''
   }`;
 
@@ -2255,7 +2256,7 @@ export async function generateDashboardBIPDF(params: {
       {
         label: 'POSIÇÃO ATUAL EM ESTOQUE (HOJE)',
         value: fmtBRL(kpis.valor_estoque_atual),
-        detail: `${kpis.total_produtos_ativos} SKUs · ${kpis.itens_zerados} zerado(s) · ${kpis.itens_abaixo_minimo} abaixo mín.`,
+        detail: `${kpis.total_produtos_ativos} SKUs · Abast: ${fmtPct(data.criticidade.indice_criticidade_abastecimento_pct)} · Valid: ${data.criticidade.indice_criticidade_validade_pct !== null ? fmtPct(data.criticidade.indice_criticidade_validade_pct) : 'Não aplicável'}`,
       },
       {
         label: 'ENTRADAS E SAÍDAS NO PERÍODO',
@@ -2265,7 +2266,7 @@ export async function generateDashboardBIPDF(params: {
       {
         label: 'ATENDIMENTO DE REQUISIÇÕES',
         value: fmtPct(kpis.taxa_conclusao_pct),
-        detail: `${kpis.requisicoes_atendidas}/${kpis.requisicoes_total - kpis.requisicoes_canceladas} válidas · Lead time: ${fmtHours(kpis.tempo_medio_atendimento_horas)}`,
+        detail: `${kpis.requisicoes_atendidas}/${kpis.requisicoes_total - kpis.requisicoes_canceladas} válidas · Entrega real: ${fmtHours(data.operacao.tempo_medio_entrega_comprovada_horas ?? kpis.tempo_medio_atendimento_horas)}`,
       },
       {
         label: 'RISCO VALIDADE FEFO (ATÉ 60D)',
@@ -2310,8 +2311,8 @@ export async function generateDashboardBIPDF(params: {
       body: [
         ['Entradas (Valor)', fmtBRL(comp.valor_entradas.atual), fmtBRL(comp.valor_entradas.anterior), fmtVar(comp.valor_entradas)],
         ['Entradas (Unidades)', fmtNum(comp.qtd_entradas.atual), fmtNum(comp.qtd_entradas.anterior), fmtVar(comp.qtd_entradas)],
-        ['Saídas (Valor)', fmtBRL(comp.valor_saidas.atual), fmtBRL(comp.valor_saidas.anterior), fmtVar(comp.valor_saidas)],
-        ['Saídas (Unidades)', fmtNum(comp.qtd_saidas.atual), fmtNum(comp.qtd_saidas.anterior), fmtVar(comp.qtd_saidas)],
+        ['Saídas (Valor — Kardex Real)', fmtBRL(comp.valor_saidas.atual), fmtBRL(comp.valor_saidas.anterior), fmtVar(comp.valor_saidas)],
+        ['Saídas (Unidades — Kardex Real)', fmtNum(comp.qtd_saidas.atual), fmtNum(comp.qtd_saidas.anterior), fmtVar(comp.qtd_saidas)],
         ['Requisições Abertas no Período', fmtNum(comp.requisicoes_total.atual), fmtNum(comp.requisicoes_total.anterior), fmtVar(comp.requisicoes_total)],
         ['Taxa de Conclusão', fmtPct(comp.taxa_atendimento_pct.atual), fmtPct(comp.taxa_atendimento_pct.anterior), fmtVar(comp.taxa_atendimento_pct)],
         ['Recebimentos NF (Valor)', fmtBRL(comp.valor_recebimentos.atual), fmtBRL(comp.valor_recebimentos.anterior), fmtVar(comp.valor_recebimentos)],
@@ -2325,11 +2326,11 @@ export async function generateDashboardBIPDF(params: {
     });
 
     currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 7;
-    currentY = drawSectionTitle('1.1 EVOLUÇÃO MENSAL DE ENTRADAS E SAÍDAS', currentY);
+    currentY = drawSectionTitle(`1.1 EVOLUÇÃO ${granLabel} DE ENTRADAS E SAÍDAS (KARDEX REAL)`, currentY);
 
     autoTable(doc, {
       startY: currentY,
-      head: [['Mês', 'Entradas (Qtd)', 'Entradas (R$)', 'Saídas Req. (Qtd)', 'Consumo/Man. (Qtd)', 'Saídas Total (Qtd)', 'Saídas Total (R$)', 'Saldo Líquido (R$)']],
+      head: [['Período', 'Entradas (Qtd)', 'Entradas (R$)', 'Saídas Req. (Qtd)', 'Consumo/Man. (Qtd)', 'Saídas Total (Qtd)', 'Saídas Total (R$)', 'Saldo Líquido (R$)']],
       body:
         data.evolucao_mensal.length > 0
           ? data.evolucao_mensal.map((m) => [
@@ -2408,6 +2409,33 @@ export async function generateDashboardBIPDF(params: {
       columnStyles: { 0: { halign: 'center', fontStyle: 'bold' }, 4: { halign: 'right' }, 5: { halign: 'right', fontStyle: 'bold' }, 6: { halign: 'right' }, 7: { halign: 'right' }, 8: { halign: 'right' } },
     });
     currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 8;
+
+    if (data.divergencias_movimentacao && data.divergencias_movimentacao.total_itens_divergentes > 0) {
+      currentY = drawSectionTitle(
+        `1.4 AUDITORIA SEPARADA — DIVERGÊNCIAS REQUISIÇÕES × KARDEX REAL (${data.divergencias_movimentacao.total_itens_divergentes} item(ns) / Impacto est. ${fmtBRL(data.divergencias_movimentacao.valor_impacto_estimado)})`,
+        currentY
+      );
+      autoTable(doc, {
+        startY: currentY,
+        head: [['Requisição', 'Data Ref.', 'Setor', 'Produto', 'Qtd Req.', 'Qtd Kardex', 'Diferença', 'Impacto Est.']],
+        body: data.divergencias_movimentacao.itens_preview.map((d) => [
+          d.numero_requisicao,
+          fmtDateBR(d.data_referencia),
+          d.centro_custo_nome,
+          `${d.produto_codigo} — ${d.produto_nome}`,
+          fmtNum(d.quantidade_requisicao),
+          fmtNum(d.quantidade_kardex_liquida),
+          fmtNum(d.diferenca_estimada),
+          fmtBRL(d.valor_estimado),
+        ]),
+        margin: { left: 12, right: 12, bottom: 18 },
+        theme: 'grid',
+        styles: { fontSize: 7, cellPadding: 1.6, textColor: [30, 41, 59] },
+        headStyles: { fillColor: [180, 83, 9], textColor: [255, 255, 255], fontStyle: 'bold' },
+        columnStyles: { 1: { halign: 'center' }, 4: { halign: 'right' }, 5: { halign: 'right' }, 6: { halign: 'right' }, 7: { halign: 'right', fontStyle: 'bold' } },
+      });
+      currentY = ((doc as any).lastAutoTable?.finalY || currentY + 25) + 7;
+    }
   }
 
   // =========================================================================
@@ -2421,12 +2449,14 @@ export async function generateDashboardBIPDF(params: {
       startY: currentY,
       head: [['Indicador Operacional', 'Resultado', 'Detalhamento']],
       body: [
-        ['Total de Requisições no Período', fmtNum(op.total_requisicoes), `${op.requisicoes_abertas} abertas · ${op.requisicoes_concluidas} concluídas · ${op.requisicoes_nao_atendidas} não atendidas · ${op.requisicoes_canceladas} canceladas`],
-        ['Em Separação (Em Aberto)', fmtNum(op.requisicoes_em_separacao), 'Não contabilizada como entregue/concluída até confirmação de entrega'],
+        ['Total de Requisições no Período', fmtNum(op.total_requisicoes), `${op.requisicoes_abertas} abertas (${op.requisicoes_em_analise} em análise/rascunho) · ${op.requisicoes_concluidas} concluídas · ${op.requisicoes_nao_atendidas} não atendidas · ${op.requisicoes_canceladas} canceladas`],
+        ['Comprovação Física vs Legado', `${op.requisicoes_entregues_comprovadas} comprovadas / ${op.requisicoes_concluidas_legado_sem_entrega} legado`, op.nota_metodologica_legado],
+        ['Em Separação (Em Aberto)', fmtNum(op.requisicoes_em_separacao), `${fmtNum(op.qtd_unidades_em_separacao)} un reservadas aguardando confirmação de entrega`],
         ['Atendimento Integral vs Parcial', `${op.atendimentos_integrais} integrais / ${op.atendimentos_parciais} parciais`, `Taxa integral: ${fmtPct(op.taxa_atendimento_integral_pct)}`],
         ['Taxa de Conclusão (exclui canceladas)', fmtPct(op.taxa_conclusao_pct), 'Concluídas ÷ Requisições não canceladas'],
-        ['Tempo Médio de Atendimento (Lead Time)', fmtHours(op.tempo_medio_atendimento_horas), 'Calculado apenas sobre requisições efetivamente entregues'],
-        ['Atendimento em Unidades', `${fmtNum(op.qtd_unidades_atendidas)} / ${fmtNum(op.qtd_unidades_solicitadas)}`, `Taxa em unidades: ${fmtPct(op.taxa_atendimento_unidades_pct)}`],
+        ['Lead Time — Separação (Aprovação)', fmtHours(op.tempo_medio_separacao_horas), 'Tempo médio da solicitação até separação/aprovação parcial'],
+        ['Lead Time — Entrega Comprovada', fmtHours(op.tempo_medio_entrega_comprovada_horas), `Somente entregas com evento entrega_material (Legado/Geral: ${fmtHours(op.tempo_medio_atendimento_horas)})`],
+        ['Atendimento em Unidades (Efetivo)', `${fmtNum(op.qtd_unidades_atendidas)} / ${fmtNum(op.qtd_unidades_solicitadas)}`, `Taxa: ${fmtPct(op.taxa_atendimento_unidades_pct)} (${fmtNum(op.qtd_unidades_entregues)} entregues + ${fmtNum(op.qtd_unidades_em_separacao)} em separação)`],
       ],
       margin: { left: 12, right: 12, bottom: 18 },
       theme: 'grid',
@@ -2491,8 +2521,12 @@ export async function generateDashboardBIPDF(params: {
     });
 
     currentY = ((doc as any).lastAutoTable?.finalY || currentY + 28) + 6;
+    const validCritStr =
+      cr.indice_criticidade_validade_pct !== null && cr.indice_criticidade_validade_pct !== undefined
+        ? `${fmtPct(cr.indice_criticidade_validade_pct)} (${cr.lotes_criticos_validade_num}/${cr.total_lotes_validade_monitorados} lotes)`
+        : 'Não aplicável (0 lotes monitorados)';
     currentY = drawSectionTitle(
-      `3.1 PRODUTOS EM SITUAÇÃO CRÍTICA (ÍNDICE: ${fmtPct(cr.indice_criticidade_pct)} · ${cr.formula_indice_criticidade})`,
+      `3.1 SITUAÇÃO CRÍTICA — ABASTECIMENTO: ${fmtPct(cr.indice_criticidade_abastecimento_pct ?? cr.indice_criticidade_pct)} · VALIDADE: ${validCritStr}`,
       currentY
     );
 
@@ -2555,10 +2589,10 @@ export async function generateDashboardBIPDF(params: {
       startY: currentY,
       head: [['Métrica de Recebimento', 'Valor / Quantidade', 'Observação Técnica']],
       body: [
-        ['Notas Fiscais Recebidas no Período', fmtNum(rec.total_recebimentos), `${rec.recebimentos_fechados} fechadas · ${rec.recebimentos_abertos} abertas`],
-        ['Fornecedores Distintos', fmtNum(rec.total_fornecedores_distintos), 'Com recebimentos registrados no período'],
+        ['Notas Fiscais no Período', fmtNum(rec.total_notas_registradas ?? rec.total_recebimentos), `${rec.notas_fechadas ?? rec.recebimentos_fechados} fechadas · ${rec.notas_abertas ?? rec.recebimentos_abertos} abertas (${rec.referencia_temporal_utilizada})`],
+        ['Valor de Notas Fechadas vs Abertas', `${fmtBRL(rec.valor_recebimentos_fechados)} / ${fmtBRL(rec.valor_notas_abertas)}`, 'Total consolidado: ' + fmtBRL(rec.valor_financeiro_recebido)],
+        ['Fornecedores Distintos', fmtNum(rec.total_fornecedores_distintos), `${rec.fornecedores_com_notas_fechadas} com nota fechada no período`],
         ['Itens (Linhas) e Unidades Recebidas', `${fmtNum(rec.qtd_itens_linhas_recebidos)} linhas / ${fmtNum(rec.qtd_unidades_recebidas)} un`, 'Movimentações ativas de entrada por Nota Fiscal'],
-        ['Valor Financeiro Total Recebido', fmtBRL(rec.valor_financeiro_recebido), 'Soma de quantidade × valor unitário de entrada'],
         ['Qualidade / Conformidade / Prazo de Entrega', 'Indicador indisponível — informação não registrada', 'Schema notas_fiscais não possui campos de inspeção de embalagem/temperatura/prazo'],
       ],
       margin: { left: 12, right: 12, bottom: 18 },
@@ -2572,12 +2606,12 @@ export async function generateDashboardBIPDF(params: {
     currentY = drawSectionTitle('4.1 RANKING DE FORNECEDORES POR VALOR FINANCEIRO RECEBIDO', currentY);
     autoTable(doc, {
       startY: currentY,
-      head: [['Fornecedor / Entidade', 'Notas Fiscais', 'Itens (Linhas)', 'Qtd Unidades', 'Valor Total (R$)', 'Part. (%)']],
+      head: [['Fornecedor / Entidade', 'NFs (Fech./Ab.)', 'Itens (Linhas)', 'Qtd Unidades', 'Valor Total (R$)', 'Part. (%)']],
       body:
         rec.ranking_por_valor.length > 0
           ? rec.ranking_por_valor.map((f) => [
               f.nome,
-              fmtNum(f.notas_count),
+              `${fmtNum(f.notas_count)} (${f.notas_fechadas ?? 0}F/${f.notas_abertas ?? 0}A)`,
               fmtNum(f.itens_linhas),
               fmtNum(f.entradas_qtd),
               fmtBRL(f.valor_total),
@@ -2600,6 +2634,10 @@ export async function generateDashboardBIPDF(params: {
     const qa = data.qualidade_atendimento;
     currentY = drawSectionTitle('5. QUALIDADE DO ATENDIMENTO (PESQUISA FACULTATIVA DOS SETORES)', currentY);
 
+    const filtroQaTxt = qa.resultados_filtrados?.filtro_ativo
+      ? `Filtro ativo (${qa.resultados_filtrados.filtro_ativo}): ${qa.resultados_filtrados.total} (${fmtPct(qa.resultados_filtrados.percentual_sobre_respondidas)} s/ resp.)`
+      : `Sem filtro específico · Sugestões: ${qa.total_com_sugestao}`;
+
     autoTable(doc, {
       startY: currentY,
       head: [['Pergunta / Critério Real do Questionário', 'Média', 'Ótimo (5)', 'Bom (3-4)', 'Ruim (1-2)', 'Coluna de Origem']],
@@ -2607,7 +2645,7 @@ export async function generateDashboardBIPDF(params: {
         [qa.p1_horario_previsto.pergunta, qa.media_horario_previsto !== null ? `${fmtNum(qa.media_horario_previsto)} / 5.0` : 'Sem dados', fmtNum(qa.p1_horario_previsto.otimo), fmtNum(qa.p1_horario_previsto.bom), fmtNum(qa.p1_horario_previsto.ruim), qa.p1_horario_previsto.coluna_origem],
         [qa.p2_conforme_solicitado.pergunta, qa.media_conforme_solicitado !== null ? `${fmtNum(qa.media_conforme_solicitado)} / 5.0` : 'Sem dados', fmtNum(qa.p2_conforme_solicitado.otimo), fmtNum(qa.p2_conforme_solicitado.bom), fmtNum(qa.p2_conforme_solicitado.ruim), qa.p2_conforme_solicitado.coluna_origem],
         [qa.p3_funcionario_educado.pergunta, qa.media_funcionario_educado !== null ? `${fmtNum(qa.media_funcionario_educado)} / 5.0` : 'Sem dados', fmtNum(qa.p3_funcionario_educado.otimo), fmtNum(qa.p3_funcionario_educado.bom), fmtNum(qa.p3_funcionario_educado.ruim), qa.p3_funcionario_educado.coluna_origem],
-        ['CONSOLIDADO GERAL', qa.media_geral !== null ? `${fmtNum(qa.media_geral)} / 5.0` : 'Sem dados', `Excelentes: ${qa.total_excelentes} (${fmtPct(qa.percentual_excelencia)})`, `Elegíveis: ${qa.total_elegiveis}`, `Respondidas: ${qa.total_avaliacoes} (${fmtPct(qa.taxa_participacao_pct)})`, `Sugestões: ${qa.total_com_sugestao}`],
+        ['CONSOLIDADO GERAL (INVARIADO)', qa.media_geral !== null ? `${fmtNum(qa.media_geral)} / 5.0` : 'Sem dados', `Excelentes: ${qa.total_excelentes} (${fmtPct(qa.percentual_excelencia)})`, `Elegíveis: ${qa.total_elegiveis}`, `Respondidas: ${qa.total_avaliacoes_respondidas_geral ?? qa.total_avaliacoes} (${fmtPct(qa.taxa_participacao_geral_pct ?? qa.taxa_participacao_pct)})`, filtroQaTxt],
       ],
       margin: { left: 12, right: 12, bottom: 18 },
       theme: 'grid',
@@ -2637,7 +2675,7 @@ export async function generateDashboardBIPDF(params: {
           av.conceito_horario_previsto,
           av.conceito_conforme_solicitado,
           av.conceito_funcionario_educado,
-          fmtNum(av.avaliacao_media),
+          av.avaliacao_media !== null && av.avaliacao_media !== undefined ? fmtNum(av.avaliacao_media) : 'N/I',
           av.avaliacao_sugestao || '—',
         ]),
         margin: { left: 12, right: 12, bottom: 18 },

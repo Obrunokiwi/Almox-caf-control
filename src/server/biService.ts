@@ -11,6 +11,7 @@ import { round4 } from '../utils/numberUtils.ts';
 export interface BIQueryParams {
   data_inicio?: string | null;
   data_fim?: string | null;
+  granularidade?: string | null;
   grupo_id?: number | string | null;
   subgrupo_id?: number | string | null;
   centro_custo_id?: number | string | null;
@@ -32,7 +33,30 @@ export interface BIDrilldownParams extends BIQueryParams {
   export_all?: boolean | string | null;
 }
 
+export type BIGranularity = 'diario' | 'semanal' | 'mensal' | 'anual';
+export type BIGranularityRequested = 'auto' | BIGranularity;
+
 const MONTH_NAMES_PT = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+
+const PLACEHOLDER_LOTE_LABELS = new Set([
+  '',
+  'SEM LOTE',
+  'S/ LOTE',
+  'S/L',
+  'N/A',
+  'LOTE-PADRAO',
+  'PADRAO-SEM-VALIDADE',
+]);
+
+const NF_REF_DATE_EXPR = `COALESCE(
+  nf.fechada_em,
+  (SELECT MIN(m_dt.data_movimentacao)
+   FROM movimentacoes m_dt
+   WHERE m_dt.nota_fiscal_id = nf.id
+     AND m_dt.tipo = 'entrada'
+     AND COALESCE(m_dt.motivo_diverso, '') NOT IN ('Entrada corrigida (estornada)', 'Entrada corrigida (item removido)')),
+  nf.data_emissao
+)`;
 
 const round2 = (v: number): number => Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
 
@@ -50,16 +74,36 @@ function parseOptStr(val?: string | null): string | null {
   return s ? s : null;
 }
 
-function parseDateWindow(dataInicio?: string | null, dataFim?: string | null): {
+function normalizeGranularidadeSolicitada(val?: string | null): BIGranularityRequested {
+  const s = String(val || 'auto').trim().toLowerCase();
+  if (s === 'diario' || s === 'semanal' || s === 'mensal' || s === 'anual') return s;
+  return 'auto';
+}
+
+function resolveGranularidadeAplicada(solicitada: BIGranularityRequested, diasPeriodo: number): BIGranularity {
+  if (solicitada !== 'auto') return solicitada;
+  if (diasPeriodo <= 35) return 'diario';
+  if (diasPeriodo <= 750) return 'mensal';
+  return 'anual';
+}
+
+function parseDateWindow(
+  dataInicio?: string | null,
+  dataFim?: string | null,
+  referenceDateIso?: string
+): {
   dtIniStr: string;
   dtFimStr: string;
   prevIniStr: string;
   prevFimStr: string;
   diasPeriodo: number;
 } {
-  const hoje = new Date();
-  const defaultFim = hoje.toISOString().slice(0, 10);
-  const d90 = new Date(hoje.getTime() - 89 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const refDate =
+    referenceDateIso && /^\d{4}-\d{2}-\d{2}$/.test(referenceDateIso)
+      ? new Date(`${referenceDateIso}T12:00:00Z`)
+      : new Date();
+  const defaultFim = refDate.toISOString().slice(0, 10);
+  const d90 = new Date(refDate.getTime() - 89 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
   let dtIniStr = dataInicio && /^\d{4}-\d{2}-\d{2}$/.test(String(dataInicio).trim()) ? String(dataInicio).trim() : d90;
   let dtFimStr = dataFim && /^\d{4}-\d{2}-\d{2}$/.test(String(dataFim).trim()) ? String(dataFim).trim() : defaultFim;
@@ -82,6 +126,12 @@ function parseDateWindow(dataInicio?: string | null, dataFim?: string | null): {
   return { dtIniStr, dtFimStr, prevIniStr, prevFimStr, diasPeriodo };
 }
 
+function isPlaceholderLote(lote: { numero_lote?: string | null; documento_referencia?: string | null }): boolean {
+  const num = String(lote.numero_lote || '').trim().toUpperCase();
+  const docRef = String(lote.documento_referencia || '').trim().toUpperCase();
+  return PLACEHOLDER_LOTE_LABELS.has(num) || docRef === 'PADRAO-SEM-VALIDADE';
+}
+
 function classifyLoteValidadeBI(dataValidade?: string | null, referenceDateIso?: string): {
   dias_para_vencer: number | null;
   status_validade: 'vencido' | 'critico_30d' | 'alerta_60d' | 'atencao_90d' | 'regular' | 'sem_validade';
@@ -89,13 +139,26 @@ function classifyLoteValidadeBI(dataValidade?: string | null, referenceDateIso?:
   if (!dataValidade || !String(dataValidade).trim()) {
     return { dias_para_vencer: null, status_validade: 'sem_validade' };
   }
-  const hojeStr = referenceDateIso || new Date().toISOString().slice(0, 10);
-  const dtHoje = new Date(`${hojeStr}T00:00:00Z`);
-  const dtVal = new Date(`${String(dataValidade).slice(0, 10)}T00:00:00Z`);
-  if (Number.isNaN(dtVal.getTime())) {
+  const iso10 = String(dataValidade).trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso10)) {
     return { dias_para_vencer: null, status_validade: 'sem_validade' };
   }
-  const diffDays = Math.ceil((dtVal.getTime() - dtHoje.getTime()) / (1000 * 60 * 60 * 24));
+  const [yy, mm, dd] = iso10.split('-').map(Number);
+  const dtVal = new Date(Date.UTC(yy, mm - 1, dd));
+  if (
+    Number.isNaN(dtVal.getTime()) ||
+    dtVal.getUTCFullYear() !== yy ||
+    dtVal.getUTCMonth() !== mm - 1 ||
+    dtVal.getUTCDate() !== dd
+  ) {
+    return { dias_para_vencer: null, status_validade: 'sem_validade' };
+  }
+
+  const hojeStr = referenceDateIso && /^\d{4}-\d{2}-\d{2}$/.test(referenceDateIso)
+    ? referenceDateIso
+    : new Date().toISOString().slice(0, 10);
+  const dtHoje = new Date(`${hojeStr}T00:00:00Z`);
+  const diffDays = Math.round((dtVal.getTime() - dtHoje.getTime()) / (1000 * 60 * 60 * 24));
   if (diffDays < 0) return { dias_para_vencer: diffDays, status_validade: 'vencido' };
   if (diffDays <= 30) return { dias_para_vencer: diffDays, status_validade: 'critico_30d' };
   if (diffDays <= 60) return { dias_para_vencer: diffDays, status_validade: 'alerta_60d' };
@@ -120,23 +183,132 @@ function formatMonthLabel(anoMes: string): string {
   return `${MONTH_NAMES_PT[idx]}/${y.slice(-2)}`;
 }
 
-function buildMonthsList(dtIniStr: string, dtFimStr: string, minMonths = 6, maxMonths = 24): Array<{ ano_mes: string; mes_label: string }> {
+function formatDayShortLabel(isoDate: string, includeYear: boolean): string {
+  const [y, m, d] = isoDate.split('-');
+  if (!y || !m || !d) return isoDate;
+  return includeYear ? `${d}/${m}/${y.slice(-2)}` : `${d}/${m}`;
+}
+
+interface TimeBucketDef {
+  key: string;
+  label: string;
+}
+
+interface TimeBucketsPlan {
+  granularidadeAplicada: BIGranularity;
+  buckets: TimeBucketDef[];
+  getBucketKey: (rawTimestamp?: string | null) => string | null;
+}
+
+function buildTimeBuckets(
+  dtIniStr: string,
+  dtFimStr: string,
+  solicitada: BIGranularityRequested,
+  diasPeriodo: number
+): TimeBucketsPlan {
+  const granularidadeAplicada = resolveGranularidadeAplicada(solicitada, diasPeriodo);
+  const startMs = new Date(`${dtIniStr}T00:00:00Z`).getTime();
+  const endMs = new Date(`${dtFimStr}T00:00:00Z`).getTime();
+  const spansMultipleYears = dtIniStr.slice(0, 4) !== dtFimStr.slice(0, 4);
+
+  if (granularidadeAplicada === 'diario') {
+    const buckets: TimeBucketDef[] = [];
+    const totalDays = Math.min(1461, Math.max(1, Math.round((endMs - startMs) / 86400000) + 1));
+    for (let i = 0; i < totalDays; i++) {
+      const d = new Date(startMs + i * 86400000).toISOString().slice(0, 10);
+      buckets.push({ key: d, label: formatDayShortLabel(d, spansMultipleYears) });
+    }
+    const validSet = new Set(buckets.map((b) => b.key));
+    return {
+      granularidadeAplicada,
+      buckets,
+      getBucketKey: (raw) => {
+        if (!raw) return null;
+        const d = String(raw).trim().slice(0, 10);
+        return validSet.has(d) ? d : null;
+      },
+    };
+  }
+
+  if (granularidadeAplicada === 'semanal') {
+    const buckets: TimeBucketDef[] = [];
+    const totalDays = Math.max(1, Math.round((endMs - startMs) / 86400000) + 1);
+    const numWeeks = Math.min(520, Math.ceil(totalDays / 7));
+    for (let w = 0; w < numWeeks; w++) {
+      const wStartMs = startMs + w * 7 * 86400000;
+      const wEndMs = Math.min(endMs, wStartMs + 6 * 86400000);
+      const wStartStr = new Date(wStartMs).toISOString().slice(0, 10);
+      const wEndStr = new Date(wEndMs).toISOString().slice(0, 10);
+      buckets.push({
+        key: wStartStr,
+        label: `${formatDayShortLabel(wStartStr, false)}–${formatDayShortLabel(wEndStr, false)}`,
+      });
+    }
+    return {
+      granularidadeAplicada,
+      buckets,
+      getBucketKey: (raw) => {
+        if (!raw) return null;
+        const d = String(raw).trim().slice(0, 10);
+        if (d < dtIniStr || d > dtFimStr) return null;
+        const dayMs = new Date(`${d}T00:00:00Z`).getTime();
+        if (Number.isNaN(dayMs)) return null;
+        const wIdx = Math.floor((dayMs - startMs) / (7 * 86400000));
+        return buckets[wIdx]?.key ?? null;
+      },
+    };
+  }
+
+  if (granularidadeAplicada === 'anual') {
+    const startYear = Number(dtIniStr.slice(0, 4));
+    const endYear = Number(dtFimStr.slice(0, 4));
+    const buckets: TimeBucketDef[] = [];
+    for (let y = startYear; y <= endYear; y++) {
+      const ys = String(y);
+      buckets.push({ key: ys, label: ys });
+    }
+    const validSet = new Set(buckets.map((b) => b.key));
+    return {
+      granularidadeAplicada,
+      buckets,
+      getBucketKey: (raw) => {
+        if (!raw) return null;
+        const d = String(raw).trim().slice(0, 10);
+        if (d < dtIniStr || d > dtFimStr) return null;
+        const y = d.slice(0, 4);
+        return validSet.has(y) ? y : null;
+      },
+    };
+  }
+
+  // 'mensal': exatamente os meses presentes entre dtIniStr e dtFimStr (sem padding mínimo de 6 e sem corte em 12)
   const startDt = new Date(`${dtIniStr}T00:00:00Z`);
   const endDt = new Date(`${dtFimStr}T00:00:00Z`);
   const diffMonths =
     (endDt.getUTCFullYear() - startDt.getUTCFullYear()) * 12 +
     (endDt.getUTCMonth() - startDt.getUTCMonth()) +
     1;
-  const monthsSpan = Math.min(Math.max(diffMonths, minMonths), maxMonths);
-  const list: Array<{ ano_mes: string; mes_label: string }> = [];
-  for (let i = monthsSpan - 1; i >= 0; i--) {
-    const d = new Date(Date.UTC(endDt.getUTCFullYear(), endDt.getUTCMonth() - i, 1));
+  const span = Math.max(1, diffMonths);
+  const buckets: TimeBucketDef[] = [];
+  for (let i = 0; i < span; i++) {
+    const d = new Date(Date.UTC(startDt.getUTCFullYear(), startDt.getUTCMonth() + i, 1));
     const yyyy = d.getUTCFullYear();
     const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
     const anoMes = `${yyyy}-${mm}`;
-    list.push({ ano_mes: anoMes, mes_label: formatMonthLabel(anoMes) });
+    buckets.push({ ano_mes: anoMes, key: anoMes, label: formatMonthLabel(anoMes) } as any);
   }
-  return list;
+  const validSet = new Set(buckets.map((b) => b.key));
+  return {
+    granularidadeAplicada: 'mensal',
+    buckets,
+    getBucketKey: (raw) => {
+      if (!raw) return null;
+      const d = String(raw).trim().slice(0, 10);
+      if (d < dtIniStr || d > dtFimStr) return null;
+      const ym = d.slice(0, 7);
+      return validSet.has(ym) ? ym : null;
+    },
+  };
 }
 
 function isReqMov(m: any): boolean {
@@ -196,10 +368,20 @@ function makeComparison(atual: number | null, anterior: number | null, hasPrevBa
   };
 }
 
-function getConceitoNota(nota: number | null | undefined): 'Ótimo' | 'Bom' | 'Ruim' {
-  const n = Number(nota || 0);
-  if (n >= 4.5) return 'Ótimo';
-  if (n >= 2.5) return 'Bom';
+function parseValidRating(raw: any): number | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 1 || n > 5) return null;
+  return n;
+}
+
+function getConceitoNota(nota: number | null | undefined): 'Ótimo' | 'Bom' | 'Ruim' | 'N/I' {
+  const valid = parseValidRating(nota);
+  if (valid === null) return 'N/I';
+  if (valid >= 4.5) return 'Ótimo';
+  if (valid >= 2.5) return 'Bom';
   return 'Ruim';
 }
 
@@ -264,7 +446,7 @@ function buildReqWhereClause(filters: {
     params.push(filters.centroCustoId);
   }
   if (filters.prioridade) {
-    parts.push('LOWER(COALESCE(r.prioridade, \'normal\')) = LOWER(?)');
+    parts.push("LOWER(COALESCE(r.prioridade, 'normal')) = LOWER(?)");
     params.push(filters.prioridade);
   }
   if (filters.statusRequisicao) {
@@ -351,8 +533,8 @@ function buildNfWhereClause(filters: {
   fornecedorId: number | null;
 }): { sql: string; params: any[] } {
   const parts: string[] = [
-    'datetime(nf.data_emissao) >= datetime(?)',
-    'datetime(nf.data_emissao) <= datetime(?)',
+    `datetime(${NF_REF_DATE_EXPR}) >= datetime(?)`,
+    `datetime(${NF_REF_DATE_EXPR}) <= datetime(?)`,
   ];
   const params: any[] = [filters.startTs, filters.endTs];
 
@@ -490,21 +672,8 @@ function computeRequisitionsSummary(
     dateColumn: 'data_solicitacao',
   });
 
-  // Subqueries de itens evitam multiplicação de linhas por JOIN
-  const itemSubFilterParts: string[] = ['ir.requisicao_id = r.id'];
-  const itemParams: any[] = [];
-  if (filters.grupoId) {
-    itemSubFilterParts.push('p.grupo_id = ?');
-    itemParams.push(filters.grupoId);
-  }
-  if (filters.subgrupoId) {
-    itemSubFilterParts.push('p.subgrupo_id = ?');
-    itemParams.push(filters.subgrupoId);
-  }
-  const itemJoin = filters.grupoId || filters.subgrupoId ? 'JOIN produtos p ON ir.produto_id = p.id' : '';
-  const itemWhere = itemSubFilterParts.join(' AND ');
-
-  const rows = db
+  // 1) Consulta única das requisições filtradas (zero subqueries correlacionadas)
+  const reqBaseRows = db
     .prepare(`
       SELECT r.id, r.numero_requisicao, r.centro_custo_id,
              COALESCE(cc.codigo, r.centro_custo_codigo, '') as cc_codigo,
@@ -512,35 +681,264 @@ function computeRequisitionsSummary(
              COALESCE(cc.departamento, '') as cc_departamento,
              r.data_solicitacao, r.data_atendimento,
              LOWER(COALESCE(r.status, 'aguardando_atendimento')) as status,
-             LOWER(COALESCE(r.prioridade, 'normal')) as prioridade,
-             (SELECT COUNT(*) FROM itens_requisicao ir ${itemJoin} WHERE ${itemWhere}) as qtd_linhas_itens,
-             (SELECT COUNT(*) FROM itens_requisicao ir ${itemJoin} WHERE ${itemWhere} AND ir.quantidade_atendida > 0) as qtd_linhas_atendidas,
-             (SELECT COALESCE(SUM(ir.quantidade_solicitada), 0) FROM itens_requisicao ir ${itemJoin} WHERE ${itemWhere}) as soma_solicitada,
-             (SELECT COALESCE(SUM(ir.quantidade_atendida), 0) FROM itens_requisicao ir ${itemJoin} WHERE ${itemWhere}) as soma_atendida,
-             (SELECT COUNT(*) FROM itens_requisicao ir WHERE ir.requisicao_id = r.id AND ir.quantidade_atendida + 0.0001 < ir.quantidade_solicitada) as itens_incompletos_req,
-             (SELECT COUNT(*) FROM itens_requisicao ir WHERE ir.requisicao_id = r.id) as total_itens_req,
-             (SELECT COALESCE(SUM(ir.quantidade_atendida * COALESCE(p2.valor_unitario, p2.custo_unitario, 0)), 0)
-              FROM itens_requisicao ir JOIN produtos p2 ON ir.produto_id = p2.id
-              WHERE ir.requisicao_id = r.id
-                ${filters.grupoId ? 'AND p2.grupo_id = ?' : ''}
-                ${filters.subgrupoId ? 'AND p2.subgrupo_id = ?' : ''}
-             ) as valor_atendido
+             LOWER(COALESCE(r.prioridade, 'normal')) as prioridade
       FROM requisicoes r
       LEFT JOIN centros_custo cc ON r.centro_custo_id = cc.id
       WHERE ${reqW.sql}
       ORDER BY datetime(r.data_solicitacao) DESC, r.id DESC
     `)
+    .all(...reqW.params) as any[];
+
+  if (reqBaseRows.length === 0) return [];
+
+  // 2) Agregação em lote dos itens de requisição (1 único GROUP BY sem N+1)
+  const itemCondParts: string[] = ['1=1'];
+  const itemDimParams: any[] = [];
+  if (filters.grupoId) {
+    itemCondParts.push('p.grupo_id = ?');
+    itemDimParams.push(filters.grupoId);
+  }
+  if (filters.subgrupoId) {
+    itemCondParts.push('p.subgrupo_id = ?');
+    itemDimParams.push(filters.subgrupoId);
+  }
+  const itemDimCond = itemCondParts.join(' AND ');
+
+  const itemAggRows = db
+    .prepare(`
+      SELECT ir.requisicao_id,
+             COUNT(*) as total_itens_req,
+             SUM(CASE WHEN ir.quantidade_atendida + 0.0001 < ir.quantidade_solicitada THEN 1 ELSE 0 END) as itens_incompletos_req,
+             MAX(CASE
+               WHEN ir.analisado_por_id IS NOT NULL
+                 OR ir.data_analise IS NOT NULL
+                 OR LOWER(COALESCE(ir.status_item, 'pendente')) != 'pendente'
+                 OR ir.quantidade_atendida > 0
+               THEN 1 ELSE 0 END) as has_item_analise,
+             SUM(CASE WHEN ${itemDimCond} THEN 1 ELSE 0 END) as qtd_linhas_itens,
+             SUM(CASE WHEN ${itemDimCond} AND ir.quantidade_atendida > 0 THEN 1 ELSE 0 END) as qtd_linhas_atendidas,
+             COALESCE(SUM(CASE WHEN ${itemDimCond} THEN ir.quantidade_solicitada ELSE 0 END), 0) as soma_solicitada,
+             COALESCE(SUM(CASE WHEN ${itemDimCond} THEN ir.quantidade_atendida ELSE 0 END), 0) as soma_atendida,
+             COALESCE(SUM(CASE WHEN ${itemDimCond} THEN ir.quantidade_atendida * COALESCE(p.valor_unitario, p.custo_unitario, 0) ELSE 0 END), 0) as valor_atendido
+      FROM itens_requisicao ir
+      JOIN requisicoes r ON ir.requisicao_id = r.id
+      JOIN produtos p ON ir.produto_id = p.id
+      WHERE ${reqW.sql}
+      GROUP BY ir.requisicao_id
+    `)
     .all(
-      ...itemParams,
-      ...itemParams,
-      ...itemParams,
-      ...itemParams,
-      ...(filters.grupoId ? [filters.grupoId] : []),
-      ...(filters.subgrupoId ? [filters.subgrupoId] : []),
+      ...itemDimParams,
+      ...itemDimParams,
+      ...itemDimParams,
+      ...itemDimParams,
+      ...itemDimParams,
       ...reqW.params
     ) as any[];
 
-  return rows;
+  const itemAggMap = new Map<number, any>();
+  for (const row of itemAggRows) {
+    itemAggMap.set(Number(row.requisicao_id), row);
+  }
+
+  // 3) Agregação em lote do histórico real de etapas (rascunho / separação / entrega física comprovada)
+  const histAggRows = db
+    .prepare(`
+      SELECT hr.requisicao_id,
+             MAX(CASE WHEN hr.acao = 'entrega_material' THEN 1 ELSE 0 END) as has_entrega_material,
+             MAX(CASE WHEN hr.acao = 'salvar_rascunho' THEN 1 ELSE 0 END) as has_rascunho,
+             MIN(CASE WHEN hr.acao IN ('separacao_estoque', 'aprovacao_parcial') THEN hr.data_registro ELSE NULL END) as dt_separacao,
+             MAX(CASE WHEN hr.acao = 'entrega_material' THEN hr.data_registro ELSE NULL END) as dt_entrega_comprovada
+      FROM historico_requisicoes hr
+      JOIN requisicoes r ON hr.requisicao_id = r.id
+      WHERE ${reqW.sql}
+      GROUP BY hr.requisicao_id
+    `)
+    .all(...reqW.params) as any[];
+
+  const histAggMap = new Map<number, any>();
+  for (const row of histAggRows) {
+    histAggMap.set(Number(row.requisicao_id), row);
+  }
+
+  return reqBaseRows.map((r) => {
+    const rid = Number(r.id);
+    const it = itemAggMap.get(rid);
+    const hr = histAggMap.get(rid);
+    return {
+      ...r,
+      qtd_linhas_itens: Number(it?.qtd_linhas_itens || 0),
+      qtd_linhas_atendidas: Number(it?.qtd_linhas_atendidas || 0),
+      soma_solicitada: Number(it?.soma_solicitada || 0),
+      soma_atendida: Number(it?.soma_atendida || 0),
+      itens_incompletos_req: Number(it?.itens_incompletos_req || 0),
+      total_itens_req: Number(it?.total_itens_req || 0),
+      valor_atendido: Number(it?.valor_atendido || 0),
+      has_item_analise: Number(it?.has_item_analise || 0) === 1,
+      has_entrega_material: Number(hr?.has_entrega_material || 0) === 1,
+      has_rascunho: Number(hr?.has_rascunho || 0) === 1,
+      dt_separacao: hr?.dt_separacao || null,
+      dt_entrega_comprovada: hr?.dt_entrega_comprovada || null,
+    };
+  });
+}
+
+function computeDivergenciasMovimentacao(
+  db: DatabaseSync,
+  filters: {
+    startTs: string;
+    endTs: string;
+    grupoId: number | null;
+    subgrupoId: number | null;
+    centroCustoId: number | null;
+    fornecedorId: number | null;
+    statusRequisicao?: string | null;
+    prioridade?: string | null;
+  }
+) {
+  const reqW = buildReqWhereClause({
+    ...filters,
+    dateColumn: 'COALESCE(r.data_atendimento, r.data_solicitacao)',
+  });
+
+  const extraConds: string[] = [
+    "LOWER(r.status) IN ('atendida', 'aprovada_atendida', 'parcial', 'em_separacao')",
+    'ir.quantidade_atendida > 0',
+  ];
+  const extraParams: any[] = [];
+  if (filters.grupoId) {
+    extraConds.push('p.grupo_id = ?');
+    extraParams.push(filters.grupoId);
+  }
+  if (filters.subgrupoId) {
+    extraConds.push('p.subgrupo_id = ?');
+    extraParams.push(filters.subgrupoId);
+  }
+  if (filters.fornecedorId) {
+    extraConds.push(`(
+      EXISTS (SELECT 1 FROM produto_fornecedores pf WHERE pf.produto_id = p.id AND pf.fornecedor_id = ?)
+      OR EXISTS (SELECT 1 FROM lotes_estoque le WHERE le.id = ir.lote_id AND le.fornecedor_id = ?)
+    )`);
+    extraParams.push(filters.fornecedorId, filters.fornecedorId);
+  }
+
+  // Agrupamos por (requisicao_id, produto_id) para suportar múltiplas linhas do mesmo produto sem falso positivo
+  const rows = db
+    .prepare(`
+      SELECT r.id as requisicao_id,
+             r.numero_requisicao,
+             LOWER(r.status) as status,
+             COALESCE(r.data_atendimento, r.data_solicitacao) as data_referencia,
+             COALESCE(cc.nome, r.centro_custo_nome, 'Sem Setor') as centro_custo_nome,
+             ir.produto_id,
+             p.codigo as produto_codigo,
+             p.nome as produto_nome,
+             COALESCE(p.valor_unitario, p.custo_unitario, 0) as valor_unitario,
+             ROUND(SUM(ir.quantidade_atendida), 4) as quantidade_requisicao
+      FROM itens_requisicao ir
+      JOIN requisicoes r ON ir.requisicao_id = r.id
+      JOIN produtos p ON ir.produto_id = p.id
+      LEFT JOIN centros_custo cc ON r.centro_custo_id = cc.id
+      WHERE ${reqW.sql} AND ${extraConds.join(' AND ')}
+      GROUP BY r.id, ir.produto_id
+      ORDER BY datetime(COALESCE(r.data_atendimento, r.data_solicitacao)) DESC, r.id DESC
+    `)
+    .all(...reqW.params, ...extraParams) as any[];
+
+  if (rows.length === 0) {
+    return {
+      totalItensDivergentes: 0,
+      totalRequisicoesDivergentes: 0,
+      qtdSemMovimentacao: 0,
+      qtdDiferencaParcial: 0,
+      quantidadeImpactoEstimado: 0,
+      valorImpactoEstimado: 0,
+      itens: [] as DashboardBIData['divergencias_movimentacao']['itens_preview'],
+    };
+  }
+
+  // Consulta única de movimentações de requisição (saídas líquidas de estorno_saida)
+  // Indexamos tanto por (requisicao_id, produto_id) quanto por (UPPER(documento_referencia), produto_id) evitando subqueries correlacionadas O(N^2)
+  const reqKardexRows = db
+    .prepare(`
+      SELECT m.requisicao_id,
+             UPPER(TRIM(COALESCE(m.documento_referencia, ''))) as doc_upper,
+             m.produto_id,
+             SUM(CASE WHEN m.tipo = 'saida' THEN m.quantidade WHEN m.tipo = 'estorno_saida' THEN -m.quantidade ELSE 0 END) as net_qty
+      FROM movimentacoes m
+      WHERE m.tipo IN ('saida', 'estorno_saida')
+        AND (m.requisicao_id IS NOT NULL OR UPPER(TRIM(COALESCE(m.documento_referencia, ''))) LIKE 'REQ%')
+      GROUP BY m.requisicao_id, UPPER(TRIM(COALESCE(m.documento_referencia, ''))), m.produto_id
+    `)
+    .all() as any[];
+
+  const byReqIdProd = new Map<string, number>();
+  const byDocProd = new Map<string, number>();
+  for (const km of reqKardexRows) {
+    const net = round4(Number(km.net_qty || 0));
+    if (km.requisicao_id != null) {
+      const k1 = `${Number(km.requisicao_id)}::${Number(km.produto_id)}`;
+      byReqIdProd.set(k1, round4((byReqIdProd.get(k1) || 0) + net));
+    } else if (km.doc_upper) {
+      const k2 = `${km.doc_upper}::${Number(km.produto_id)}`;
+      byDocProd.set(k2, round4((byDocProd.get(k2) || 0) + net));
+    }
+  }
+
+  const reqDivSet = new Set<number>();
+  let qtdSemMovimentacao = 0;
+  let qtdDiferencaParcial = 0;
+  let quantidadeImpactoEstimado = 0;
+  let valorImpactoEstimado = 0;
+  const itens: DashboardBIData['divergencias_movimentacao']['itens_preview'] = [];
+
+  for (const row of rows) {
+    const rid = Number(row.requisicao_id);
+    const pid = Number(row.produto_id);
+    const reqQty = round4(Number(row.quantidade_requisicao || 0));
+    const docKey = `${String(row.numero_requisicao || '').trim().toUpperCase()}::${pid}`;
+    const idKey = `${rid}::${pid}`;
+    const kardexQty = round4((byReqIdProd.get(idKey) ?? 0) + (byDocProd.get(docKey) ?? 0));
+
+    const diff = round4(reqQty - kardexQty);
+    if (Math.abs(diff) <= 0.0001) continue;
+
+    const tipoDiv: 'sem_movimentacao_kardex' | 'divergencia_quantidade' =
+      kardexQty <= 0.0001 ? 'sem_movimentacao_kardex' : 'divergencia_quantidade';
+
+    if (tipoDiv === 'sem_movimentacao_kardex') qtdSemMovimentacao++;
+    else qtdDiferencaParcial++;
+
+    const valEst = round2(Math.abs(diff) * Number(row.valor_unitario || 0));
+    reqDivSet.add(rid);
+    quantidadeImpactoEstimado = round4(quantidadeImpactoEstimado + Math.abs(diff));
+    valorImpactoEstimado = round2(valorImpactoEstimado + valEst);
+
+    itens.push({
+      requisicao_id: rid,
+      numero_requisicao: row.numero_requisicao,
+      status: row.status,
+      data_referencia: row.data_referencia,
+      centro_custo_nome: row.centro_custo_nome,
+      produto_id: pid,
+      produto_codigo: row.produto_codigo,
+      produto_nome: row.produto_nome,
+      quantidade_requisicao: reqQty,
+      quantidade_kardex_liquida: Math.max(0, kardexQty),
+      diferenca_estimada: diff,
+      valor_estimado: valEst,
+      tipo_divergencia: tipoDiv,
+    });
+  }
+
+  return {
+    totalItensDivergentes: itens.length,
+    totalRequisicoesDivergentes: reqDivSet.size,
+    qtdSemMovimentacao,
+    qtdDiferencaParcial,
+    quantidadeImpactoEstimado,
+    valorImpactoEstimado,
+    itens,
+  };
 }
 
 export function computeDashboardBI(
@@ -556,8 +954,12 @@ export function computeDashboardBI(
 
   const { dtIniStr, dtFimStr, prevIniStr, prevFimStr, diasPeriodo } = parseDateWindow(
     params.data_inicio,
-    params.data_fim
+    params.data_fim,
+    options.referenceDateIso
   );
+  const granularidadeSolicitada = normalizeGranularidadeSolicitada(params.granularidade);
+  const timePlan = buildTimeBuckets(dtIniStr, dtFimStr, granularidadeSolicitada, diasPeriodo);
+
   const startTs = `${dtIniStr} 00:00:00`;
   const endTs = `${dtFimStr} 23:59:59`;
   const prevStartTs = `${prevIniStr} 00:00:00`;
@@ -576,7 +978,7 @@ export function computeDashboardBI(
   const pageSize = Math.min(100, Math.max(5, parseOptInt(params.page_size) || 25));
 
   // =========================================================================
-  // 1. POSIÇÃO ATUAL DO CATÁLOGO E CRITICIDADE DE ESTOQUE
+  // 1. POSIÇÃO ATUAL DO CATÁLOGO E CRITICIDADE DE ABASTECIMENTO
   // =========================================================================
   const prodWhere: string[] = ['p.ativo = 1', 'COALESCE(p.excluido, 0) = 0'];
   const prodParams: any[] = [];
@@ -687,11 +1089,11 @@ export function computeDashboardBI(
     return ratioA - ratioB || b.deficit - a.deficit || a.nome.localeCompare(b.nome);
   });
 
-  const indiceCriticidadePct =
+  const indiceCriticidadeAbastecimentoPct =
     produtosAtivos.length > 0 ? round2((produtosSituacaoCritica / produtosAtivos.length) * 100) : null;
 
   // =========================================================================
-  // 2. VALIDADE E LOTES FEFO (POSIÇÃO ATUAL DE LOTES COM SALDO > 0)
+  // 2. VALIDADE E CRITICIDADE DE VALIDADE (SEPARAÇÃO DOS DOIS ÍNDICES)
   // =========================================================================
   const lotesWhere: string[] = ['le.quantidade_atual > 0', 'p.ativo = 1', 'COALESCE(p.excluido, 0) = 0'];
   const lotesParams: any[] = [];
@@ -746,15 +1148,34 @@ export function computeDashboardBI(
   const projMesMap = new Map<string, { qtd_lotes: number; quantidade_unidades: number; valor_em_risco: number }>();
   const lotesRiscoValidadeRaw: DashboardBIData['lotes_risco_validade'] = [];
 
+  // Contadores estritos do Índice de Criticidade de Validade (exclui placeholder SEM LOTE e lotes sem data válida)
+  let totalLotesValidadeMonitorados = 0;
+  let lotesVencidosMonitorados = 0;
+  let lotesVencer30dMonitorados = 0;
+  let lotesExcluidosSemValidadeOuPlaceholder = 0;
+
   for (const l of todosLotesSaldo) {
-    const info = classifyLoteValidadeBI(l.data_validade, options.referenceDateIso);
-    if (faixaVencimento && info.status_validade !== faixaVencimento) {
+    const rawInfo = classifyLoteValidadeBI(l.data_validade, options.referenceDateIso);
+    const placeholder = isPlaceholderLote(l);
+    const effectiveStatus: FaixaKey = placeholder ? 'sem_validade' : rawInfo.status_validade;
+    const effectiveDias = placeholder ? null : rawInfo.dias_para_vencer;
+
+    // O índice de criticidade de validade sempre avalia os lotes monitorados reais da área/grupo/fornecedor
+    if (placeholder || effectiveStatus === 'sem_validade') {
+      lotesExcluidosSemValidadeOuPlaceholder += 1;
+    } else {
+      totalLotesValidadeMonitorados += 1;
+      if (effectiveStatus === 'vencido') lotesVencidosMonitorados += 1;
+      else if (effectiveStatus === 'critico_30d') lotesVencer30dMonitorados += 1;
+    }
+
+    if (faixaVencimento && effectiveStatus !== faixaVencimento) {
       continue;
     }
 
     const q = round4(Number(l.quantidade_atual || 0));
     const vRisco = round2(q * Number(l.valor_unitario || 0));
-    const bucket = faixaMap.get(info.status_validade)!;
+    const bucket = faixaMap.get(effectiveStatus)!;
 
     bucket.qtd_lotes += 1;
     bucket.produtosSet.add(Number(l.produto_id));
@@ -762,9 +1183,9 @@ export function computeDashboardBI(
     bucket.valor_financeiro = round2(bucket.valor_financeiro + vRisco);
 
     if (
-      info.status_validade === 'vencido' ||
-      info.status_validade === 'critico_30d' ||
-      info.status_validade === 'alerta_60d'
+      effectiveStatus === 'vencido' ||
+      effectiveStatus === 'critico_30d' ||
+      effectiveStatus === 'alerta_60d'
     ) {
       const gKey = `${l.grupo_id || 0}__${l.grupo_nome || 'Sem Grupo'}`;
       const gPrev = grupoAgg.get(gKey);
@@ -774,7 +1195,7 @@ export function computeDashboardBI(
       }
     }
 
-    if (info.status_validade !== 'sem_validade' && l.data_validade) {
+    if (effectiveStatus !== 'sem_validade' && l.data_validade) {
       const anoMes = String(l.data_validade).slice(0, 7);
       if (/^\d{4}-\d{2}$/.test(anoMes)) {
         const pm = projMesMap.get(anoMes) || { qtd_lotes: 0, quantidade_unidades: 0, valor_em_risco: 0 };
@@ -785,7 +1206,7 @@ export function computeDashboardBI(
       }
     }
 
-    if (info.status_validade !== 'regular' && info.status_validade !== 'sem_validade') {
+    if (effectiveStatus !== 'regular' && effectiveStatus !== 'sem_validade') {
       lotesRiscoValidadeRaw.push({
         id: Number(l.id),
         produto_id: Number(l.produto_id),
@@ -794,13 +1215,19 @@ export function computeDashboardBI(
         unidade_medida: l.unidade_medida,
         numero_lote: l.numero_lote,
         data_validade: l.data_validade,
-        dias_para_vencer: info.dias_para_vencer ?? 0,
-        status_validade: info.status_validade,
+        dias_para_vencer: effectiveDias ?? 0,
+        status_validade: effectiveStatus,
         quantidade_atual: q,
         valor_em_risco: vRisco,
       });
     }
   }
+
+  const lotesCriticosValidadeNum = lotesVencidosMonitorados + lotesVencer30dMonitorados;
+  const indiceCriticidadeValidadePct =
+    totalLotesValidadeMonitorados > 0
+      ? round2((lotesCriticosValidadeNum / totalLotesValidadeMonitorados) * 100)
+      : null;
 
   const fVenc = faixaMap.get('vencido')!;
   const f30 = faixaMap.get('critico_30d')!;
@@ -850,9 +1277,8 @@ export function computeDashboardBI(
     };
   });
 
-  const projecaoMensalVencimentos = Array.from(projMesMap.entries())
+  const projecaoMensalVencimentosAll = Array.from(projMesMap.entries())
     .sort(([a], [b]) => a.localeCompare(b))
-    .slice(0, isExport ? 60 : 12)
     .map(([anoMes, v]) => ({
       ano_mes: anoMes,
       mes_label: formatMonthLabel(anoMes),
@@ -860,9 +1286,10 @@ export function computeDashboardBI(
       quantidade_unidades: v.quantidade_unidades,
       valor_em_risco: v.valor_em_risco,
     }));
+  const projecaoMensalVencimentos = isExport ? projecaoMensalVencimentosAll : projecaoMensalVencimentosAll.slice(0, 12);
 
   // =========================================================================
-  // 3. MOVIMENTAÇÕES NO PERÍODO (ATUAL E ANTERIOR) + CURVA ABC + EVOLUÇÃO
+  // 3. MOVIMENTAÇÕES NO PERÍODO (KARDEX PURO) + DIVERGÊNCIAS SEPARADAS
   // =========================================================================
   const flowCurrent = computePeriodFlowSummary(db, {
     startTs,
@@ -900,12 +1327,50 @@ export function computeDashboardBI(
     }
   >();
 
+  // Buckets exatos para evolução de movimentações (somente dentro de [dtIniStr, dtFimStr])
+  const monthMovMap = new Map<
+    string,
+    {
+      entradas_qtd: number;
+      entradas_valor: number;
+      saidas_req_qtd: number;
+      saidas_manuais_qtd: number;
+      saidas_valor: number;
+      devolucoes_qtd: number;
+      devolucoes_valor: number;
+    }
+  >();
+  for (const bk of timePlan.buckets) {
+    monthMovMap.set(bk.key, {
+      entradas_qtd: 0,
+      entradas_valor: 0,
+      saidas_req_qtd: 0,
+      saidas_manuais_qtd: 0,
+      saidas_valor: 0,
+      devolucoes_qtd: 0,
+      devolucoes_valor: 0,
+    });
+  }
+
   for (const m of flowCurrent.movRows) {
     const q = round4(Number(m.quantidade || 0));
     const vUnit = Number(m.valor_unitario ?? m.prod_valor_unitario ?? 0);
     const val = round2(q * vUnit);
 
-    if (m.tipo === 'saida') {
+    const bKey = timePlan.getBucketKey(m.data_movimentacao);
+    const mBucket = bKey ? monthMovMap.get(bKey) : undefined;
+
+    if (m.tipo === 'entrada' && !isDevSetor(m)) {
+      if (mBucket) {
+        mBucket.entradas_qtd = round4(mBucket.entradas_qtd + q);
+        mBucket.entradas_valor = round2(mBucket.entradas_valor + val);
+      }
+    } else if (m.tipo === 'estorno_entrada') {
+      if (mBucket) {
+        mBucket.entradas_qtd = Math.max(0, round4(mBucket.entradas_qtd - q));
+        mBucket.entradas_valor = Math.max(0, round2(mBucket.entradas_valor - val));
+      }
+    } else if (m.tipo === 'saida') {
       const origem = classifySaidaOrigem(m);
       const oPrev = origemAgg.get(origem) || { origem, quantidade: 0, valor: 0 };
       oPrev.quantidade = round4(oPrev.quantidade + q);
@@ -943,6 +1408,12 @@ export function computeDashboardBI(
       pPrev.quantidade = round4(pPrev.quantidade + q);
       pPrev.valor = round2(pPrev.valor + val);
       prodConsumoAgg.set(pid, pPrev);
+
+      if (mBucket) {
+        if (isReqMov(m)) mBucket.saidas_req_qtd = round4(mBucket.saidas_req_qtd + q);
+        else mBucket.saidas_manuais_qtd = round4(mBucket.saidas_manuais_qtd + q);
+        mBucket.saidas_valor = round2(mBucket.saidas_valor + val);
+      }
     } else if (m.tipo === 'estorno_saida' || isDevSetor(m)) {
       if (m.centro_custo_id && ccAgg.has(Number(m.centro_custo_id))) {
         const cPrev = ccAgg.get(Number(m.centro_custo_id))!;
@@ -955,113 +1426,29 @@ export function computeDashboardBI(
         pPrev.quantidade = Math.max(0, round4(pPrev.quantidade - q));
         pPrev.valor = Math.max(0, round2(pPrev.valor - val));
       }
+      if (mBucket) {
+        mBucket.devolucoes_qtd = round4(mBucket.devolucoes_qtd + q);
+        mBucket.devolucoes_valor = round2(mBucket.devolucoes_valor + val);
+      }
     }
   }
 
-  // Fallback de requisições entregues/em separação sem movimentação correspondente
-  let reqFbSql = `
-    SELECT r.id as req_id, r.numero_requisicao, r.centro_custo_id,
-           ir.produto_id, ir.quantidade_atendida,
-           p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida,
-           COALESCE(p.valor_unitario, p.custo_unitario, 0) as prod_valor_unitario,
-           p.quantidade_atual as prod_saldo_atual,
-           COALESCE(gp.nome, 'Sem Grupo') as grupo_nome,
-           cc.codigo as cc_codigo, cc.nome as cc_nome, cc.departamento as cc_departamento
-    FROM itens_requisicao ir
-    JOIN requisicoes r ON ir.requisicao_id = r.id
-    JOIN produtos p ON ir.produto_id = p.id
-    LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
-    LEFT JOIN centros_custo cc ON r.centro_custo_id = cc.id
-    WHERE r.status IN ('atendida', 'aprovada_atendida', 'em_separacao')
-      AND ir.quantidade_atendida > 0
-      AND datetime(COALESCE(r.data_atendimento, r.data_solicitacao)) >= datetime(?)
-      AND datetime(COALESCE(r.data_atendimento, r.data_solicitacao)) <= datetime(?)
-      AND NOT EXISTS (
-        SELECT 1 FROM movimentacoes m
-        WHERE m.produto_id = ir.produto_id
-          AND m.tipo = 'saida'
-          AND (
-            m.requisicao_id = r.id
-            OR (
-              r.numero_requisicao IS NOT NULL
-              AND TRIM(r.numero_requisicao) != ''
-              AND UPPER(TRIM(COALESCE(m.documento_referencia, ''))) = UPPER(TRIM(r.numero_requisicao))
-            )
-          )
-      )
-  `;
-  const reqFbParams: any[] = [startTs, endTs];
-  if (grupoId) {
-    reqFbSql += ' AND p.grupo_id = ?';
-    reqFbParams.push(grupoId);
-  }
-  if (subgrupoId) {
-    reqFbSql += ' AND p.subgrupo_id = ?';
-    reqFbParams.push(subgrupoId);
-  }
-  if (centroCustoId) {
-    reqFbSql += ' AND r.centro_custo_id = ?';
-    reqFbParams.push(centroCustoId);
-  }
-  if (fornecedorId) {
-    reqFbSql += ` AND (EXISTS (SELECT 1 FROM lotes_estoque le WHERE le.id = ir.lote_id AND le.fornecedor_id = ?) OR EXISTS (SELECT 1 FROM produto_fornecedores pf WHERE pf.produto_id = p.id AND pf.fornecedor_id = ?))`;
-    reqFbParams.push(fornecedorId, fornecedorId);
-  }
-  const reqFbRows = db.prepare(reqFbSql).all(...reqFbParams) as any[];
+  // Separação rigorosa: Kardex nunca recebe somas de fallback de requisições.
+  // Divergências entre itens atendidos em requisição e movimentações reais vão para `divergencias_movimentacao`.
+  const divergencias = computeDivergenciasMovimentacao(db, {
+    startTs,
+    endTs,
+    grupoId,
+    subgrupoId,
+    centroCustoId,
+    fornecedorId,
+    statusRequisicao,
+    prioridade,
+  });
 
-  let qtdSaidasReqExtra = 0;
-  let valorSaidasReqExtra = 0;
-  for (const rf of reqFbRows) {
-    const q = round4(Number(rf.quantidade_atendida || 0));
-    const val = round2(q * Number(rf.prod_valor_unitario || 0));
-    qtdSaidasReqExtra = round4(qtdSaidasReqExtra + q);
-    valorSaidasReqExtra = round2(valorSaidasReqExtra + val);
-
-    const oPrev = origemAgg.get('Atendimento de Requisição') || {
-      origem: 'Atendimento de Requisição',
-      quantidade: 0,
-      valor: 0,
-    };
-    oPrev.quantidade = round4(oPrev.quantidade + q);
-    oPrev.valor = round2(oPrev.valor + val);
-    origemAgg.set('Atendimento de Requisição', oPrev);
-
-    if (rf.centro_custo_id && rf.cc_nome) {
-      const cid = Number(rf.centro_custo_id);
-      const cPrev = ccAgg.get(cid) || {
-        id: cid,
-        codigo: rf.cc_codigo || '',
-        nome: rf.cc_nome,
-        departamento: rf.cc_departamento || '',
-        quantidade: 0,
-        valor: 0,
-        movimentacoes: 0,
-      };
-      cPrev.quantidade = round4(cPrev.quantidade + q);
-      cPrev.valor = round2(cPrev.valor + val);
-      cPrev.movimentacoes += 1;
-      ccAgg.set(cid, cPrev);
-    }
-
-    const pid = Number(rf.produto_id);
-    const pPrev = prodConsumoAgg.get(pid) || {
-      produto_id: pid,
-      codigo: rf.produto_codigo,
-      nome: rf.produto_nome,
-      unidade_medida: rf.unidade_medida,
-      grupo_nome: rf.grupo_nome || 'Sem Grupo',
-      quantidade: 0,
-      valor: 0,
-      saldo_atual: round4(Number(rf.prod_saldo_atual || 0)),
-    };
-    pPrev.quantidade = round4(pPrev.quantidade + q);
-    pPrev.valor = round2(pPrev.valor + val);
-    prodConsumoAgg.set(pid, pPrev);
-  }
-
-  const qtdSaidasReq = round4(flowCurrent.qtdSaidasReq + qtdSaidasReqExtra);
-  const qtdSaidasPeriodo = Math.max(0, round4(flowCurrent.qtdSaidasLiquidas + qtdSaidasReqExtra));
-  const valorSaidasPeriodo = Math.max(0, round2(flowCurrent.valorSaidasLiquidas + valorSaidasReqExtra));
+  const qtdSaidasReq = flowCurrent.qtdSaidasReq;
+  const qtdSaidasPeriodo = flowCurrent.qtdSaidasLiquidas;
+  const valorSaidasPeriodo = flowCurrent.valorSaidasLiquidas;
 
   const totalConsumoValorCC = Array.from(ccAgg.values()).reduce((s, c) => s + c.valor, 0);
   const totalConsumoQtdCC = Array.from(ccAgg.values()).reduce((s, c) => s + c.quantidade, 0);
@@ -1093,7 +1480,7 @@ export function computeDashboardBI(
     }))
     .sort((a, b) => b.valor - a.valor || b.quantidade - a.quantidade);
 
-  // Curva ABC
+  // Curva ABC (exclusivamente a partir do Kardex real)
   const consumoList = Array.from(prodConsumoAgg.values()).filter((p) => p.quantidade > 0 || p.valor > 0);
   const totalAbcValor = consumoList.reduce((s, p) => s + p.valor, 0);
   const abcCriterio: 'valor' | 'quantidade' = totalAbcValor > 0 ? 'valor' : 'quantidade';
@@ -1139,82 +1526,13 @@ export function computeDashboardBI(
     };
   });
 
-  // Evolução mensal de movimentações
-  const monthsList = buildMonthsList(dtIniStr, dtFimStr, 6, 12);
-  const firstMonthStart = `${monthsList[0].ano_mes}-01 00:00:00`;
-  const movSeriesW = buildMovWhereClause({
-    startTs: firstMonthStart,
-    endTs,
-    grupoId,
-    subgrupoId,
-    centroCustoId,
-    fornecedorId,
-  });
-  const movSeriesRows = db
-    .prepare(`
-      SELECT m.tipo, m.motivo_diverso, m.quantidade, m.valor_unitario,
-             m.requisicao_id, m.documento_referencia, m.data_movimentacao,
-             COALESCE(p.valor_unitario, p.custo_unitario, 0) as prod_valor_unitario
-      FROM movimentacoes m
-      JOIN produtos p ON m.produto_id = p.id
-      WHERE ${movSeriesW.sql}
-    `)
-    .all(...movSeriesW.params) as any[];
-
-  const monthMovMap = new Map<
-    string,
-    {
-      entradas_qtd: number;
-      entradas_valor: number;
-      saidas_req_qtd: number;
-      saidas_manuais_qtd: number;
-      saidas_valor: number;
-      devolucoes_qtd: number;
-      devolucoes_valor: number;
-    }
-  >();
-  for (const ml of monthsList) {
-    monthMovMap.set(ml.ano_mes, {
-      entradas_qtd: 0,
-      entradas_valor: 0,
-      saidas_req_qtd: 0,
-      saidas_manuais_qtd: 0,
-      saidas_valor: 0,
-      devolucoes_qtd: 0,
-      devolucoes_valor: 0,
-    });
-  }
-
-  for (const m of movSeriesRows) {
-    const ym = String(m.data_movimentacao || '').slice(0, 7);
-    const bucket = monthMovMap.get(ym);
-    if (!bucket) continue;
-    const q = round4(Number(m.quantidade || 0));
-    const val = round2(q * Number(m.valor_unitario ?? m.prod_valor_unitario ?? 0));
-
-    if (m.tipo === 'entrada' && !isDevSetor(m)) {
-      bucket.entradas_qtd = round4(bucket.entradas_qtd + q);
-      bucket.entradas_valor = round2(bucket.entradas_valor + val);
-    } else if (m.tipo === 'estorno_entrada') {
-      bucket.entradas_qtd = Math.max(0, round4(bucket.entradas_qtd - q));
-      bucket.entradas_valor = Math.max(0, round2(bucket.entradas_valor - val));
-    } else if (m.tipo === 'saida') {
-      if (isReqMov(m)) bucket.saidas_req_qtd = round4(bucket.saidas_req_qtd + q);
-      else bucket.saidas_manuais_qtd = round4(bucket.saidas_manuais_qtd + q);
-      bucket.saidas_valor = round2(bucket.saidas_valor + val);
-    } else if (m.tipo === 'estorno_saida' || isDevSetor(m)) {
-      bucket.devolucoes_qtd = round4(bucket.devolucoes_qtd + q);
-      bucket.devolucoes_valor = round2(bucket.devolucoes_valor + val);
-    }
-  }
-
-  const evolucaoMensal = monthsList.map((ml) => {
-    const b = monthMovMap.get(ml.ano_mes)!;
+  const evolucaoMensal = timePlan.buckets.map((bk) => {
+    const b = monthMovMap.get(bk.key)!;
     const saidasQtd = Math.max(0, round4(b.saidas_req_qtd + b.saidas_manuais_qtd - b.devolucoes_qtd));
     const saidasValor = Math.max(0, round2(b.saidas_valor - b.devolucoes_valor));
     return {
-      ano_mes: ml.ano_mes,
-      mes_label: ml.mes_label,
+      ano_mes: bk.key,
+      mes_label: bk.label,
       entradas_qtd: b.entradas_qtd,
       entradas_valor: b.entradas_valor,
       saidas_qtd: saidasQtd,
@@ -1226,7 +1544,7 @@ export function computeDashboardBI(
   });
 
   // =========================================================================
-  // 4. OPERAÇÃO E REQUISIÇÕES (EM SEPARAÇÃO NUNCA CONTA COMO ENTREGUE!)
+  // 4. OPERAÇÃO E REQUISIÇÕES (EM SEPARAÇÃO / RASCUNHO NUNCA É ENTREGUE!)
   // =========================================================================
   const reqRows = computeRequisitionsSummary(db, {
     startTs,
@@ -1252,8 +1570,11 @@ export function computeDashboardBI(
 
   const summarizeReqs = (list: any[]) => {
     let concluidas = 0;
+    let entreguesComprovadas = 0;
+    let concluidasLegado = 0;
     let abertas = 0;
     let aguardando = 0;
+    let emAnalise = 0;
     let emSeparacao = 0;
     let naoAtendidas = 0;
     let canceladas = 0;
@@ -1261,10 +1582,16 @@ export function computeDashboardBI(
     let parciais = 0;
     let somaHoras = 0;
     let countHoras = 0;
+    let somaSepHoras = 0;
+    let countSepHoras = 0;
+    let somaEntregaCompHoras = 0;
+    let countEntregaCompHoras = 0;
     let linhasSolic = 0;
     let linhasAtend = 0;
     let unidSolic = 0;
     let unidAtend = 0;
+    let unidEntregues = 0;
+    let unidEmSeparacao = 0;
 
     const statusCount = new Map<string, number>();
     const prioCount = new Map<string, number>();
@@ -1291,40 +1618,67 @@ export function computeDashboardBI(
       prioCount.set(pr, (prioCount.get(pr) || 0) + 1);
 
       const sSolic = round4(Number(r.soma_solicitada || 0));
-      const sAtend = round4(Number(r.soma_atendida || 0));
-      const valAtend = round2(Number(r.valor_atendido || 0));
+      const sAtendRaw = round4(Number(r.soma_atendida || 0));
+      const valAtendRaw = round2(Number(r.valor_atendido || 0));
+
+      // CRÍTICO (§5): Quantidades gravadas em rascunho (salvar-rascunho) com status aguardando_atendimento/pendente
+      // ou pedidos rejeitados/cancelados NÃO movimentaram estoque e NÃO contam como unidades atendidas!
+      const isEffectivelyProcessed = isConcludedStatus(st) || st === 'em_separacao';
+      const sAtendEfetivo = isEffectivelyProcessed ? sAtendRaw : 0;
+      const valAtendEfetivo = isEffectivelyProcessed ? valAtendRaw : 0;
+      const linhasAtendEfetivo = isEffectivelyProcessed ? Number(r.qtd_linhas_atendidas || 0) : 0;
 
       if (!isCancelledStatus(st)) {
         linhasSolic += Number(r.qtd_linhas_itens || 0);
-        linhasAtend += Number(r.qtd_linhas_atendidas || 0);
+        linhasAtend += linhasAtendEfetivo;
         unidSolic = round4(unidSolic + sSolic);
-        unidAtend = round4(unidAtend + sAtend);
+        unidAtend = round4(unidAtend + sAtendEfetivo);
+      }
+
+      const tSolic = parseTimestampMs(r.data_solicitacao);
+      const tSep = parseTimestampMs(r.dt_separacao);
+      if (tSolic !== null && tSep !== null && tSep >= tSolic) {
+        somaSepHoras += (tSep - tSolic) / (1000 * 60 * 60);
+        countSepHoras++;
       }
 
       if (isConcludedStatus(st)) {
         concluidas++;
+        unidEntregues = round4(unidEntregues + sAtendRaw);
+        if (r.has_entrega_material) entreguesComprovadas++;
+        else concluidasLegado++;
+
         const totalItensReq = Number(r.total_itens_req || 0);
         const incompletos = Number(r.itens_incompletos_req || 0);
         if (st === 'parcial') {
           parciais++;
-        } else if (totalItensReq > 0 && incompletos === 0 && sAtend > 0.0001) {
+        } else if (totalItensReq > 0 && incompletos === 0 && sAtendRaw > 0.0001) {
           integrais++;
-        } else if (sAtend > 0.0001) {
+        } else if (sAtendRaw > 0.0001) {
           parciais++;
         }
 
-        const t1 = parseTimestampMs(r.data_solicitacao);
-        const t2 = parseTimestampMs(r.data_atendimento);
-        if (t1 !== null && t2 !== null && t2 >= t1) {
-          somaHoras += (t2 - t1) / (1000 * 60 * 60);
+        const tEntregaComp = parseTimestampMs(r.dt_entrega_comprovada);
+        if (r.has_entrega_material && tSolic !== null && tEntregaComp !== null && tEntregaComp >= tSolic) {
+          somaEntregaCompHoras += (tEntregaComp - tSolic) / (1000 * 60 * 60);
+          countEntregaCompHoras++;
+        }
+
+        const t2 = parseTimestampMs(r.dt_entrega_comprovada || r.data_atendimento);
+        if (tSolic !== null && t2 !== null && t2 >= tSolic) {
+          somaHoras += (t2 - tSolic) / (1000 * 60 * 60);
           countHoras++;
         }
       } else if (st === 'em_separacao') {
         abertas++;
         emSeparacao++;
+        unidEmSeparacao = round4(unidEmSeparacao + sAtendRaw);
       } else if (isOpenStatus(st)) {
         abertas++;
         aguardando++;
+        if (r.has_rascunho || r.has_item_analise) {
+          emAnalise++;
+        }
       } else if (isRejectedStatus(st)) {
         naoAtendidas++;
       } else if (isCancelledStatus(st)) {
@@ -1349,8 +1703,8 @@ export function computeDashboardBI(
         if (isConcludedStatus(st)) sPrev.concluidas += 1;
         else if (isOpenStatus(st)) sPrev.abertas += 1;
         sPrev.unidades_solicitadas = round4(sPrev.unidades_solicitadas + sSolic);
-        sPrev.unidades_atendidas = round4(sPrev.unidades_atendidas + sAtend);
-        sPrev.valor_consumido = round2(sPrev.valor_consumido + valAtend);
+        sPrev.unidades_atendidas = round4(sPrev.unidades_atendidas + sAtendEfetivo);
+        sPrev.valor_consumido = round2(sPrev.valor_consumido + valAtendEfetivo);
         setorReqMap.set(cid, sPrev);
       }
     }
@@ -1361,13 +1715,19 @@ export function computeDashboardBI(
     const taxaAtendimentoIntegralPct = concluidas > 0 ? round2((integrais / concluidas) * 100) : null;
     const taxaAtendimentoUnidadesPct = unidSolic > 0 ? round2((unidAtend / unidSolic) * 100) : null;
     const tempoMedioHoras = countHoras > 0 ? round2(somaHoras / countHoras) : null;
+    const tempoMedioSeparacaoHoras = countSepHoras > 0 ? round2(somaSepHoras / countSepHoras) : null;
+    const tempoMedioEntregaComprovadaHoras =
+      countEntregaCompHoras > 0 ? round2(somaEntregaCompHoras / countEntregaCompHoras) : null;
 
     return {
       total,
       validas,
       concluidas,
+      entreguesComprovadas,
+      concluidasLegado,
       abertas,
       aguardando,
+      emAnalise,
       emSeparacao,
       naoAtendidas,
       canceladas,
@@ -1377,10 +1737,14 @@ export function computeDashboardBI(
       taxaAtendimentoIntegralPct,
       taxaAtendimentoUnidadesPct,
       tempoMedioHoras,
+      tempoMedioSeparacaoHoras,
+      tempoMedioEntregaComprovadaHoras,
       linhasSolic,
       linhasAtend,
       unidSolic,
       unidAtend,
+      unidEntregues,
+      unidEmSeparacao,
       statusCount,
       prioCount,
       setorReqList: Array.from(setorReqMap.values()).sort(
@@ -1420,18 +1784,7 @@ export function computeDashboardBI(
     },
   ];
 
-  // Evolução mensal de requisições
-  const reqSeriesRows = computeRequisitionsSummary(db, {
-    startTs: firstMonthStart,
-    endTs,
-    grupoId,
-    subgrupoId,
-    centroCustoId,
-    fornecedorId,
-    statusRequisicao,
-    prioridade,
-  });
-
+  // Evolução de requisições no recorte exato [dtIniStr, dtFimStr] reutilizando reqRows
   const reqMonthMap = new Map<
     string,
     {
@@ -1447,8 +1800,8 @@ export function computeDashboardBI(
       countHoras: number;
     }
   >();
-  for (const ml of monthsList) {
-    reqMonthMap.set(ml.ano_mes, {
+  for (const bk of timePlan.buckets) {
+    reqMonthMap.set(bk.key, {
       total: 0,
       concluidas: 0,
       integrais: 0,
@@ -1462,9 +1815,9 @@ export function computeDashboardBI(
     });
   }
 
-  for (const r of reqSeriesRows) {
-    const ym = String(r.data_solicitacao || '').slice(0, 7);
-    const b = reqMonthMap.get(ym);
+  for (const r of reqRows) {
+    const bKey = timePlan.getBucketKey(r.data_solicitacao);
+    const b = bKey ? reqMonthMap.get(bKey) : undefined;
     if (!b) continue;
     const st = String(r.status || '').toLowerCase();
     b.total += 1;
@@ -1476,7 +1829,7 @@ export function computeDashboardBI(
       else if (sAtend > 0.0001) b.parciais += 1;
 
       const t1 = parseTimestampMs(r.data_solicitacao);
-      const t2 = parseTimestampMs(r.data_atendimento);
+      const t2 = parseTimestampMs(r.dt_entrega_comprovada || r.data_atendimento);
       if (t1 !== null && t2 !== null && t2 >= t1) {
         b.somaHoras += (t2 - t1) / (1000 * 60 * 60);
         b.countHoras += 1;
@@ -1492,11 +1845,11 @@ export function computeDashboardBI(
     }
   }
 
-  const evolucaoMensalRequisicoes = monthsList.map((ml) => {
-    const b = reqMonthMap.get(ml.ano_mes)!;
+  const evolucaoMensalRequisicoes = timePlan.buckets.map((bk) => {
+    const b = reqMonthMap.get(bk.key)!;
     return {
-      ano_mes: ml.ano_mes,
-      mes_label: ml.mes_label,
+      ano_mes: bk.key,
+      mes_label: bk.label,
       total: b.total,
       concluidas: b.concluidas,
       integrais: b.integrais,
@@ -1512,37 +1865,30 @@ export function computeDashboardBI(
   const operacaoFormulas: BIIndicadorFormula[] = [
     {
       indicador: 'Taxa de Conclusão (Atendimento)',
-      numerador: 'Requisições efetivamente entregues/concluídas (status atendida, aprovada_atendida, parcial)',
-      denominador: 'Total de requisições não canceladas no período (exclui status cancelada)',
-      status_considerados: 'Concluídas: atendida, aprovada_atendida (legado), parcial. Em andamento: aguardando_atendimento, em_separacao.',
+      numerador: 'Requisições concluídas (entregas comprovadas via entrega_material + registros legado atendidos/parciais)',
+      denominador: 'Total de requisições não canceladas no período (exclui cancelada)',
+      status_considerados: 'Concluídas: atendida, aprovada_atendida (legado), parcial. Em aberto: aguardando_atendimento (inclui rascunhos em análise) e em_separacao.',
       referencia_temporal: 'data_solicitacao no período filtrado',
-      observacao: 'Requisições em_separacao são contabilizadas como ABERTAS/em atendimento e nunca como entregues.',
+      observacao: 'Requisições em_separacao e rascunhos em aguardando_atendimento nunca são contabilizados como entregues.',
     },
     {
-      indicador: 'Taxa de Atendimento Integral',
-      numerador: 'Requisições concluídas em que TODOS os itens tiveram quantidade_atendida >= quantidade_solicitada',
-      denominador: 'Total de requisições concluídas/entregues no período',
-      status_considerados: 'atendida, aprovada_atendida, parcial',
-      referencia_temporal: 'data_solicitacao no período filtrado',
-    },
-    {
-      indicador: 'Tempo Médio de Atendimento (Lead Time)',
-      numerador: 'Soma da diferença em horas entre data_atendimento e data_solicitacao',
-      denominador: 'Requisições concluídas com ambas as datas válidas',
-      status_considerados: 'atendida, aprovada_atendida, parcial',
+      indicador: 'Lead Time (Separação vs Entrega Comprovada)',
+      numerador: 'Diferença em horas da solicitação até separacao_estoque / entrega_material',
+      denominador: 'Requisições com o respectivo evento registrado no histórico',
+      status_considerados: 'Entrega comprovada exige evento entrega_material em historico_requisicoes',
       referencia_temporal: 'data_solicitacao no período filtrado',
     },
     {
       indicador: 'Atendimento em Unidades (%)',
-      numerador: 'Soma de quantidade_atendida dos itens de requisições não canceladas',
-      denominador: 'Soma de quantidade_solicitada dos itens de requisições não canceladas',
-      status_considerados: 'Todos exceto cancelada',
+      numerador: 'Soma de quantidade_atendida somente de requisições concluídas ou em_separacao (com baixa de estoque)',
+      denominador: 'Soma de quantidade_solicitada das requisições não canceladas',
+      status_considerados: 'Rascunhos salvos em aguardando_atendimento são excluídos do numerador',
       referencia_temporal: 'data_solicitacao no período filtrado',
     },
   ];
 
   // =========================================================================
-  // 5. RECEBIMENTOS E FORNECEDORES (TABELA notas_fiscais + movimentacoes)
+  // 5. RECEBIMENTOS E FORNECEDORES (SEPARANDO FECHADAS vs ABERTAS + DATA REAL)
   // =========================================================================
   const computeRecebimentosPeriodo = (wStart: string, wEnd: string) => {
     const nfW = buildNfWhereClause({
@@ -1558,31 +1904,41 @@ export function computeDashboardBI(
       .prepare(`
         SELECT nf.id, nf.numero_documento, nf.fornecedor_id,
                COALESCE(f.nome_fantasia, f.razao_social, nf.fornecedor_nome, 'Fornecedor Não Informado') as fornecedor_nome,
-               nf.data_emissao, UPPER(COALESCE(nf.situacao, 'ABERTA')) as situacao
+               nf.data_emissao, nf.fechada_em,
+               ${NF_REF_DATE_EXPR} as data_referencia_recebimento,
+               UPPER(COALESCE(nf.situacao, 'ABERTA')) as situacao
         FROM notas_fiscais nf
         LEFT JOIN fornecedores f ON nf.fornecedor_id = f.id
         WHERE ${nfW.sql}
-        ORDER BY datetime(nf.data_emissao) DESC, nf.id DESC
+        ORDER BY datetime(${NF_REF_DATE_EXPR}) DESC, nf.id DESC
       `)
       .all(...nfW.params) as any[];
 
-    let totalRecebimentos = nfRows.length;
+    const totalRecebimentos = nfRows.length;
     let fechados = 0;
     let abertos = 0;
     const fornDistinct = new Set<string>();
+    const fornFechadasDistinct = new Set<string>();
     const nfMap = new Map<number, any>();
+
     for (const nf of nfRows) {
       nfMap.set(Number(nf.id), nf);
-      if (nf.situacao === 'FECHADA') fechados++;
-      else abertos++;
       const fKey = nf.fornecedor_id ? `id:${nf.fornecedor_id}` : `nome:${String(nf.fornecedor_nome).toLowerCase()}`;
       fornDistinct.add(fKey);
+      if (nf.situacao === 'FECHADA') {
+        fechados++;
+        fornFechadasDistinct.add(fKey);
+      } else {
+        abertos++;
+      }
     }
 
     let nfItemsSql = `
       SELECT m.nota_fiscal_id, m.fornecedor_id, m.quantidade,
              COALESCE(m.valor_unitario, p.valor_unitario, p.custo_unitario, 0) as valor_unit,
-             nf.data_emissao, nf.situacao,
+             nf.data_emissao, nf.fechada_em,
+             ${NF_REF_DATE_EXPR} as data_referencia_recebimento,
+             UPPER(COALESCE(nf.situacao, 'ABERTA')) as situacao,
              COALESCE(f.nome_fantasia, f.razao_social, nf.fornecedor_nome, 'Fornecedor Não Informado') as fornecedor_nome
       FROM movimentacoes m
       JOIN notas_fiscais nf ON m.nota_fiscal_id = nf.id
@@ -1604,13 +1960,18 @@ export function computeDashboardBI(
     const nfItems = db.prepare(nfItemsSql).all(...nfItemParams) as any[];
 
     let valorTotal = 0;
+    let valorFechados = 0;
+    let valorAbertos = 0;
     let qtdUnidades = 0;
+
     const fornAgg = new Map<
       string,
       {
         fornecedor_id: number | null;
         nome: string;
         nfSet: Set<number>;
+        nfFechadasSet: Set<number>;
+        nfAbertasSet: Set<number>;
         itens_linhas: number;
         entradas_qtd: number;
         valor_total: number;
@@ -1623,11 +1984,16 @@ export function computeDashboardBI(
         fornecedor_id: nf.fornecedor_id ? Number(nf.fornecedor_id) : null,
         nome: nf.fornecedor_nome,
         nfSet: new Set<number>(),
+        nfFechadasSet: new Set<number>(),
+        nfAbertasSet: new Set<number>(),
         itens_linhas: 0,
         entradas_qtd: 0,
         valor_total: 0,
       };
-      fPrev.nfSet.add(Number(nf.id));
+      const nfId = Number(nf.id);
+      fPrev.nfSet.add(nfId);
+      if (nf.situacao === 'FECHADA') fPrev.nfFechadasSet.add(nfId);
+      else fPrev.nfAbertasSet.add(nfId);
       fornAgg.set(fKey, fPrev);
     }
 
@@ -1636,6 +2002,8 @@ export function computeDashboardBI(
       const v = round2(q * Number(it.valor_unit || 0));
       qtdUnidades = round4(qtdUnidades + q);
       valorTotal = round2(valorTotal + v);
+      if (it.situacao === 'FECHADA') valorFechados = round2(valorFechados + v);
+      else valorAbertos = round2(valorAbertos + v);
 
       const nfMeta = nfMap.get(Number(it.nota_fiscal_id));
       const fId = nfMeta?.fornecedor_id ?? it.fornecedor_id ?? null;
@@ -1645,11 +2013,16 @@ export function computeDashboardBI(
         fornecedor_id: fId ? Number(fId) : null,
         nome: fNome,
         nfSet: new Set<number>(),
+        nfFechadasSet: new Set<number>(),
+        nfAbertasSet: new Set<number>(),
         itens_linhas: 0,
         entradas_qtd: 0,
         valor_total: 0,
       };
-      fPrev.nfSet.add(Number(it.nota_fiscal_id));
+      const nfId = Number(it.nota_fiscal_id);
+      fPrev.nfSet.add(nfId);
+      if (it.situacao === 'FECHADA') fPrev.nfFechadasSet.add(nfId);
+      else fPrev.nfAbertasSet.add(nfId);
       fPrev.itens_linhas += 1;
       fPrev.entradas_qtd = round4(fPrev.entradas_qtd + q);
       fPrev.valor_total = round2(fPrev.valor_total + v);
@@ -1662,14 +2035,19 @@ export function computeDashboardBI(
       totalRecebimentos,
       fechados,
       abertos,
-      totalFornecedoresDistintos: fornDistinct.size,
       valorTotal,
+      valorFechados,
+      valorAbertos,
+      totalFornecedoresDistintos: fornDistinct.size,
+      fornecedoresComNotasFechadas: fornFechadasDistinct.size,
       qtdItensLinhas: nfItems.length,
       qtdUnidades,
       fornList: Array.from(fornAgg.values()).map((f) => ({
         fornecedor_id: f.fornecedor_id,
         nome: f.nome,
         notas_count: f.nfSet.size,
+        notas_fechadas: f.nfFechadasSet.size,
+        notas_abertas: f.nfAbertasSet.size,
         itens_linhas: f.itens_linhas,
         entradas_qtd: f.entradas_qtd,
         valor_total: f.valor_total,
@@ -1680,14 +2058,13 @@ export function computeDashboardBI(
   const recCurr = computeRecebimentosPeriodo(startTs, endTs);
   const recPrev = computeRecebimentosPeriodo(prevStartTs, prevEndTs);
 
-  // Evolução mensal recebimentos
-  const recSeriesData = computeRecebimentosPeriodo(firstMonthStart, endTs);
+  // Evolução de recebimentos no recorte exato [dtIniStr, dtFimStr] usando data_referencia_recebimento
   const recMonthMap = new Map<
     string,
     { total_notas: number; notas_fechadas: number; notas_abertas: number; qtd_itens_linhas: number; qtd_unidades: number; valor_total: number }
   >();
-  for (const ml of monthsList) {
-    recMonthMap.set(ml.ano_mes, {
+  for (const bk of timePlan.buckets) {
+    recMonthMap.set(bk.key, {
       total_notas: 0,
       notas_fechadas: 0,
       notas_abertas: 0,
@@ -1696,17 +2073,17 @@ export function computeDashboardBI(
       valor_total: 0,
     });
   }
-  for (const nf of recSeriesData.nfRows) {
-    const ym = String(nf.data_emissao || '').slice(0, 7);
-    const b = recMonthMap.get(ym);
+  for (const nf of recCurr.nfRows) {
+    const bKey = timePlan.getBucketKey(nf.data_referencia_recebimento);
+    const b = bKey ? recMonthMap.get(bKey) : undefined;
     if (!b) continue;
     b.total_notas += 1;
     if (nf.situacao === 'FECHADA') b.notas_fechadas += 1;
     else b.notas_abertas += 1;
   }
-  for (const it of recSeriesData.nfItems) {
-    const ym = String(it.data_emissao || '').slice(0, 7);
-    const b = recMonthMap.get(ym);
+  for (const it of recCurr.nfItems) {
+    const bKey = timePlan.getBucketKey(it.data_referencia_recebimento);
+    const b = bKey ? recMonthMap.get(bKey) : undefined;
     if (!b) continue;
     const q = round4(Number(it.quantidade || 0));
     const v = round2(q * Number(it.valor_unit || 0));
@@ -1715,11 +2092,11 @@ export function computeDashboardBI(
     b.valor_total = round2(b.valor_total + v);
   }
 
-  const evolucaoMensalRecebimentos = monthsList.map((ml) => {
-    const b = recMonthMap.get(ml.ano_mes)!;
+  const evolucaoMensalRecebimentos = timePlan.buckets.map((bk) => {
+    const b = recMonthMap.get(bk.key)!;
     return {
-      ano_mes: ml.ano_mes,
-      mes_label: ml.mes_label,
+      ano_mes: bk.key,
+      mes_label: bk.label,
       ...b,
     };
   });
@@ -1739,10 +2116,9 @@ export function computeDashboardBI(
     (a, b) => b.entradas_qtd - a.entradas_qtd || b.itens_linhas - a.itens_linhas
   );
 
-  // Backwards-compatible top_fornecedores
-  const topFornecedores = rankingPorValorAll
+  // Backwards-compatible top_fornecedores (sem corte quando isExport = true)
+  const topFornecedoresRaw = rankingPorValorAll
     .filter((f) => f.fornecedor_id !== null)
-    .slice(0, isExport ? 100 : 12)
     .map((f) => ({
       fornecedor_id: f.fornecedor_id!,
       nome: f.nome,
@@ -1750,9 +2126,10 @@ export function computeDashboardBI(
       valor_total: f.valor_total,
       notas_count: f.notas_count,
     }));
+  const topFornecedores = isExport ? topFornecedoresRaw : topFornecedoresRaw.slice(0, 12);
 
   // =========================================================================
-  // 6. QUALIDADE DO ATENDIMENTO (MAPEAMENTO REAL P1/P2/P3 + TODAS SUGESTÕES)
+  // 6. QUALIDADE DO ATENDIMENTO (UNIVERSO REAL INVARIANTE + FILTRO SEPARADO + NULL SAFE)
   // =========================================================================
   const computeQualidadePeriodo = (wStart: string, wEnd: string, applyClassFilter: boolean) => {
     const reqEligibleW = buildReqWhereClause({
@@ -1766,7 +2143,6 @@ export function computeDashboardBI(
       prioridade,
     });
 
-    // Apenas requisições efetivamente entregues/concluídas são elegíveis (em_separacao NÃO entra!)
     const eligibleRows = db
       .prepare(`
         SELECT r.id, r.numero_requisicao, r.centro_custo_id,
@@ -1783,15 +2159,27 @@ export function computeDashboardBI(
       `)
       .all(...reqEligibleW.params) as any[];
 
-    let totalElegiveis = eligibleRows.length;
-    let totalAvaliacoes = 0;
+    const totalElegiveis = eligibleRows.length;
+    let totalRespondidasGeral = 0;
     let totalPendentes = 0;
-    let sumHorario = 0; // P1 -> avaliacao_entrega
-    let sumConforme = 0; // P2 -> avaliacao_qualidade
-    let sumEducado = 0; // P3 -> avaliacao_agilidade
-    let sumMedia = 0;
+
+    // Indicadores gerais sobre TODAS as avaliações respondidas no período (invariantes a classificacao_avaliacao)
+    let sumMediaGeral = 0;
+    let countMediaGeral = 0;
+    let sumHorario = 0;
+    let countHorario = 0;
+    let sumConforme = 0;
+    let countConforme = 0;
+    let sumEducado = 0;
+    let countEducado = 0;
     let totalExcelentes = 0;
     let totalComSugestao = 0;
+
+    let distOtimo = 0;
+    let distBom = 0;
+    let distRuim = 0;
+    let distComSug = 0;
+    let distSemSug = 0;
 
     const p1Counts = { otimo: 0, bom: 0, ruim: 0 };
     const p2Counts = { otimo: 0, bom: 0, ruim: 0 };
@@ -1805,15 +2193,19 @@ export function computeDashboardBI(
         elegiveis: number;
         avaliacoes: number;
         sumMedia: number;
+        countMedia: number;
         excelentes: number;
         com_sugestao: number;
       }
     >();
 
-    const evaluatedFilteredRows: any[] = [];
+    const evaluatedFilteredRows: DashboardBIData['qualidade_atendimento']['avaliacoes'] = [];
+    let filteredSumMedia = 0;
+    let filteredCountMedia = 0;
 
     for (const r of eligibleRows) {
-      const isEvaluated = r.avaliacao_status === 'avaliado' && r.avaliacao_media !== null && r.avaliacao_media !== undefined;
+      const isEvaluated =
+        r.avaliacao_status === 'avaliado' && r.avaliacao_media !== null && r.avaliacao_media !== undefined;
       const cid = Number(r.centro_custo_id || 0);
       const sEntry =
         setorQualMap.get(cid) || {
@@ -1822,6 +2214,7 @@ export function computeDashboardBI(
           elegiveis: 0,
           avaliacoes: 0,
           sumMedia: 0,
+          countMedia: 0,
           excelentes: 0,
           com_sugestao: 0,
         };
@@ -1837,98 +2230,161 @@ export function computeDashboardBI(
       // P1 ("Foi entregue no horário previsto?") -> avaliacao_entrega
       // P2 ("O pedido foi entregue conforme solicitado?") -> avaliacao_qualidade
       // P3 ("O funcionário foi educado?") -> avaliacao_agilidade
-      const nHorario = Number(r.avaliacao_entrega ?? 0);
-      const nConforme = Number(r.avaliacao_qualidade ?? 0);
-      const nEducado = Number(r.avaliacao_agilidade ?? 0);
-      const nMedia = Number(r.avaliacao_media ?? 0);
+      const nHorario = parseValidRating(r.avaliacao_entrega);
+      const nConforme = parseValidRating(r.avaliacao_qualidade);
+      const nEducado = parseValidRating(r.avaliacao_agilidade);
+      const nMedia = parseValidRating(r.avaliacao_media);
       const hasSug = Boolean(r.avaliacao_sugestao && String(r.avaliacao_sugestao).trim());
-      const isExcelente = nHorario >= 4.5 && nConforme >= 4.5 && nEducado >= 4.5;
+      const isExcelente =
+        nHorario !== null &&
+        nConforme !== null &&
+        nEducado !== null &&
+        nHorario >= 4.5 &&
+        nConforme >= 4.5 &&
+        nEducado >= 4.5;
 
-      // Filtro opcional de classificação aplicado na listagem e estatísticas filtradas quando selecionado
-      if (applyClassFilter && classificacaoAvaliacao) {
-        if (classificacaoAvaliacao === 'otimo' && nMedia < 4.5) {
-          setorQualMap.set(cid, sEntry);
-          continue;
-        }
-        if (classificacaoAvaliacao === 'bom' && (nMedia < 2.5 || nMedia >= 4.5)) {
-          setorQualMap.set(cid, sEntry);
-          continue;
-        }
-        if (classificacaoAvaliacao === 'ruim' && nMedia >= 2.5) {
-          setorQualMap.set(cid, sEntry);
-          continue;
-        }
-        if (classificacaoAvaliacao === 'com_sugestao' && !hasSug) {
-          setorQualMap.set(cid, sEntry);
-          continue;
-        }
-        if (classificacaoAvaliacao === 'sem_sugestao' && hasSug) {
-          setorQualMap.set(cid, sEntry);
-          continue;
-        }
-        if (classificacaoAvaliacao === 'pendentes') {
-          setorQualMap.set(cid, sEntry);
-          continue;
-        }
+      // Contabilização geral (sem interferência do filtro de classificação)
+      totalRespondidasGeral += 1;
+      if (nMedia !== null) {
+        sumMediaGeral += nMedia;
+        countMediaGeral += 1;
+        if (nMedia >= 4.5) distOtimo += 1;
+        else if (nMedia >= 2.5) distBom += 1;
+        else distRuim += 1;
+      }
+      if (hasSug) {
+        totalComSugestao += 1;
+        distComSug += 1;
+      } else {
+        distSemSug += 1;
+      }
+      if (isExcelente) totalExcelentes += 1;
+
+      if (nHorario !== null) {
+        sumHorario += nHorario;
+        countHorario += 1;
+        if (nHorario >= 4.5) p1Counts.otimo++;
+        else if (nHorario >= 2.5) p1Counts.bom++;
+        else p1Counts.ruim++;
+      }
+      if (nConforme !== null) {
+        sumConforme += nConforme;
+        countConforme += 1;
+        if (nConforme >= 4.5) p2Counts.otimo++;
+        else if (nConforme >= 2.5) p2Counts.bom++;
+        else p2Counts.ruim++;
+      }
+      if (nEducado !== null) {
+        sumEducado += nEducado;
+        countEducado += 1;
+        if (nEducado >= 4.5) p3Counts.otimo++;
+        else if (nEducado >= 2.5) p3Counts.bom++;
+        else p3Counts.ruim++;
       }
 
-      totalAvaliacoes += 1;
-      sumHorario += nHorario;
-      sumConforme += nConforme;
-      sumEducado += nEducado;
-      sumMedia += nMedia;
-      if (isExcelente) totalExcelentes += 1;
-      // CRÍTICO: contar TODAS as sugestões não vazias, inclusive com nota máxima!
-      if (hasSug) totalComSugestao += 1;
-
-      if (nHorario >= 4.5) p1Counts.otimo++;
-      else if (nHorario >= 2.5) p1Counts.bom++;
-      else p1Counts.ruim++;
-
-      if (nConforme >= 4.5) p2Counts.otimo++;
-      else if (nConforme >= 2.5) p2Counts.bom++;
-      else p2Counts.ruim++;
-
-      if (nEducado >= 4.5) p3Counts.otimo++;
-      else if (nEducado >= 2.5) p3Counts.bom++;
-      else p3Counts.ruim++;
-
       sEntry.avaliacoes += 1;
-      sEntry.sumMedia += nMedia;
+      if (nMedia !== null) {
+        sEntry.sumMedia += nMedia;
+        sEntry.countMedia += 1;
+      }
       if (isExcelente) sEntry.excelentes += 1;
       if (hasSug) sEntry.com_sugestao += 1;
       setorQualMap.set(cid, sEntry);
 
-      evaluatedFilteredRows.push({
-        id: Number(r.id),
-        numero_requisicao: r.numero_requisicao,
-        centro_custo_nome: r.centro_custo_nome,
-        solicitante_nome: kioskMode ? undefined : r.solicitante_nome,
-        data_atendimento: r.data_atendimento,
-        avaliacao_agilidade: nEducado,
-        avaliacao_qualidade: nConforme,
-        avaliacao_entrega: nHorario,
-        avaliacao_media: round2(nMedia),
-        conceito_horario_previsto: getConceitoNota(nHorario),
-        conceito_conforme_solicitado: getConceitoNota(nConforme),
-        conceito_funcionario_educado: getConceitoNota(nEducado),
-        avaliacao_sugestao: kioskMode ? undefined : (hasSug ? String(r.avaliacao_sugestao).trim() : null),
-        avaliacao_data: r.avaliacao_data,
-      });
+      // Aplicação do filtro de classificação somente na listagem e resumo filtrado
+      if (applyClassFilter && classificacaoAvaliacao) {
+        if (classificacaoAvaliacao === 'pendentes') {
+          continue;
+        }
+        if (classificacaoAvaliacao === 'otimo' && (nMedia === null || nMedia < 4.5)) continue;
+        if (classificacaoAvaliacao === 'bom' && (nMedia === null || nMedia < 2.5 || nMedia >= 4.5)) continue;
+        if (classificacaoAvaliacao === 'ruim' && (nMedia === null || nMedia >= 2.5)) continue;
+        if (classificacaoAvaliacao === 'com_sugestao' && !hasSug) continue;
+        if (classificacaoAvaliacao === 'sem_sugestao' && hasSug) continue;
+      }
+
+      if (nMedia !== null) {
+        filteredSumMedia += nMedia;
+        filteredCountMedia += 1;
+      }
+
+      if (!kioskMode) {
+        evaluatedFilteredRows.push({
+          id: Number(r.id),
+          numero_requisicao: r.numero_requisicao,
+          centro_custo_nome: r.centro_custo_nome,
+          solicitante_nome: r.solicitante_nome,
+          data_atendimento: r.data_atendimento,
+          avaliacao_agilidade: nEducado,
+          avaliacao_qualidade: nConforme,
+          avaliacao_entrega: nHorario,
+          avaliacao_media: nMedia !== null ? round2(nMedia) : null,
+          conceito_horario_previsto: getConceitoNota(nHorario),
+          conceito_conforme_solicitado: getConceitoNota(nConforme),
+          conceito_funcionario_educado: getConceitoNota(nEducado),
+          avaliacao_sugestao: hasSug ? String(r.avaliacao_sugestao).trim() : null,
+          avaliacao_data: r.avaliacao_data,
+        });
+      }
     }
 
-    const taxaParticipacaoPct = totalElegiveis > 0 ? round2((totalAvaliacoes / totalElegiveis) * 100) : null;
-    const mediaGeral = totalAvaliacoes > 0 ? round2(sumMedia / totalAvaliacoes) : null;
-    const mediaHorarioPrevisto = totalAvaliacoes > 0 ? round2(sumHorario / totalAvaliacoes) : null;
-    const mediaConformeSolicitado = totalAvaliacoes > 0 ? round2(sumConforme / totalAvaliacoes) : null;
-    const mediaFuncionarioEducado = totalAvaliacoes > 0 ? round2(sumEducado / totalAvaliacoes) : null;
-    const percentualExcelencia = totalAvaliacoes > 0 ? round2((totalExcelentes / totalAvaliacoes) * 100) : null;
+    const taxaParticipacaoGeralPct =
+      totalElegiveis > 0 ? round2((totalRespondidasGeral / totalElegiveis) * 100) : null;
+    const mediaGeral = countMediaGeral > 0 ? round2(sumMediaGeral / countMediaGeral) : null;
+    const mediaHorarioPrevisto = countHorario > 0 ? round2(sumHorario / countHorario) : null;
+    const mediaConformeSolicitado = countConforme > 0 ? round2(sumConforme / countConforme) : null;
+    const mediaFuncionarioEducado = countEducado > 0 ? round2(sumEducado / countEducado) : null;
+    const percentualExcelencia =
+      totalRespondidasGeral > 0 ? round2((totalExcelentes / totalRespondidasGeral) * 100) : null;
+
+    const pctSobreResp = (qtd: number) =>
+      totalRespondidasGeral > 0 ? round2((qtd / totalRespondidasGeral) * 100) : 0;
+
+    const filteredTotalCount =
+      applyClassFilter && classificacaoAvaliacao === 'pendentes'
+        ? totalPendentes
+        : applyClassFilter && classificacaoAvaliacao
+        ? kioskMode
+          ? (classificacaoAvaliacao === 'otimo'
+              ? distOtimo
+              : classificacaoAvaliacao === 'bom'
+              ? distBom
+              : classificacaoAvaliacao === 'ruim'
+              ? distRuim
+              : classificacaoAvaliacao === 'com_sugestao'
+              ? distComSug
+              : distSemSug)
+          : evaluatedFilteredRows.length
+        : totalRespondidasGeral;
 
     return {
       totalElegiveis,
-      totalAvaliacoes,
+      totalRespondidasGeral,
       totalPendentes,
-      taxaParticipacaoPct,
+      taxaParticipacaoGeralPct,
+      distribuicaoClassificacoes: {
+        otimo: { qtd: distOtimo, pct: pctSobreResp(distOtimo) },
+        bom: { qtd: distBom, pct: pctSobreResp(distBom) },
+        ruim: { qtd: distRuim, pct: pctSobreResp(distRuim) },
+        com_sugestao: { qtd: distComSug, pct: pctSobreResp(distComSug) },
+        sem_sugestao: { qtd: distSemSug, pct: pctSobreResp(distSemSug) },
+      },
+      resultadosFiltrados: {
+        filtro_ativo: applyClassFilter ? classificacaoAvaliacao : null,
+        total: filteredTotalCount,
+        percentual_sobre_respondidas:
+          totalRespondidasGeral > 0 && !(applyClassFilter && classificacaoAvaliacao === 'pendentes')
+            ? round2((filteredTotalCount / totalRespondidasGeral) * 100)
+            : null,
+        media_geral:
+          applyClassFilter && classificacaoAvaliacao === 'pendentes'
+            ? null
+            : applyClassFilter && classificacaoAvaliacao && !kioskMode
+            ? filteredCountMedia > 0
+              ? round2(filteredSumMedia / filteredCountMedia)
+              : null
+            : mediaGeral,
+      },
       mediaGeral,
       mediaHorarioPrevisto,
       mediaConformeSolicitado,
@@ -1948,7 +2404,7 @@ export function computeDashboardBI(
           elegiveis: s.elegiveis,
           avaliacoes: s.avaliacoes,
           taxa_participacao_pct: s.elegiveis > 0 ? round2((s.avaliacoes / s.elegiveis) * 100) : null,
-          media_geral: s.avaliacoes > 0 ? round2(s.sumMedia / s.avaliacoes) : null,
+          media_geral: s.countMedia > 0 ? round2(s.sumMedia / s.countMedia) : null,
           excelentes: s.excelentes,
           com_sugestao: s.com_sugestao,
         }))
@@ -1959,46 +2415,27 @@ export function computeDashboardBI(
   const qualCurr = computeQualidadePeriodo(startTs, endTs, true);
   const qualPrev = computeQualidadePeriodo(prevStartTs, prevEndTs, false);
 
-  // Evolução mensal da qualidade
-  const qualSeriesReqW = buildReqWhereClause({
-    startTs: firstMonthStart,
-    endTs,
-    dateColumn: 'COALESCE(r.data_atendimento, r.data_solicitacao)',
-    grupoId,
-    subgrupoId,
-    centroCustoId,
-    fornecedorId,
-    prioridade,
-  });
-  const qualSeriesRows = db
-    .prepare(`
-      SELECT COALESCE(r.data_atendimento, r.data_solicitacao) as ref_dt,
-             r.avaliacao_status, r.avaliacao_media
-      FROM requisicoes r
-      WHERE LOWER(r.status) IN ('atendida', 'aprovada_atendida', 'parcial')
-        AND ${qualSeriesReqW.sql}
-    `)
-    .all(...qualSeriesReqW.params) as any[];
-
+  // Evolução da qualidade no recorte exato [dtIniStr, dtFimStr] reutilizando qualCurr.eligibleRows
   const qualMonthMap = new Map<string, { elegiveis: number; avaliacoes: number; sumMedia: number }>();
-  for (const ml of monthsList) {
-    qualMonthMap.set(ml.ano_mes, { elegiveis: 0, avaliacoes: 0, sumMedia: 0 });
+  for (const bk of timePlan.buckets) {
+    qualMonthMap.set(bk.key, { elegiveis: 0, avaliacoes: 0, sumMedia: 0 });
   }
-  for (const qRow of qualSeriesRows) {
-    const ym = String(qRow.ref_dt || '').slice(0, 7);
-    const b = qualMonthMap.get(ym);
+  for (const qRow of qualCurr.eligibleRows) {
+    const bKey = timePlan.getBucketKey(qRow.data_atendimento);
+    const b = bKey ? qualMonthMap.get(bKey) : undefined;
     if (!b) continue;
     b.elegiveis += 1;
-    if (qRow.avaliacao_status === 'avaliado' && qRow.avaliacao_media !== null && qRow.avaliacao_media !== undefined) {
+    const mScore = parseValidRating(qRow.avaliacao_media);
+    if (qRow.avaliacao_status === 'avaliado' && mScore !== null) {
       b.avaliacoes += 1;
-      b.sumMedia += Number(qRow.avaliacao_media || 0);
+      b.sumMedia += mScore;
     }
   }
-  const evolucaoMensalQualidade = monthsList.map((ml) => {
-    const b = qualMonthMap.get(ml.ano_mes)!;
+  const evolucaoMensalQualidade = timePlan.buckets.map((bk) => {
+    const b = qualMonthMap.get(bk.key)!;
     return {
-      ano_mes: ml.ano_mes,
-      mes_label: ml.mes_label,
+      ano_mes: bk.key,
+      mes_label: bk.label,
       elegiveis: b.elegiveis,
       avaliacoes: b.avaliacoes,
       taxa_participacao_pct: b.elegiveis > 0 ? round2((b.avaliacoes / b.elegiveis) * 100) : null,
@@ -2006,16 +2443,21 @@ export function computeDashboardBI(
     };
   });
 
-  // Paginação das avaliações
+  // Paginação das avaliações (no Modo TV retorna sempre vazio por LGPD)
   const totalAvRows = qualCurr.evaluatedFilteredRows.length;
   const totalAvPages = Math.max(1, Math.ceil(totalAvRows / pageSize));
   const safePage = Math.min(page, totalAvPages);
-  const avaliacoesPaginadas = isExport
+  const avaliacoesPaginadas = kioskMode
+    ? []
+    : isExport
     ? qualCurr.evaluatedFilteredRows
     : qualCurr.evaluatedFilteredRows.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   const hasPrevBase =
-    flowPrev.hasActivity || reqPrevRows.length > 0 || recPrev.totalRecebimentos > 0 || qualPrev.totalAvaliacoes > 0;
+    flowPrev.hasActivity ||
+    reqPrevRows.length > 0 ||
+    recPrev.totalRecebimentos > 0 ||
+    qualPrev.totalRespondidasGeral > 0;
 
   return {
     area_sigla: areaSigla,
@@ -2025,6 +2467,8 @@ export function computeDashboardBI(
       periodo_anterior_inicio: prevIniStr,
       periodo_anterior_fim: prevFimStr,
       dias_periodo: diasPeriodo,
+      granularidade_solicitada: granularidadeSolicitada,
+      granularidade_aplicada: timePlan.granularidadeAplicada,
     },
     filtros_aplicados: {
       grupo_id: grupoId,
@@ -2035,6 +2479,7 @@ export function computeDashboardBI(
       prioridade,
       faixa_vencimento: faixaVencimento,
       classificacao_avaliacao: classificacaoAvaliacao,
+      granularidade: granularidadeSolicitada,
     },
     kpis: {
       valor_estoque_atual: valorEstoqueAtual,
@@ -2044,7 +2489,11 @@ export function computeDashboardBI(
       itens_abaixo_minimo: produtosAbaixoMinimo,
       itens_zerados: produtosZerados,
       produtos_situacao_critica: produtosSituacaoCritica,
-      indice_criticidade_pct: indiceCriticidadePct,
+      indice_criticidade_pct: indiceCriticidadeAbastecimentoPct,
+      indice_criticidade_abastecimento_pct: indiceCriticidadeAbastecimentoPct,
+      indice_criticidade_validade_pct: indiceCriticidadeValidadePct,
+      lotes_criticos_validade_count: lotesCriticosValidadeNum,
+      total_lotes_validade_monitorados: totalLotesValidadeMonitorados,
       valor_entradas_periodo: flowCurrent.valorEntradasLiquidas,
       qtd_entradas_periodo: flowCurrent.qtdEntradasLiquidas,
       valor_saidas_periodo: valorSaidasPeriodo,
@@ -2052,10 +2501,15 @@ export function computeDashboardBI(
       qtd_saidas_requisicoes: qtdSaidasReq,
       qtd_saidas_manuais: flowCurrent.qtdSaidasManuais,
       devolucoes_estornos_qtd: flowCurrent.qtdDevolucoesEstornos,
+      divergencias_itens_count: divergencias.totalItensDivergentes,
+      divergencias_valor_estimado: divergencias.valorImpactoEstimado,
       requisicoes_total: opCurr.total,
       requisicoes_atendidas: opCurr.concluidas,
+      requisicoes_entregues_comprovadas: opCurr.entreguesComprovadas,
+      requisicoes_concluidas_legado: opCurr.concluidasLegado,
       requisicoes_abertas: opCurr.abertas,
       requisicoes_aguardando: opCurr.aguardando,
+      requisicoes_em_analise: opCurr.emAnalise,
       requisicoes_em_separacao: opCurr.emSeparacao,
       requisicoes_pendentes: opCurr.abertas,
       requisicoes_nao_atendidas: opCurr.naoAtendidas,
@@ -2066,6 +2520,10 @@ export function computeDashboardBI(
       taxa_atendimento_integral_pct: opCurr.taxaAtendimentoIntegralPct,
       taxa_conclusao_pct: opCurr.taxaConclusaoPct,
       tempo_medio_atendimento_horas: opCurr.tempoMedioHoras,
+      notas_fechadas: recCurr.fechados,
+      notas_abertas: recCurr.abertos,
+      valor_recebimentos_fechados: recCurr.valorFechados,
+      valor_notas_abertas: recCurr.valorAbertos,
       lotes_vencidos: fVenc.qtd_lotes,
       lotes_critico_30d: f30.qtd_lotes,
       lotes_alerta_60d: f60.qtd_lotes,
@@ -2091,14 +2549,27 @@ export function computeDashboardBI(
         opPrev.tempoMedioHoras !== null
       ),
       valor_recebimentos: makeComparison(recCurr.valorTotal, recPrev.valorTotal, recPrev.totalRecebimentos > 0),
-      qualidade_media: makeComparison(qualCurr.mediaGeral, qualPrev.mediaGeral, qualPrev.totalAvaliacoes > 0),
+      qualidade_media: makeComparison(qualCurr.mediaGeral, qualPrev.mediaGeral, qualPrev.totalRespondidasGeral > 0),
+    },
+    divergencias_movimentacao: {
+      observacao_metodologica:
+        'Auditor de consistência (somente leitura): compara itens com quantidade_atendida > 0 em requisições processadas contra saídas líquidas reais do Kardex. Nunca altera ou soma aos indicadores do Kardex.',
+      total_itens_divergentes: divergencias.totalItensDivergentes,
+      total_requisicoes_divergentes: divergencias.totalRequisicoesDivergentes,
+      qtd_sem_movimentacao_kardex: divergencias.qtdSemMovimentacao,
+      qtd_diferenca_parcial: divergencias.qtdDiferencaParcial,
+      quantidade_impacto_estimado: divergencias.quantidadeImpactoEstimado,
+      valor_impacto_estimado: divergencias.valorImpactoEstimado,
+      itens_preview: isExport ? divergencias.itens : divergencias.itens.slice(0, 20),
     },
     operacao: {
       total_requisicoes: opCurr.total,
       requisicoes_concluidas: opCurr.concluidas,
+      requisicoes_entregues_comprovadas: opCurr.entreguesComprovadas,
+      requisicoes_concluidas_legado_sem_entrega: opCurr.concluidasLegado,
       requisicoes_abertas: opCurr.abertas,
       requisicoes_aguardando: opCurr.aguardando,
-      requisicoes_em_analise: 0,
+      requisicoes_em_analise: opCurr.emAnalise,
       requisicoes_em_separacao: opCurr.emSeparacao,
       requisicoes_aguardando_entrega: opCurr.emSeparacao,
       atendimentos_integrais: opCurr.integrais,
@@ -2108,11 +2579,17 @@ export function computeDashboardBI(
       taxa_atendimento_integral_pct: opCurr.taxaAtendimentoIntegralPct,
       taxa_conclusao_pct: opCurr.taxaConclusaoPct,
       tempo_medio_atendimento_horas: opCurr.tempoMedioHoras,
+      tempo_medio_separacao_horas: opCurr.tempoMedioSeparacaoHoras,
+      tempo_medio_entrega_comprovada_horas: opCurr.tempoMedioEntregaComprovadaHoras,
       qtd_linhas_itens_solicitados: opCurr.linhasSolic,
       qtd_linhas_itens_atendidos: opCurr.linhasAtend,
       qtd_unidades_solicitadas: opCurr.unidSolic,
       qtd_unidades_atendidas: opCurr.unidAtend,
+      qtd_unidades_entregues: opCurr.unidEntregues,
+      qtd_unidades_em_separacao: opCurr.unidEmSeparacao,
       taxa_atendimento_unidades_pct: opCurr.taxaAtendimentoUnidadesPct,
+      nota_metodologica_legado:
+        'Entregas comprovadas utilizam o evento real entrega_material em historico_requisicoes. Registros antigos aprovada_atendida/parcial sem entrega_material são sinalizados separadamente como legado e não são somados ao lead time de entrega comprovada.',
       distribuicao_status: distribuicaoStatus,
       distribuicao_prioridade: distribuicaoPrioridade,
       evolucao_mensal_requisicoes: evolucaoMensalRequisicoes,
@@ -2133,18 +2610,37 @@ export function computeDashboardBI(
       valor_lotes_vencidos: valorLotesVencidos,
       valor_em_risco_vencimento: valorEmRisco60d,
       valor_em_risco_90d: valorEmRisco90d,
-      indice_criticidade_pct: indiceCriticidadePct,
+      indice_criticidade_pct: indiceCriticidadeAbastecimentoPct,
       formula_indice_criticidade:
         'Produtos em situação crítica (zerados ou abaixo do estoque mínimo) ÷ Total de produtos ativos × 100',
+      indice_criticidade_abastecimento_pct: indiceCriticidadeAbastecimentoPct,
+      formula_indice_abastecimento:
+        'SKUs ativos com saldo <= 0 ou saldo < estoque_minimo ÷ Total de SKUs ativos × 100',
+      indice_criticidade_validade_pct: indiceCriticidadeValidadePct,
+      lotes_vencidos_monitorados: lotesVencidosMonitorados,
+      lotes_vencer_30d_monitorados: lotesVencer30dMonitorados,
+      lotes_criticos_validade_num: lotesCriticosValidadeNum,
+      total_lotes_validade_monitorados: totalLotesValidadeMonitorados,
+      lotes_excluidos_sem_validade_ou_placeholder: lotesExcluidosSemValidadeOuPlaceholder,
+      formula_indice_validade:
+        'Lotes ativos com saldo > 0, validade válida e vencidos/≤30d (excluindo SEM LOTE) ÷ Total de lotes monitorados com validade válida e saldo > 0 × 100',
       distribuicao_faixas_validade: distribuicaoFaixasValidade,
       projecao_mensal_vencimentos: projecaoMensalVencimentos,
       detalhamento_por_grupo: isExport ? detalhamentoPorGrupo : detalhamentoPorGrupo.slice(0, 12),
     },
     recebimentos_fornecedores: {
+      referencia_temporal_utilizada:
+        'COALESCE(fechada_em, primeira entrada ativa no Kardex da NF, data_emissao) — distinguindo recebimentos fechados de notas em aberto',
       total_recebimentos: recCurr.totalRecebimentos,
+      total_notas_registradas: recCurr.totalRecebimentos,
       recebimentos_fechados: recCurr.fechados,
       recebimentos_abertos: recCurr.abertos,
+      notas_fechadas: recCurr.fechados,
+      notas_abertas: recCurr.abertos,
+      valor_recebimentos_fechados: recCurr.valorFechados,
+      valor_notas_abertas: recCurr.valorAbertos,
       total_fornecedores_distintos: recCurr.totalFornecedoresDistintos,
+      fornecedores_com_notas_fechadas: recCurr.fornecedoresComNotasFechadas,
       valor_financeiro_recebido: recCurr.valorTotal,
       qtd_itens_linhas_recebidos: recCurr.qtdItensLinhas,
       qtd_unidades_recebidas: recCurr.qtdUnidades,
@@ -2162,7 +2658,7 @@ export function computeDashboardBI(
           'Não há registro estruturado de ocorrências de não conformidade no recebimento.'
         ),
         entregas_no_prazo: buildUnavailableIndicator(
-          'A tabela notas_fiscais não possui campo de data prevista de entrega para comparação com a data de emissão.'
+          'A tabela notas_fiscais não possui campo de data prevista de entrega para comparação com a entrega efetiva.'
         ),
         criterios_qualidade: {
           condicoes_embalagem: buildUnavailableIndicator('Coluna de inspeção de embalagem inexistente no schema.'),
@@ -2197,9 +2693,13 @@ export function computeDashboardBI(
     lotes_risco_validade: isExport ? lotesRiscoValidadeRaw : lotesRiscoValidadeRaw.slice(0, 12),
     qualidade_atendimento: {
       total_elegiveis: qualCurr.totalElegiveis,
-      total_avaliacoes: qualCurr.totalAvaliacoes,
+      total_avaliacoes: qualCurr.totalRespondidasGeral,
+      total_avaliacoes_respondidas_geral: qualCurr.totalRespondidasGeral,
       total_pendentes: qualCurr.totalPendentes,
-      taxa_participacao_pct: qualCurr.taxaParticipacaoPct,
+      taxa_participacao_pct: qualCurr.taxaParticipacaoGeralPct,
+      taxa_participacao_geral_pct: qualCurr.taxaParticipacaoGeralPct,
+      distribuicao_classificacoes: qualCurr.distribuicaoClassificacoes,
+      resultados_filtrados: qualCurr.resultadosFiltrados,
       media_geral: qualCurr.mediaGeral,
       media_horario_previsto: qualCurr.mediaHorarioPrevisto,
       media_conforme_solicitado: qualCurr.mediaConformeSolicitado,
@@ -2211,7 +2711,7 @@ export function computeDashboardBI(
       total_com_sugestao: qualCurr.totalComSugestao,
       percentual_excelencia: qualCurr.percentualExcelencia,
       mapeamento_nota_metodologica:
-        'Pergunta 1 ("Foi entregue no horário previsto?") gravada em avaliacao_entrega; Pergunta 2 ("O pedido foi entregue conforme solicitado?") gravada em avaliacao_qualidade; Pergunta 3 ("O funcionário foi educado?") gravada em avaliacao_agilidade. Registros históricos são preservados integralmente sem alteração retroativa.',
+        'Pergunta 1 ("Foi entregue no horário previsto?") gravada em avaliacao_entrega; Pergunta 2 ("O pedido foi entregue conforme solicitado?") gravada em avaliacao_qualidade; Pergunta 3 ("O funcionário foi educado?") gravada em avaliacao_agilidade. Notas nulas ou inválidas são ignoradas nas médias (exibidas como N/I) sem coerção para zero.',
       escala_utilizada: 'Ótimo (5 | >= 4,5) · Bom (3 ou 4 | 2,5 a 4,4) · Ruim (1 ou 2 | < 2,5)',
       p1_horario_previsto: {
         pergunta: '1. Foi entregue no horário previsto?',
@@ -2244,7 +2744,25 @@ export function computeDashboardBI(
   };
 }
 
-function sortAndFilterRows(
+// =============================================================================
+// DRILL-DOWNS ANALÍTICOS DIRETOS (ZERO RECOMPUTAÇÃO GLOBAL / PAGINAÇÃO REAL)
+// =============================================================================
+
+function resolveAllowlistedOrderBy(
+  sortBy: string | null,
+  sortDir: 'asc' | 'desc',
+  allowlist: Record<string, string>,
+  fallback: string
+): string {
+  if (!sortBy || !(sortBy in allowlist)) {
+    return fallback;
+  }
+  const colExpr = allowlist[sortBy];
+  const dirSql = sortDir === 'asc' ? 'ASC' : 'DESC';
+  return `${colExpr} ${dirSql}, ${fallback}`;
+}
+
+function paginateInMemory(
   rows: Array<Record<string, any>>,
   search: string | null,
   searchKeys: string[],
@@ -2257,11 +2775,8 @@ function sortAndFilterRows(
   let filtered = rows;
   if (search) {
     const q = search.toLowerCase();
-    filtered = rows.filter((row) =>
-      searchKeys.some((k) => String(row[k] ?? '').toLowerCase().includes(q))
-    );
+    filtered = rows.filter((row) => searchKeys.some((k) => String(row[k] ?? '').toLowerCase().includes(q)));
   }
-
   if (sortBy && filtered.length > 0 && sortBy in filtered[0]) {
     const dir = sortDir === 'asc' ? 1 : -1;
     filtered = [...filtered].sort((a, b) => {
@@ -2274,12 +2789,10 @@ function sortAndFilterRows(
       return String(va).localeCompare(String(vb), 'pt-BR') * dir;
     });
   }
-
   const total = filtered.length;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(page, totalPages);
   const sliced = exportAll ? filtered : filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
-
   return {
     total,
     page: exportAll ? 1 : safePage,
@@ -2289,10 +2802,17 @@ function sortAndFilterRows(
   };
 }
 
+function appendLikeSearch(where: string[], params: any[], search: string | null, exprs: string[]) {
+  if (!search) return;
+  const q = `%${search.toLowerCase()}%`;
+  where.push(`(${exprs.map((e) => `LOWER(COALESCE(CAST(${e} AS TEXT), '')) LIKE ?`).join(' OR ')})`);
+  for (let i = 0; i < exprs.length; i++) params.push(q);
+}
+
 export function queryBIDrilldown(
   db: DatabaseSync,
-  centralDb: DatabaseSync | null,
-  areaSiglaRaw: string,
+  _centralDb: DatabaseSync | null,
+  _areaSiglaRaw: string,
   params: BIDrilldownParams,
   options: { referenceDateIso?: string } = {}
 ): BIDrilldownResponse {
@@ -2300,7 +2820,7 @@ export function queryBIDrilldown(
   const kioskMode = params.kiosk_mode === true || String(params.kiosk_mode) === 'true';
   const search = parseOptStr(params.search);
   const sortBy = parseOptStr(params.sort_by);
-  const sortDir = params.sort_dir === 'asc' ? 'asc' : 'desc';
+  const sortDir: 'asc' | 'desc' = params.sort_dir === 'asc' ? 'asc' : 'desc';
   const exportAll = params.export_all === true || String(params.export_all) === 'true';
   const page = Math.max(1, parseOptInt(params.page) || 1);
   const pageSize = Math.min(200, Math.max(5, parseOptInt(params.page_size) || 25));
@@ -2309,7 +2829,7 @@ export function queryBIDrilldown(
     throw new Error('Detalhamento nominal bloqueado no Modo Gestão à Vista (TV) por conformidade LGPD.');
   }
 
-  const { dtIniStr, dtFimStr } = parseDateWindow(params.data_inicio, params.data_fim);
+  const { dtIniStr, dtFimStr } = parseDateWindow(params.data_inicio, params.data_fim, options.referenceDateIso);
   const startTs = `${dtIniStr} 00:00:00`;
   const endTs = `${dtFimStr} 23:59:59`;
   const grupoId = parseOptInt(params.grupo_id);
@@ -2319,188 +2839,24 @@ export function queryBIDrilldown(
   const statusRequisicao = parseOptStr(params.status_requisicao);
   const prioridade = parseOptStr(params.prioridade);
   const faixaVencimento = parseOptStr(params.faixa_vencimento);
+  const classificacaoAvaliacao = parseOptStr(params.classificacao_avaliacao);
 
-  // Para garantir 100% de consistência sem duplicação de cálculos, reutiliza computeDashboardBI(..., { isExport: true }) quando aplicável
+  // 1) PRODUTOS CRÍTICOS / ZERADOS / ABAIXO MÍNIMO / ESTOQUE ATUAL (SQL DIRETO + LIMIT/OFFSET)
   if (
     tipo === 'produtos_criticos' ||
     tipo === 'produtos_zerados' ||
     tipo === 'produtos_abaixo_minimo' ||
-    tipo === 'consumo_centros_custo' ||
-    tipo === 'curva_abc' ||
-    tipo === 'fornecedores' ||
-    tipo === 'avaliacoes_respondidas' ||
-    tipo === 'avaliacoes_sugestoes'
+    tipo === 'estoque_atual'
   ) {
-    const full = computeDashboardBI(db, centralDb, areaSiglaRaw, params, {
-      isExport: true,
-      referenceDateIso: options.referenceDateIso,
-    });
-
-    if (tipo === 'produtos_criticos' || tipo === 'produtos_zerados' || tipo === 'produtos_abaixo_minimo') {
-      const baseRows = full.produtos_criticos.filter((p) => {
-        if (tipo === 'produtos_zerados') return p.quantidade_atual <= 0.0001;
-        if (tipo === 'produtos_abaixo_minimo') return p.estoque_minimo > 0 && p.quantidade_atual < p.estoque_minimo - 0.0001;
-        return true;
-      });
-      const paged = sortAndFilterRows(
-        baseRows,
-        search,
-        ['codigo', 'nome', 'grupo_nome', 'localizacao'],
-        sortBy,
-        sortDir,
-        page,
-        pageSize,
-        exportAll
-      );
-      return {
-        tipo,
-        titulo:
-          tipo === 'produtos_zerados'
-            ? 'Produtos com Estoque Zerado'
-            : tipo === 'produtos_abaixo_minimo'
-            ? 'Produtos Abaixo do Estoque Mínimo'
-            : 'Produtos em Situação Crítica (Zerados ou Abaixo do Mínimo)',
-        origem_dados: 'Catálogo ativo de produtos (posição instantânea atual)',
-        columns: [
-          { key: 'codigo', label: 'Código', format: 'text' },
-          { key: 'nome', label: 'Produto', format: 'text' },
-          { key: 'grupo_nome', label: 'Grupo', format: 'text' },
-          { key: 'quantidade_atual', label: 'Saldo Atual', align: 'right', format: 'number' },
-          { key: 'estoque_minimo', label: 'Mínimo', align: 'right', format: 'number' },
-          { key: 'deficit', label: 'Déficit', align: 'right', format: 'number' },
-          { key: 'localizacao', label: 'Localização', format: 'text' },
-        ],
-        ...paged,
-      };
-    }
-
-    if (tipo === 'consumo_centros_custo') {
-      const paged = sortAndFilterRows(
-        full.consumo_centros_custo,
-        search,
-        ['codigo', 'nome', 'departamento'],
-        sortBy,
-        sortDir,
-        page,
-        pageSize,
-        exportAll
-      );
-      return {
-        tipo,
-        titulo: 'Consumo Líquido por Centro de Custo',
-        origem_dados: 'Movimentações de saída líquidas de devoluções/estornos no período',
-        columns: [
-          { key: 'codigo', label: 'Código', format: 'text' },
-          { key: 'nome', label: 'Centro de Custo', format: 'text' },
-          { key: 'departamento', label: 'Departamento', format: 'text' },
-          { key: 'movimentacoes', label: 'Movimentos', align: 'right', format: 'number' },
-          { key: 'quantidade', label: 'Quantidade', align: 'right', format: 'number' },
-          { key: 'valor', label: 'Valor (R$)', align: 'right', format: 'currency' },
-          { key: 'percentual', label: 'Part. (%)', align: 'right', format: 'number' },
-        ],
-        ...paged,
-      };
-    }
-
-    if (tipo === 'curva_abc') {
-      const paged = sortAndFilterRows(
-        full.curva_abc.itens,
-        search,
-        ['codigo', 'nome', 'grupo_nome', 'classe'],
-        sortBy,
-        sortDir,
-        page,
-        pageSize,
-        exportAll
-      );
-      return {
-        tipo,
-        titulo: `Curva ABC Completa de Consumo (Critério: ${full.curva_abc.criterio.toUpperCase()})`,
-        origem_dados: 'Movimentações líquidas de saída por produto no período',
-        columns: [
-          { key: 'classe', label: 'Classe', align: 'center', format: 'status' },
-          { key: 'codigo', label: 'Código', format: 'text' },
-          { key: 'nome', label: 'Produto', format: 'text' },
-          { key: 'grupo_nome', label: 'Grupo', format: 'text' },
-          { key: 'quantidade', label: 'Qtd Saída', align: 'right', format: 'number' },
-          { key: 'valor', label: 'Valor Saída', align: 'right', format: 'currency' },
-          { key: 'percentual', label: '% Indiv.', align: 'right', format: 'number' },
-          { key: 'acumulado_pct', label: '% Acum.', align: 'right', format: 'number' },
-          { key: 'saldo_atual', label: 'Saldo Atual', align: 'right', format: 'number' },
-        ],
-        ...paged,
-      };
-    }
-
-    if (tipo === 'fornecedores') {
-      const paged = sortAndFilterRows(
-        full.recebimentos_fornecedores.ranking_por_valor,
-        search,
-        ['nome'],
-        sortBy,
-        sortDir,
-        page,
-        pageSize,
-        exportAll
-      );
-      return {
-        tipo,
-        titulo: 'Desempenho Detalhado de Fornecedores no Período',
-        origem_dados: 'Notas fiscais e movimentações ativas de entrada no período',
-        columns: [
-          { key: 'nome', label: 'Fornecedor', format: 'text' },
-          { key: 'notas_count', label: 'Notas Fiscais', align: 'right', format: 'number' },
-          { key: 'itens_linhas', label: 'Itens (Linhas)', align: 'right', format: 'number' },
-          { key: 'entradas_qtd', label: 'Unidades', align: 'right', format: 'number' },
-          { key: 'valor_total', label: 'Valor Total', align: 'right', format: 'currency' },
-          { key: 'participacao_valor_pct', label: '% Valor', align: 'right', format: 'number' },
-        ],
-        ...paged,
-      };
-    }
-
-    if (tipo === 'avaliacoes_respondidas' || tipo === 'avaliacoes_sugestoes') {
-      const baseRows =
-        tipo === 'avaliacoes_sugestoes'
-          ? full.qualidade_atendimento.avaliacoes.filter((a) => Boolean(a.avaliacao_sugestao))
-          : full.qualidade_atendimento.avaliacoes;
-      const paged = sortAndFilterRows(
-        baseRows,
-        search,
-        ['numero_requisicao', 'centro_custo_nome', 'solicitante_nome', 'avaliacao_sugestao'],
-        sortBy,
-        sortDir,
-        page,
-        pageSize,
-        exportAll
-      );
-      return {
-        tipo,
-        titulo:
-          tipo === 'avaliacoes_sugestoes'
-            ? 'Avaliações com Sugestões / Observações Registradas'
-            : 'Todas as Avaliações Respondidas no Período',
-        origem_dados: 'Requisições entregues e avaliadas no período (P1=Horário, P2=Conforme, P3=Educação)',
-        columns: [
-          { key: 'numero_requisicao', label: 'Requisição', format: 'text' },
-          { key: 'centro_custo_nome', label: 'Setor', format: 'text' },
-          { key: 'solicitante_nome', label: 'Solicitante', format: 'text' },
-          { key: 'data_atendimento', label: 'Entrega', align: 'center', format: 'date' },
-          { key: 'conceito_horario_previsto', label: 'P1 Horário', align: 'center', format: 'status' },
-          { key: 'conceito_conforme_solicitado', label: 'P2 Conforme', align: 'center', format: 'status' },
-          { key: 'conceito_funcionario_educado', label: 'P3 Educação', align: 'center', format: 'status' },
-          { key: 'avaliacao_media', label: 'Média', align: 'right', format: 'number' },
-          { key: 'avaliacao_sugestao', label: 'Sugestão / Comentário', format: 'text' },
-        ],
-        ...paged,
-      };
-    }
-  }
-
-  // Consultas analíticas granulares específicas por tipo de drilldown
-  if (tipo === 'estoque_atual') {
     const where: string[] = ['p.ativo = 1', 'COALESCE(p.excluido, 0) = 0'];
     const pArgs: any[] = [];
+    if (tipo === 'produtos_zerados') {
+      where.push('p.quantidade_atual <= 0.0001');
+    } else if (tipo === 'produtos_abaixo_minimo') {
+      where.push('p.estoque_minimo > 0 AND p.quantidade_atual < p.estoque_minimo - 0.0001');
+    } else if (tipo === 'produtos_criticos') {
+      where.push('(p.quantidade_atual <= 0.0001 OR (p.estoque_minimo > 0 AND p.quantidade_atual < p.estoque_minimo - 0.0001))');
+    }
     if (grupoId) {
       where.push('p.grupo_id = ?');
       pArgs.push(grupoId);
@@ -2510,51 +2866,113 @@ export function queryBIDrilldown(
       pArgs.push(subgrupoId);
     }
     if (fornecedorId) {
-      where.push('(EXISTS (SELECT 1 FROM produto_fornecedores pf WHERE pf.produto_id = p.id AND pf.fornecedor_id = ?) OR EXISTS (SELECT 1 FROM lotes_estoque le WHERE le.produto_id = p.id AND le.fornecedor_id = ?))');
-      pArgs.push(fornecedorId, fornecedorId);
+      where.push(`(
+        EXISTS (SELECT 1 FROM produto_fornecedores pf WHERE pf.produto_id = p.id AND pf.fornecedor_id = ?)
+        OR EXISTS (SELECT 1 FROM lotes_estoque le WHERE le.produto_id = p.id AND le.fornecedor_id = ?)
+        OR EXISTS (SELECT 1 FROM movimentacoes m WHERE m.produto_id = p.id AND m.fornecedor_id = ?)
+      )`);
+      pArgs.push(fornecedorId, fornecedorId, fornecedorId);
     }
-    const rows = (db
+    appendLikeSearch(where, pArgs, search, ['p.codigo', 'p.nome', 'gp.nome', 'p.localizacao']);
+
+    const whereSql = where.join(' AND ');
+    const countRow = db
       .prepare(`
-        SELECT p.codigo, p.nome, COALESCE(gp.nome, 'Sem Grupo') as grupo_nome,
-               p.unidade_medida, p.quantidade_atual, p.estoque_minimo,
+        SELECT COUNT(*) as total
+        FROM produtos p
+        LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
+        WHERE ${whereSql}
+      `)
+      .get(...pArgs) as { total: number };
+    const total = Number(countRow?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = exportAll ? 1 : Math.min(page, totalPages);
+    const limitClause = exportAll ? '' : 'LIMIT ? OFFSET ?';
+    const limitParams = exportAll ? [] : [pageSize, (safePage - 1) * pageSize];
+
+    const orderBy = resolveAllowlistedOrderBy(
+      sortBy,
+      sortDir,
+      {
+        codigo: 'p.codigo',
+        nome: 'p.nome',
+        grupo_nome: "COALESCE(gp.nome, 'Sem Grupo')",
+        quantidade_atual: 'p.quantidade_atual',
+        estoque_minimo: 'p.estoque_minimo',
+        deficit: 'CASE WHEN p.estoque_minimo > p.quantidade_atual THEN p.estoque_minimo - p.quantidade_atual ELSE 0 END',
+        valor_unitario: 'COALESCE(p.valor_unitario, p.custo_unitario, 0)',
+        valor_total: 'ROUND(p.quantidade_atual * COALESCE(p.valor_unitario, p.custo_unitario, 0), 2)',
+        localizacao: "COALESCE(p.localizacao, '—')",
+      },
+      tipo === 'estoque_atual'
+        ? 'valor_total DESC, p.nome ASC'
+        : '(CASE WHEN p.estoque_minimo > 0 THEN p.quantidade_atual / p.estoque_minimo ELSE p.quantidade_atual END) ASC, deficit DESC, p.nome ASC'
+    );
+
+    const rows = db
+      .prepare(`
+        SELECT p.id, p.codigo, p.nome, p.unidade_medida,
+               COALESCE(gp.nome, 'Sem Grupo') as grupo_nome,
+               ROUND(p.quantidade_atual, 4) as quantidade_atual,
+               ROUND(p.estoque_minimo, 4) as estoque_minimo,
+               ROUND(CASE WHEN p.estoque_minimo > p.quantidade_atual THEN p.estoque_minimo - p.quantidade_atual ELSE 0 END, 4) as deficit,
                COALESCE(p.valor_unitario, p.custo_unitario, 0) as valor_unitario,
                ROUND(p.quantidade_atual * COALESCE(p.valor_unitario, p.custo_unitario, 0), 2) as valor_total,
                COALESCE(p.localizacao, '—') as localizacao
         FROM produtos p
         LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
-        WHERE ${where.join(' AND ')}
-        ORDER BY valor_total DESC, p.nome ASC
+        WHERE ${whereSql}
+        ORDER BY ${orderBy}
+        ${limitClause}
       `)
-      .all(...pArgs) as any[]);
+      .all(...pArgs, ...limitParams) as any[];
 
-    const paged = sortAndFilterRows(
-      rows,
-      search,
-      ['codigo', 'nome', 'grupo_nome', 'localizacao'],
-      sortBy,
-      sortDir,
-      page,
-      pageSize,
-      exportAll
-    );
     return {
       tipo,
-      titulo: 'Posição Atual de Valorização do Estoque',
-      origem_dados: 'Catálogo ativo de produtos (posição instantânea atual)',
-      columns: [
-        { key: 'codigo', label: 'Código', format: 'text' },
-        { key: 'nome', label: 'Produto', format: 'text' },
-        { key: 'grupo_nome', label: 'Grupo', format: 'text' },
-        { key: 'quantidade_atual', label: 'Saldo', align: 'right', format: 'number' },
-        { key: 'valor_unitario', label: 'Vlr. Unit.', align: 'right', format: 'currency' },
-        { key: 'valor_total', label: 'Vlr. Total', align: 'right', format: 'currency' },
-        { key: 'localizacao', label: 'Localização', format: 'text' },
-      ],
-      ...paged,
+      titulo:
+        tipo === 'produtos_zerados'
+          ? 'Produtos com Estoque Zerado'
+          : tipo === 'produtos_abaixo_minimo'
+          ? 'Produtos Abaixo do Estoque Mínimo'
+          : tipo === 'produtos_criticos'
+          ? 'Produtos em Situação Crítica (Zerados ou Abaixo do Mínimo)'
+          : 'Posição Atual de Valorização do Estoque',
+      origem_dados: 'Catálogo ativo de produtos (posição instantânea atual — consulta SQL direta)',
+      total,
+      page: safePage,
+      page_size: exportAll ? Math.max(1, total) : pageSize,
+      total_pages: exportAll ? 1 : totalPages,
+      columns:
+        tipo === 'estoque_atual'
+          ? [
+              { key: 'codigo', label: 'Código', format: 'text' },
+              { key: 'nome', label: 'Produto', format: 'text' },
+              { key: 'grupo_nome', label: 'Grupo', format: 'text' },
+              { key: 'quantidade_atual', label: 'Saldo', align: 'right', format: 'number' },
+              { key: 'valor_unitario', label: 'Vlr. Unit.', align: 'right', format: 'currency' },
+              { key: 'valor_total', label: 'Vlr. Total', align: 'right', format: 'currency' },
+              { key: 'localizacao', label: 'Localização', format: 'text' },
+            ]
+          : [
+              { key: 'codigo', label: 'Código', format: 'text' },
+              { key: 'nome', label: 'Produto', format: 'text' },
+              { key: 'grupo_nome', label: 'Grupo', format: 'text' },
+              { key: 'quantidade_atual', label: 'Saldo Atual', align: 'right', format: 'number' },
+              { key: 'estoque_minimo', label: 'Mínimo', align: 'right', format: 'number' },
+              { key: 'deficit', label: 'Déficit', align: 'right', format: 'number' },
+              { key: 'localizacao', label: 'Localização', format: 'text' },
+            ],
+      rows,
     };
   }
 
+  // 2) LOTES POR VALIDADE FEFO (SQL DIRETO)
   if (tipo === 'lotes_validade') {
+    const refIso =
+      options.referenceDateIso && /^\d{4}-\d{2}-\d{2}$/.test(options.referenceDateIso)
+        ? options.referenceDateIso
+        : new Date().toISOString().slice(0, 10);
+
     const where: string[] = ['le.quantidade_atual > 0', 'p.ativo = 1', 'COALESCE(p.excluido, 0) = 0'];
     const lArgs: any[] = [];
     if (grupoId) {
@@ -2572,27 +2990,31 @@ export function queryBIDrilldown(
     const rawLotes = db
       .prepare(`
         SELECT le.id, p.codigo as produto_codigo, p.nome as produto_nome, p.unidade_medida,
-               le.numero_lote, le.data_validade, le.quantidade_atual,
+               le.numero_lote, le.documento_referencia, le.data_validade, le.quantidade_atual,
                COALESCE(p.valor_unitario, p.custo_unitario, 0) as valor_unitario
         FROM lotes_estoque le
         JOIN produtos p ON le.produto_id = p.id
         WHERE ${where.join(' AND ')}
         ORDER BY CASE WHEN le.data_validade IS NULL OR TRIM(le.data_validade) = '' THEN 1 ELSE 0 END,
-                 le.data_validade ASC
+                 le.data_validade ASC, le.id ASC
       `)
       .all(...lArgs) as any[];
 
     const mapped = rawLotes
       .map((l) => {
-        const info = classifyLoteValidadeBI(l.data_validade, options.referenceDateIso);
+        const placeholder = isPlaceholderLote(l);
+        const info = classifyLoteValidadeBI(l.data_validade, refIso);
+        const statusValidade = placeholder ? 'sem_validade' : info.status_validade;
+        const diasParaVencer = placeholder ? null : info.dias_para_vencer;
         const q = round4(Number(l.quantidade_atual || 0));
         return {
+          id: Number(l.id),
           produto_codigo: l.produto_codigo,
           produto_nome: l.produto_nome,
           numero_lote: l.numero_lote,
-          data_validade: l.data_validade || 'Sem validade',
-          dias_para_vencer: info.dias_para_vencer,
-          status_validade: info.status_validade,
+          data_validade: placeholder || statusValidade === 'sem_validade' ? 'Sem validade' : l.data_validade,
+          dias_para_vencer: diasParaVencer,
+          status_validade: statusValidade,
           quantidade_atual: q,
           unidade_medida: l.unidade_medida,
           valor_em_risco: round2(q * Number(l.valor_unitario || 0)),
@@ -2600,7 +3022,7 @@ export function queryBIDrilldown(
       })
       .filter((l) => (!faixaVencimento ? true : l.status_validade === faixaVencimento));
 
-    const paged = sortAndFilterRows(
+    const paged = paginateInMemory(
       mapped,
       search,
       ['produto_codigo', 'produto_nome', 'numero_lote', 'status_validade'],
@@ -2628,12 +3050,59 @@ export function queryBIDrilldown(
     };
   }
 
+  // 3) ENTRADAS E SAÍDAS DO PERÍODO (KARDEX PURO COM LIMIT/OFFSET SQL)
   if (tipo === 'entradas_periodo' || tipo === 'saidas_periodo') {
     const movW = buildMovWhereClause({ startTs, endTs, grupoId, subgrupoId, centroCustoId, fornecedorId });
-    const tipoClause = tipo === 'entradas_periodo' ? "m.tipo IN ('entrada', 'estorno_entrada')" : "m.tipo IN ('saida', 'estorno_saida')";
+    const where: string[] = [
+      tipo === 'entradas_periodo' ? "m.tipo IN ('entrada', 'estorno_entrada')" : "m.tipo IN ('saida', 'estorno_saida')",
+      movW.sql,
+    ];
+    const mArgs = [...movW.params];
+    appendLikeSearch(where, mArgs, search, [
+      'p.codigo',
+      'p.nome',
+      'm.documento_referencia',
+      'cc.nome',
+      'COALESCE(f.nome_fantasia, f.razao_social)',
+      'm.motivo_diverso',
+    ]);
+    const whereSql = where.join(' AND ');
+
+    const countRow = db
+      .prepare(`
+        SELECT COUNT(*) as total
+        FROM movimentacoes m
+        JOIN produtos p ON m.produto_id = p.id
+        LEFT JOIN centros_custo cc ON m.centro_custo_id = cc.id
+        LEFT JOIN fornecedores f ON m.fornecedor_id = f.id
+        WHERE ${whereSql}
+      `)
+      .get(...mArgs) as { total: number };
+    const total = Number(countRow?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = exportAll ? 1 : Math.min(page, totalPages);
+    const limitClause = exportAll ? '' : 'LIMIT ? OFFSET ?';
+    const limitParams = exportAll ? [] : [pageSize, (safePage - 1) * pageSize];
+
+    const orderBy = resolveAllowlistedOrderBy(
+      sortBy,
+      sortDir,
+      {
+        data_movimentacao: 'datetime(m.data_movimentacao)',
+        produto_codigo: 'p.codigo',
+        produto_nome: 'p.nome',
+        origem: "COALESCE(m.motivo_diverso, CASE WHEN m.tipo = 'entrada' THEN 'Entrada' ELSE 'Saída' END)",
+        documento_referencia: "COALESCE(m.documento_referencia, '—')",
+        centro_custo_nome: "COALESCE(cc.nome, '—')",
+        quantidade: 'm.quantidade',
+        valor_total: 'ROUND(m.quantidade * COALESCE(m.valor_unitario, p.valor_unitario, p.custo_unitario, 0), 2)',
+      },
+      'datetime(m.data_movimentacao) DESC, m.id DESC'
+    );
+
     const rows = db
       .prepare(`
-        SELECT m.data_movimentacao, m.tipo, p.codigo as produto_codigo, p.nome as produto_nome,
+        SELECT m.id, m.data_movimentacao, m.tipo, p.codigo as produto_codigo, p.nome as produto_nome,
                m.quantidade, p.unidade_medida,
                ROUND(m.quantidade * COALESCE(m.valor_unitario, p.valor_unitario, p.custo_unitario, 0), 2) as valor_total,
                COALESCE(m.documento_referencia, '—') as documento_referencia,
@@ -2644,25 +3113,20 @@ export function queryBIDrilldown(
         JOIN produtos p ON m.produto_id = p.id
         LEFT JOIN centros_custo cc ON m.centro_custo_id = cc.id
         LEFT JOIN fornecedores f ON m.fornecedor_id = f.id
-        WHERE ${tipoClause} AND ${movW.sql}
-        ORDER BY datetime(m.data_movimentacao) DESC, m.id DESC
+        WHERE ${whereSql}
+        ORDER BY ${orderBy}
+        ${limitClause}
       `)
-      .all(...movW.params) as any[];
+      .all(...mArgs, ...limitParams) as any[];
 
-    const paged = sortAndFilterRows(
-      rows,
-      search,
-      ['produto_codigo', 'produto_nome', 'documento_referencia', 'centro_custo_nome', 'fornecedor_nome', 'origem'],
-      sortBy,
-      sortDir,
-      page,
-      pageSize,
-      exportAll
-    );
     return {
       tipo,
       titulo: tipo === 'entradas_periodo' ? 'Entradas e Estornos no Período' : 'Saídas e Devoluções no Período',
-      origem_dados: 'Tabela movimentacoes (Kardex analítico do período)',
+      origem_dados: 'Tabela movimentacoes (Kardex puro do período)',
+      total,
+      page: safePage,
+      page_size: exportAll ? Math.max(1, total) : pageSize,
+      total_pages: exportAll ? 1 : totalPages,
       columns: [
         { key: 'data_movimentacao', label: 'Data/Hora', align: 'center', format: 'date' },
         { key: 'produto_codigo', label: 'Código', format: 'text' },
@@ -2673,27 +3137,283 @@ export function queryBIDrilldown(
         { key: 'quantidade', label: 'Qtd', align: 'right', format: 'number' },
         { key: 'valor_total', label: 'Valor (R$)', align: 'right', format: 'currency' },
       ],
+      rows,
+    };
+  }
+
+  // 4) CONSUMO POR CENTROS DE CUSTO (CONSULTA DEDICADA AO KARDEX)
+  if (tipo === 'consumo_centros_custo') {
+    const movW = buildMovWhereClause({ startTs, endTs, grupoId, subgrupoId, centroCustoId, fornecedorId });
+    const rowsRaw = db
+      .prepare(`
+        SELECT m.centro_custo_id as id, m.tipo, m.motivo_diverso, m.quantidade,
+               COALESCE(m.valor_unitario, p.valor_unitario, p.custo_unitario, 0) as valor_unit,
+               cc.codigo, cc.nome, cc.departamento
+        FROM movimentacoes m
+        JOIN produtos p ON m.produto_id = p.id
+        JOIN centros_custo cc ON m.centro_custo_id = cc.id
+        WHERE m.centro_custo_id IS NOT NULL
+          AND (m.tipo IN ('saida', 'estorno_saida') OR (m.tipo = 'entrada' AND LOWER(COALESCE(m.motivo_diverso, '')) LIKE '%devolu%' AND LOWER(COALESCE(m.motivo_diverso, '')) LIKE '%setor%'))
+          AND ${movW.sql}
+      `)
+      .all(...movW.params) as any[];
+
+    const ccAgg = new Map<number, { id: number; codigo: string; nome: string; departamento: string; movimentacoes: number; quantidade: number; valor: number }>();
+    for (const m of rowsRaw) {
+      const cid = Number(m.id);
+      const q = round4(Number(m.quantidade || 0));
+      const v = round2(q * Number(m.valor_unit || 0));
+      const cPrev = ccAgg.get(cid) || {
+        id: cid,
+        codigo: m.codigo || '',
+        nome: m.nome,
+        departamento: m.departamento || '',
+        movimentacoes: 0,
+        quantidade: 0,
+        valor: 0,
+      };
+      if (m.tipo === 'saida') {
+        cPrev.movimentacoes += 1;
+        cPrev.quantidade = round4(cPrev.quantidade + q);
+        cPrev.valor = round2(cPrev.valor + v);
+      } else if (m.tipo === 'estorno_saida' || isDevSetor(m)) {
+        cPrev.quantidade = Math.max(0, round4(cPrev.quantidade - q));
+        cPrev.valor = Math.max(0, round2(cPrev.valor - v));
+      }
+      ccAgg.set(cid, cPrev);
+    }
+    const validCC = Array.from(ccAgg.values()).filter((c) => c.quantidade > 0 || c.valor > 0);
+    const totalV = validCC.reduce((s, c) => s + c.valor, 0);
+    const totalQ = validCC.reduce((s, c) => s + c.quantidade, 0);
+    const list = validCC
+      .map((c) => ({
+        ...c,
+        percentual: totalV > 0 ? round2((c.valor / totalV) * 100) : totalQ > 0 ? round2((c.quantidade / totalQ) * 100) : 0,
+      }))
+      .sort((a, b) => b.valor - a.valor || b.quantidade - a.quantidade);
+
+    const paged = paginateInMemory(list, search, ['codigo', 'nome', 'departamento'], sortBy, sortDir, page, pageSize, exportAll);
+    return {
+      tipo,
+      titulo: 'Consumo Líquido por Centro de Custo',
+      origem_dados: 'Movimentações reais do Kardex líquidas de devoluções/estornos no período',
+      columns: [
+        { key: 'codigo', label: 'Código', format: 'text' },
+        { key: 'nome', label: 'Centro de Custo', format: 'text' },
+        { key: 'departamento', label: 'Departamento', format: 'text' },
+        { key: 'movimentacoes', label: 'Movimentos', align: 'right', format: 'number' },
+        { key: 'quantidade', label: 'Quantidade', align: 'right', format: 'number' },
+        { key: 'valor', label: 'Valor (R$)', align: 'right', format: 'currency' },
+        { key: 'percentual', label: 'Part. (%)', align: 'right', format: 'number' },
+      ],
       ...paged,
     };
   }
 
+  // 5) CURVA ABC (CONSULTA DEDICADA AO KARDEX PURO)
+  if (tipo === 'curva_abc') {
+    const movW = buildMovWhereClause({ startTs, endTs, grupoId, subgrupoId, centroCustoId, fornecedorId });
+    const rowsRaw = db
+      .prepare(`
+        SELECT m.produto_id, m.tipo, m.motivo_diverso, m.quantidade,
+               COALESCE(m.valor_unitario, p.valor_unitario, p.custo_unitario, 0) as valor_unit,
+               p.codigo, p.nome, p.unidade_medida, p.quantidade_atual as saldo_atual,
+               COALESCE(gp.nome, 'Sem Grupo') as grupo_nome
+        FROM movimentacoes m
+        JOIN produtos p ON m.produto_id = p.id
+        LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
+        WHERE (m.tipo IN ('saida', 'estorno_saida') OR (m.tipo = 'entrada' AND LOWER(COALESCE(m.motivo_diverso, '')) LIKE '%devolu%' AND LOWER(COALESCE(m.motivo_diverso, '')) LIKE '%setor%'))
+          AND ${movW.sql}
+      `)
+      .all(...movW.params) as any[];
+
+    const prodMap = new Map<number, { produto_id: number; codigo: string; nome: string; unidade_medida: string; grupo_nome: string; quantidade: number; valor: number; saldo_atual: number }>();
+    for (const m of rowsRaw) {
+      const pid = Number(m.produto_id);
+      const q = round4(Number(m.quantidade || 0));
+      const v = round2(q * Number(m.valor_unit || 0));
+      const pPrev = prodMap.get(pid) || {
+        produto_id: pid,
+        codigo: m.codigo,
+        nome: m.nome,
+        unidade_medida: m.unidade_medida,
+        grupo_nome: m.grupo_nome,
+        quantidade: 0,
+        valor: 0,
+        saldo_atual: round4(Number(m.saldo_atual || 0)),
+      };
+      if (m.tipo === 'saida') {
+        pPrev.quantidade = round4(pPrev.quantidade + q);
+        pPrev.valor = round2(pPrev.valor + v);
+      } else if (m.tipo === 'estorno_saida' || isDevSetor(m)) {
+        pPrev.quantidade = Math.max(0, round4(pPrev.quantidade - q));
+        pPrev.valor = Math.max(0, round2(pPrev.valor - v));
+      }
+      prodMap.set(pid, pPrev);
+    }
+
+    const consumoList = Array.from(prodMap.values()).filter((p) => p.quantidade > 0 || p.valor > 0);
+    const totalValor = consumoList.reduce((s, p) => s + p.valor, 0);
+    const criterio: 'valor' | 'quantidade' = totalValor > 0 ? 'valor' : 'quantidade';
+    const baseTotal = criterio === 'valor' ? totalValor : consumoList.reduce((s, p) => s + p.quantidade, 0);
+    consumoList.sort((a, b) => (criterio === 'valor' ? b.valor - a.valor || b.quantidade - a.quantidade : b.quantidade - a.quantidade));
+
+    let acum = 0;
+    let countA = 0;
+    const abcAll = consumoList.map((item) => {
+      const pct = baseTotal > 0 ? round2(((criterio === 'valor' ? item.valor : item.quantidade) / baseTotal) * 100) : 0;
+      acum = Math.min(100, round2(acum + pct));
+      let classe: 'A' | 'B' | 'C' = 'C';
+      if (acum <= 80 || countA === 0) {
+        classe = 'A';
+        countA++;
+      } else if (acum <= 95) {
+        classe = 'B';
+      }
+      return { ...item, percentual: pct, acumulado_pct: acum, classe };
+    });
+
+    const paged = paginateInMemory(abcAll, search, ['codigo', 'nome', 'grupo_nome', 'classe'], sortBy, sortDir, page, pageSize, exportAll);
+    return {
+      tipo,
+      titulo: `Curva ABC Completa de Consumo (Critério: ${criterio.toUpperCase()})`,
+      origem_dados: 'Movimentações líquidas reais do Kardex por produto no período',
+      columns: [
+        { key: 'classe', label: 'Classe', align: 'center', format: 'status' },
+        { key: 'codigo', label: 'Código', format: 'text' },
+        { key: 'nome', label: 'Produto', format: 'text' },
+        { key: 'grupo_nome', label: 'Grupo', format: 'text' },
+        { key: 'quantidade', label: 'Qtd Saída', align: 'right', format: 'number' },
+        { key: 'valor', label: 'Valor Saída', align: 'right', format: 'currency' },
+        { key: 'percentual', label: '% Indiv.', align: 'right', format: 'number' },
+        { key: 'acumulado_pct', label: '% Acum.', align: 'right', format: 'number' },
+        { key: 'saldo_atual', label: 'Saldo Atual', align: 'right', format: 'number' },
+      ],
+      ...paged,
+    };
+  }
+
+  // 6) REQUISIÇÕES E AVALIAÇÕES PENDENTES (CONSULTA DIRETA + PAGINAÇÃO REAL)
   if (tipo === 'requisicoes' || tipo === 'avaliacoes_pendentes') {
-    const reqRows = computeRequisitionsSummary(db, {
+    const reqW = buildReqWhereClause({
       startTs,
       endTs,
+      dateColumn: tipo === 'avaliacoes_pendentes' ? 'COALESCE(r.data_atendimento, r.data_solicitacao)' : 'data_solicitacao',
       grupoId,
       subgrupoId,
       centroCustoId,
       fornecedorId,
-      statusRequisicao: tipo === 'avaliacoes_pendentes' ? 'atendida' : statusRequisicao,
+      statusRequisicao: tipo === 'avaliacoes_pendentes' ? null : statusRequisicao,
       prioridade,
     });
 
-    let mapped = reqRows.map((r) => {
+    const where: string[] = [reqW.sql];
+    const rArgs: any[] = [...reqW.params];
+    if (tipo === 'avaliacoes_pendentes') {
+      where.push("LOWER(r.status) IN ('atendida', 'aprovada_atendida', 'parcial')");
+      where.push("(r.avaliacao_status IS NULL OR r.avaliacao_status != 'avaliado')");
+    }
+    appendLikeSearch(where, rArgs, search, ['r.numero_requisicao', "COALESCE(cc.nome, r.centro_custo_nome, 'Sem Setor')", 'r.status', 'r.prioridade']);
+    const whereSql = where.join(' AND ');
+
+    const countRow = db
+      .prepare(`
+        SELECT COUNT(*) as total
+        FROM requisicoes r
+        LEFT JOIN centros_custo cc ON r.centro_custo_id = cc.id
+        WHERE ${whereSql}
+      `)
+      .get(...rArgs) as { total: number };
+    const total = Number(countRow?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = exportAll ? 1 : Math.min(page, totalPages);
+    const limitClause = exportAll ? '' : 'LIMIT ? OFFSET ?';
+    const limitParams = exportAll ? [] : [pageSize, (safePage - 1) * pageSize];
+
+    const orderBy = resolveAllowlistedOrderBy(
+      sortBy,
+      sortDir,
+      {
+        numero_requisicao: 'r.numero_requisicao',
+        data_solicitacao: 'datetime(r.data_solicitacao)',
+        centro_custo_nome: "COALESCE(cc.nome, r.centro_custo_nome, 'Sem Setor')",
+        prioridade: 'r.prioridade',
+        status: 'r.status',
+      },
+      'datetime(r.data_solicitacao) DESC, r.id DESC'
+    );
+
+    const pageReqs = db
+      .prepare(`
+        SELECT r.id, r.numero_requisicao, r.data_solicitacao, r.data_atendimento,
+               COALESCE(cc.nome, r.centro_custo_nome, 'Sem Setor') as cc_nome,
+               LOWER(COALESCE(r.status, 'aguardando_atendimento')) as status,
+               LOWER(COALESCE(r.prioridade, 'normal')) as prioridade
+        FROM requisicoes r
+        LEFT JOIN centros_custo cc ON r.centro_custo_id = cc.id
+        WHERE ${whereSql}
+        ORDER BY ${orderBy}
+        ${limitClause}
+      `)
+      .all(...rArgs, ...limitParams) as any[];
+
+    const itemStatsMap = new Map<number, { qtd_linhas: number; soma_sol: number; soma_atend: number }>();
+    const entregaMap = new Map<number, string>();
+    if (pageReqs.length > 0) {
+      const idPlaceholders = pageReqs.map(() => '?').join(',');
+      const ids = pageReqs.map((r) => Number(r.id));
+      const itFilter = [];
+      const itParams: any[] = [...ids];
+      if (grupoId) {
+        itFilter.push('p.grupo_id = ?');
+        itParams.push(grupoId);
+      }
+      if (subgrupoId) {
+        itFilter.push('p.subgrupo_id = ?');
+        itParams.push(subgrupoId);
+      }
+      const extraJoin = grupoId || subgrupoId ? 'JOIN produtos p ON ir.produto_id = p.id' : '';
+      const extraAnd = itFilter.length > 0 ? `AND ${itFilter.join(' AND ')}` : '';
+      const itRows = db
+        .prepare(`
+          SELECT ir.requisicao_id, COUNT(*) as qtd_linhas,
+                 COALESCE(SUM(ir.quantidade_solicitada), 0) as soma_sol,
+                 COALESCE(SUM(ir.quantidade_atendida), 0) as soma_atend
+          FROM itens_requisicao ir
+          ${extraJoin}
+          WHERE ir.requisicao_id IN (${idPlaceholders}) ${extraAnd}
+          GROUP BY ir.requisicao_id
+        `)
+        .all(...itParams) as any[];
+      for (const ir of itRows) {
+        itemStatsMap.set(Number(ir.requisicao_id), {
+          qtd_linhas: Number(ir.qtd_linhas || 0),
+          soma_sol: round4(Number(ir.soma_sol || 0)),
+          soma_atend: round4(Number(ir.soma_atend || 0)),
+        });
+      }
+
+      const hrRows = db
+        .prepare(`
+          SELECT requisicao_id, MAX(data_registro) as dt_ent
+          FROM historico_requisicoes
+          WHERE requisicao_id IN (${idPlaceholders}) AND acao = 'entrega_material'
+          GROUP BY requisicao_id
+        `)
+        .all(...ids) as any[];
+      for (const hr of hrRows) {
+        if (hr.dt_ent) entregaMap.set(Number(hr.requisicao_id), hr.dt_ent);
+      }
+    }
+
+    const mapped = pageReqs.map((r) => {
       const meta = STATUS_META[r.status] || { label: r.status, categoria: 'aberta' };
+      const stRaw = r.status;
+      const stats = itemStatsMap.get(Number(r.id)) || { qtd_linhas: 0, soma_sol: 0, soma_atend: 0 };
+      const isEff = isConcludedStatus(stRaw) || stRaw === 'em_separacao';
       const t1 = parseTimestampMs(r.data_solicitacao);
-      const t2 = parseTimestampMs(r.data_atendimento);
-      const leadH = isConcludedStatus(r.status) && t1 && t2 && t2 >= t1 ? round2((t2 - t1) / 3600000) : null;
+      const t2 = parseTimestampMs(entregaMap.get(Number(r.id)) || r.data_atendimento);
+      const leadH = isConcludedStatus(stRaw) && t1 && t2 && t2 >= t1 ? round2((t2 - t1) / 3600000) : null;
       return {
         id: r.id,
         numero_requisicao: r.numero_requisicao,
@@ -2701,47 +3421,26 @@ export function queryBIDrilldown(
         data_atendimento: r.data_atendimento,
         centro_custo_nome: r.cc_nome,
         status: meta.label,
-        status_raw: r.status,
+        status_raw: stRaw,
         prioridade: r.prioridade === 'urgente' ? 'Urgente' : 'Normal',
-        qtd_linhas_itens: r.qtd_linhas_itens,
-        soma_solicitada: round4(Number(r.soma_solicitada || 0)),
-        soma_atendida: round4(Number(r.soma_atendida || 0)),
+        qtd_linhas_itens: stats.qtd_linhas,
+        soma_solicitada: stats.soma_sol,
+        soma_atendida: isEff ? stats.soma_atend : 0,
         lead_time_horas: leadH,
       };
     });
 
-    if (tipo === 'avaliacoes_pendentes') {
-      const pendentesIds = new Set(
-        (
-          db
-            .prepare(`
-              SELECT r.id FROM requisicoes r
-              WHERE LOWER(r.status) IN ('atendida', 'aprovada_atendida', 'parcial')
-                AND (r.avaliacao_status IS NULL OR r.avaliacao_status != 'avaliado')
-            `)
-            .all() as any[]
-        ).map((x) => Number(x.id))
-      );
-      mapped = mapped.filter((m) => pendentesIds.has(Number(m.id)));
-    }
-
-    const paged = sortAndFilterRows(
-      mapped,
-      search,
-      ['numero_requisicao', 'centro_custo_nome', 'status', 'prioridade'],
-      sortBy,
-      sortDir,
-      page,
-      pageSize,
-      exportAll
-    );
     return {
       tipo,
       titulo:
         tipo === 'avaliacoes_pendentes'
           ? 'Requisições Entregues Pendentes de Avaliação (Opcional)'
           : 'Detalhamento de Requisições no Período',
-      origem_dados: 'Tabela requisicoes e itens_requisicao (em_separacao exibida como aberta)',
+      origem_dados: 'Tabela requisicoes e itens_requisicao (rascunhos e em_separacao não contam como entregues)',
+      total,
+      page: safePage,
+      page_size: exportAll ? Math.max(1, total) : pageSize,
+      total_pages: exportAll ? 1 : totalPages,
       columns: [
         { key: 'numero_requisicao', label: 'Requisição', format: 'text' },
         { key: 'data_solicitacao', label: 'Solicitação', align: 'center', format: 'date' },
@@ -2752,15 +3451,100 @@ export function queryBIDrilldown(
         { key: 'soma_atendida', label: 'Qtd Atend.', align: 'right', format: 'number' },
         { key: 'lead_time_horas', label: 'Lead Time (h)', align: 'right', format: 'number' },
       ],
+      rows: mapped,
+    };
+  }
+
+  // 7) DIVERGÊNCIAS ENTRE REQUISIÇÕES E KARDEX (EXCLUSIVO PARA AUDITORIA — NÃO SOMA NO KARDEX)
+  if (tipo === 'divergencias_movimentacao') {
+    const div = computeDivergenciasMovimentacao(db, {
+      startTs,
+      endTs,
+      grupoId,
+      subgrupoId,
+      centroCustoId,
+      fornecedorId,
+      statusRequisicao,
+      prioridade,
+    });
+    const rowsFormatted = div.itens.map((it) => ({
+      ...it,
+      tipo_label: it.tipo_divergencia === 'sem_movimentacao_kardex' ? 'SEM MOVIMENTAÇÃO' : 'DIFERENÇA DE QTD',
+    }));
+    const paged = paginateInMemory(
+      rowsFormatted,
+      search,
+      ['numero_requisicao', 'produto_codigo', 'produto_nome', 'centro_custo_nome', 'status', 'tipo_label'],
+      sortBy,
+      sortDir,
+      page,
+      pageSize,
+      exportAll
+    );
+    return {
+      tipo,
+      titulo: 'Divergências entre Requisições Atendidas e Saídas Reais no Kardex',
+      origem_dados: 'Comparativo direto itens_requisicao × movimentacoes (somente leitura; não altera saldos)',
+      columns: [
+        { key: 'numero_requisicao', label: 'Requisição', format: 'text' },
+        { key: 'data_referencia', label: 'Data Ref.', align: 'center', format: 'date' },
+        { key: 'centro_custo_nome', label: 'Setor', format: 'text' },
+        { key: 'produto_codigo', label: 'Cód.', format: 'text' },
+        { key: 'produto_nome', label: 'Produto', format: 'text' },
+        { key: 'quantidade_requisicao', label: 'Qtd Req.', align: 'right', format: 'number' },
+        { key: 'quantidade_kardex_liquida', label: 'Qtd Kardex', align: 'right', format: 'number' },
+        { key: 'diferenca_estimada', label: 'Diferença', align: 'right', format: 'number' },
+        { key: 'valor_estimado', label: 'Impacto Est.', align: 'right', format: 'currency' },
+        { key: 'tipo_label', label: 'Ocorrência', align: 'center', format: 'status' },
+      ],
       ...paged,
     };
   }
 
+  // 8) RECEBIMENTOS NF E RANKING DE FORNECEDORES (SQL DIRETO)
   if (tipo === 'recebimentos_nf') {
     const nfW = buildNfWhereClause({ startTs, endTs, grupoId, subgrupoId, centroCustoId, fornecedorId });
+    const where: string[] = [nfW.sql];
+    const args = [...nfW.params];
+    appendLikeSearch(where, args, search, [
+      'nf.numero_documento',
+      "COALESCE(f.nome_fantasia, f.razao_social, nf.fornecedor_nome, 'Não informado')",
+      'nf.situacao',
+    ]);
+    const whereSql = where.join(' AND ');
+
+    const countRow = db
+      .prepare(`
+        SELECT COUNT(*) as total
+        FROM notas_fiscais nf
+        LEFT JOIN fornecedores f ON nf.fornecedor_id = f.id
+        WHERE ${whereSql}
+      `)
+      .get(...args) as { total: number };
+    const total = Number(countRow?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = exportAll ? 1 : Math.min(page, totalPages);
+    const limitClause = exportAll ? '' : 'LIMIT ? OFFSET ?';
+    const limitParams = exportAll ? [] : [pageSize, (safePage - 1) * pageSize];
+
+    const orderBy = resolveAllowlistedOrderBy(
+      sortBy,
+      sortDir,
+      {
+        numero_documento: 'nf.numero_documento',
+        data_emissao: 'datetime(nf.data_emissao)',
+        data_referencia_recebimento: `datetime(${NF_REF_DATE_EXPR})`,
+        fornecedor_nome: "COALESCE(f.nome_fantasia, f.razao_social, nf.fornecedor_nome, 'Não informado')",
+        situacao: 'nf.situacao',
+      },
+      `datetime(${NF_REF_DATE_EXPR}) DESC, nf.id DESC`
+    );
+
     const rows = db
       .prepare(`
-        SELECT nf.numero_documento, nf.data_emissao, UPPER(COALESCE(nf.situacao, 'ABERTA')) as situacao,
+        SELECT nf.id, nf.numero_documento, nf.data_emissao, nf.fechada_em,
+               ${NF_REF_DATE_EXPR} as data_referencia_recebimento,
+               UPPER(COALESCE(nf.situacao, 'ABERTA')) as situacao,
                COALESCE(f.nome_fantasia, f.razao_social, nf.fornecedor_nome, 'Não informado') as fornecedor_nome,
                COALESCE((
                  SELECT COUNT(*) FROM movimentacoes m
@@ -2780,35 +3564,253 @@ export function queryBIDrilldown(
                ), 0) as valor_total
         FROM notas_fiscais nf
         LEFT JOIN fornecedores f ON nf.fornecedor_id = f.id
-        WHERE ${nfW.sql}
-        ORDER BY datetime(nf.data_emissao) DESC, nf.id DESC
+        WHERE ${whereSql}
+        ORDER BY ${orderBy}
+        ${limitClause}
       `)
-      .all(...nfW.params) as any[];
+      .all(...args, ...limitParams) as any[];
 
-    const paged = sortAndFilterRows(
-      rows,
-      search,
-      ['numero_documento', 'fornecedor_nome', 'situacao'],
-      sortBy,
-      sortDir,
-      page,
-      pageSize,
-      exportAll
-    );
     return {
       tipo,
       titulo: 'Notas Fiscais de Recebimento no Período',
-      origem_dados: 'Tabela notas_fiscais e itens ativos em movimentacoes (sem dados de inspeção de qualidade no schema)',
+      origem_dados: 'notas_fiscais (data real de recebimento/fechamento) e itens ativos em movimentacoes',
+      total,
+      page: safePage,
+      page_size: exportAll ? Math.max(1, total) : pageSize,
+      total_pages: exportAll ? 1 : totalPages,
       columns: [
         { key: 'numero_documento', label: 'Nota Fiscal', format: 'text' },
-        { key: 'data_emissao', label: 'Emissão', align: 'center', format: 'date' },
+        { key: 'data_referencia_recebimento', label: 'Receb./Fecham.', align: 'center', format: 'date' },
+        { key: 'data_emissao', label: 'Emissão NF', align: 'center', format: 'date' },
         { key: 'fornecedor_nome', label: 'Fornecedor', format: 'text' },
         { key: 'situacao', label: 'Situação NF', align: 'center', format: 'status' },
         { key: 'total_itens', label: 'Itens', align: 'right', format: 'number' },
         { key: 'total_unidades', label: 'Unidades', align: 'right', format: 'number' },
         { key: 'valor_total', label: 'Valor (R$)', align: 'right', format: 'currency' },
       ],
+      rows,
+    };
+  }
+
+  if (tipo === 'fornecedores') {
+    const nfW = buildNfWhereClause({ startTs, endTs, grupoId, subgrupoId, centroCustoId, fornecedorId });
+    const nfRows = db
+      .prepare(`
+        SELECT nf.id, nf.fornecedor_id, UPPER(COALESCE(nf.situacao, 'ABERTA')) as situacao,
+               COALESCE(f.nome_fantasia, f.razao_social, nf.fornecedor_nome, 'Fornecedor Não Informado') as fornecedor_nome
+        FROM notas_fiscais nf
+        LEFT JOIN fornecedores f ON nf.fornecedor_id = f.id
+        WHERE ${nfW.sql}
+      `)
+      .all(...nfW.params) as any[];
+
+    let itemSql = `
+      SELECT m.nota_fiscal_id, m.fornecedor_id, m.quantidade,
+             COALESCE(m.valor_unitario, p.valor_unitario, p.custo_unitario, 0) as valor_unit,
+             COALESCE(f.nome_fantasia, f.razao_social, nf.fornecedor_nome, 'Fornecedor Não Informado') as fornecedor_nome,
+             UPPER(COALESCE(nf.situacao, 'ABERTA')) as situacao
+      FROM movimentacoes m
+      JOIN notas_fiscais nf ON m.nota_fiscal_id = nf.id
+      JOIN produtos p ON m.produto_id = p.id
+      LEFT JOIN fornecedores f ON COALESCE(nf.fornecedor_id, m.fornecedor_id) = f.id
+      WHERE m.tipo = 'entrada'
+        AND COALESCE(m.motivo_diverso, '') NOT IN ('Entrada corrigida (estornada)', 'Entrada corrigida (item removido)')
+        AND ${nfW.sql}
+    `;
+    const iArgs = [...nfW.params];
+    if (grupoId) {
+      itemSql += ' AND p.grupo_id = ?';
+      iArgs.push(grupoId);
+    }
+    if (subgrupoId) {
+      itemSql += ' AND p.subgrupo_id = ?';
+      iArgs.push(subgrupoId);
+    }
+    const items = db.prepare(itemSql).all(...iArgs) as any[];
+
+    const nfMetaMap = new Map<number, any>();
+    const fAgg = new Map<string, { nome: string; nfSet: Set<number>; fechSet: Set<number>; abSet: Set<number>; itens_linhas: number; entradas_qtd: number; valor_total: number }>();
+    for (const nf of nfRows) {
+      nfMetaMap.set(Number(nf.id), nf);
+      const key = nf.fornecedor_id ? `id:${nf.fornecedor_id}` : `nome:${String(nf.fornecedor_nome).toLowerCase()}`;
+      const e = fAgg.get(key) || { nome: nf.fornecedor_nome, nfSet: new Set(), fechSet: new Set(), abSet: new Set(), itens_linhas: 0, entradas_qtd: 0, valor_total: 0 };
+      const id = Number(nf.id);
+      e.nfSet.add(id);
+      if (nf.situacao === 'FECHADA') e.fechSet.add(id);
+      else e.abSet.add(id);
+      fAgg.set(key, e);
+    }
+    let totalValor = 0;
+    for (const it of items) {
+      const q = round4(Number(it.quantidade || 0));
+      const v = round2(q * Number(it.valor_unit || 0));
+      totalValor = round2(totalValor + v);
+      const meta = nfMetaMap.get(Number(it.nota_fiscal_id));
+      const fId = meta?.fornecedor_id ?? it.fornecedor_id ?? null;
+      const fNome = meta?.fornecedor_nome || it.fornecedor_nome || 'Fornecedor Não Informado';
+      const key = fId ? `id:${fId}` : `nome:${String(fNome).toLowerCase()}`;
+      const e = fAgg.get(key) || { nome: fNome, nfSet: new Set(), fechSet: new Set(), abSet: new Set(), itens_linhas: 0, entradas_qtd: 0, valor_total: 0 };
+      e.itens_linhas += 1;
+      e.entradas_qtd = round4(e.entradas_qtd + q);
+      e.valor_total = round2(e.valor_total + v);
+      fAgg.set(key, e);
+    }
+
+    const list = Array.from(fAgg.values())
+      .map((f) => ({
+        nome: f.nome,
+        notas_count: f.nfSet.size,
+        notas_fechadas: f.fechSet.size,
+        notas_abertas: f.abSet.size,
+        itens_linhas: f.itens_linhas,
+        entradas_qtd: f.entradas_qtd,
+        valor_total: f.valor_total,
+        participacao_valor_pct: totalValor > 0 ? round2((f.valor_total / totalValor) * 100) : 0,
+      }))
+      .sort((a, b) => b.valor_total - a.valor_total || b.notas_count - a.notas_count);
+
+    const paged = paginateInMemory(list, search, ['nome'], sortBy, sortDir, page, pageSize, exportAll);
+    return {
+      tipo,
+      titulo: 'Desempenho Detalhado de Fornecedores no Período',
+      origem_dados: 'Notas fiscais e movimentações ativas de entrada no período',
+      columns: [
+        { key: 'nome', label: 'Fornecedor', format: 'text' },
+        { key: 'notas_count', label: 'Total NFs', align: 'right', format: 'number' },
+        { key: 'notas_fechadas', label: 'Fechadas', align: 'right', format: 'number' },
+        { key: 'notas_abertas', label: 'Abertas', align: 'right', format: 'number' },
+        { key: 'itens_linhas', label: 'Itens (Linhas)', align: 'right', format: 'number' },
+        { key: 'entradas_qtd', label: 'Unidades', align: 'right', format: 'number' },
+        { key: 'valor_total', label: 'Valor Total', align: 'right', format: 'currency' },
+        { key: 'participacao_valor_pct', label: '% Valor', align: 'right', format: 'number' },
+      ],
       ...paged,
+    };
+  }
+
+  // 9) AVALIAÇÕES RESPONDIDAS E SUGESTÕES (SQL DIRETO + NULL SAFE + PAGINAÇÃO REAL)
+  if (tipo === 'avaliacoes_respondidas' || tipo === 'avaliacoes_sugestoes') {
+    const reqEligibleW = buildReqWhereClause({
+      startTs,
+      endTs,
+      dateColumn: 'COALESCE(r.data_atendimento, r.data_solicitacao)',
+      grupoId,
+      subgrupoId,
+      centroCustoId,
+      fornecedorId,
+      prioridade,
+    });
+
+    const where: string[] = [
+      "LOWER(r.status) IN ('atendida', 'aprovada_atendida', 'parcial')",
+      "r.avaliacao_status = 'avaliado'",
+      'r.avaliacao_media IS NOT NULL',
+      reqEligibleW.sql,
+    ];
+    const qArgs: any[] = [...reqEligibleW.params];
+
+    if (tipo === 'avaliacoes_sugestoes') {
+      where.push("r.avaliacao_sugestao IS NOT NULL AND TRIM(r.avaliacao_sugestao) != ''");
+    }
+    if (classificacaoAvaliacao === 'otimo') where.push('r.avaliacao_media >= 4.5');
+    else if (classificacaoAvaliacao === 'bom') where.push('r.avaliacao_media >= 2.5 AND r.avaliacao_media < 4.5');
+    else if (classificacaoAvaliacao === 'ruim') where.push('r.avaliacao_media < 2.5');
+    else if (classificacaoAvaliacao === 'com_sugestao') where.push("r.avaliacao_sugestao IS NOT NULL AND TRIM(r.avaliacao_sugestao) != ''");
+    else if (classificacaoAvaliacao === 'sem_sugestao') where.push("(r.avaliacao_sugestao IS NULL OR TRIM(r.avaliacao_sugestao) = '')");
+
+    appendLikeSearch(where, qArgs, search, [
+      'r.numero_requisicao',
+      "COALESCE(cc.nome, r.centro_custo_nome, 'Sem Setor')",
+      'r.solicitante_nome',
+      'r.avaliacao_sugestao',
+    ]);
+    const whereSql = where.join(' AND ');
+
+    const countRow = db
+      .prepare(`
+        SELECT COUNT(*) as total
+        FROM requisicoes r
+        LEFT JOIN centros_custo cc ON r.centro_custo_id = cc.id
+        WHERE ${whereSql}
+      `)
+      .get(...qArgs) as { total: number };
+    const total = Number(countRow?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = exportAll ? 1 : Math.min(page, totalPages);
+    const limitClause = exportAll ? '' : 'LIMIT ? OFFSET ?';
+    const limitParams = exportAll ? [] : [pageSize, (safePage - 1) * pageSize];
+
+    const orderBy = resolveAllowlistedOrderBy(
+      sortBy,
+      sortDir,
+      {
+        numero_requisicao: 'r.numero_requisicao',
+        centro_custo_nome: "COALESCE(cc.nome, r.centro_custo_nome, 'Sem Setor')",
+        solicitante_nome: 'r.solicitante_nome',
+        data_atendimento: 'datetime(COALESCE(r.data_atendimento, r.data_solicitacao))',
+        avaliacao_media: 'r.avaliacao_media',
+      },
+      'COALESCE(r.avaliacao_data, r.data_atendimento, r.data_solicitacao) DESC, r.id DESC'
+    );
+
+    const rawRows = db
+      .prepare(`
+        SELECT r.id, r.numero_requisicao,
+               COALESCE(cc.nome, r.centro_custo_nome, 'Sem Setor') as centro_custo_nome,
+               r.solicitante_nome,
+               COALESCE(r.data_atendimento, r.data_solicitacao) as data_atendimento,
+               r.avaliacao_agilidade, r.avaliacao_qualidade, r.avaliacao_entrega,
+               r.avaliacao_media, r.avaliacao_sugestao, r.avaliacao_data
+        FROM requisicoes r
+        LEFT JOIN centros_custo cc ON r.centro_custo_id = cc.id
+        WHERE ${whereSql}
+        ORDER BY ${orderBy}
+        ${limitClause}
+      `)
+      .all(...qArgs, ...limitParams) as any[];
+
+    const mapped = rawRows.map((r) => {
+      const nH = parseValidRating(r.avaliacao_entrega);
+      const nC = parseValidRating(r.avaliacao_qualidade);
+      const nE = parseValidRating(r.avaliacao_agilidade);
+      const nM = parseValidRating(r.avaliacao_media);
+      return {
+        id: Number(r.id),
+        numero_requisicao: r.numero_requisicao,
+        centro_custo_nome: r.centro_custo_nome,
+        solicitante_nome: r.solicitante_nome,
+        data_atendimento: r.data_atendimento,
+        conceito_horario_previsto: getConceitoNota(nH),
+        conceito_conforme_solicitado: getConceitoNota(nC),
+        conceito_funcionario_educado: getConceitoNota(nE),
+        avaliacao_media: nM !== null ? round2(nM) : null,
+        avaliacao_sugestao: r.avaliacao_sugestao ? String(r.avaliacao_sugestao).trim() : null,
+      };
+    });
+
+    return {
+      tipo,
+      titulo:
+        tipo === 'avaliacoes_sugestoes'
+          ? 'Avaliações com Sugestões / Observações Registradas'
+          : 'Todas as Avaliações Respondidas no Período',
+      origem_dados: 'Requisições entregues e avaliadas no período (P1=Horário, P2=Conforme, P3=Educação)',
+      total,
+      page: safePage,
+      page_size: exportAll ? Math.max(1, total) : pageSize,
+      total_pages: exportAll ? 1 : totalPages,
+      columns: [
+        { key: 'numero_requisicao', label: 'Requisição', format: 'text' },
+        { key: 'centro_custo_nome', label: 'Setor', format: 'text' },
+        { key: 'solicitante_nome', label: 'Solicitante', format: 'text' },
+        { key: 'data_atendimento', label: 'Entrega', align: 'center', format: 'date' },
+        { key: 'conceito_horario_previsto', label: 'P1 Horário', align: 'center', format: 'status' },
+        { key: 'conceito_conforme_solicitado', label: 'P2 Conforme', align: 'center', format: 'status' },
+        { key: 'conceito_funcionario_educado', label: 'P3 Educação', align: 'center', format: 'status' },
+        { key: 'avaliacao_media', label: 'Média', align: 'right', format: 'number' },
+        { key: 'avaliacao_sugestao', label: 'Sugestão / Comentário', format: 'text' },
+      ],
+      rows: mapped,
     };
   }
 
@@ -2829,6 +3831,7 @@ export function exportBIAllRecords(
   const reqDrill = queryBIDrilldown(db, centralDb, areaSiglaRaw, { ...params, tipo: 'requisicoes', export_all: true }, options);
   const nfDrill = queryBIDrilldown(db, centralDb, areaSiglaRaw, { ...params, tipo: 'recebimentos_nf', export_all: true }, options);
   const lotesAllDrill = queryBIDrilldown(db, centralDb, areaSiglaRaw, { ...params, tipo: 'lotes_validade', export_all: true }, options);
+  const divDrill = queryBIDrilldown(db, centralDb, areaSiglaRaw, { ...params, tipo: 'divergencias_movimentacao', export_all: true }, options);
 
   return {
     bi: fullData,
@@ -2836,6 +3839,7 @@ export function exportBIAllRecords(
       requisicoes: reqDrill.rows,
       recebimentos: nfDrill.rows,
       lotes_validade_todos: lotesAllDrill.rows,
+      divergencias_movimentacao: divDrill.rows,
       produtos_criticos: fullData.produtos_criticos,
       lotes_risco_validade: fullData.lotes_risco_validade,
       curva_abc: fullData.curva_abc.itens,

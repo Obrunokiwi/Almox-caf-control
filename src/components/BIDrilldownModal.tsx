@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   X,
   Search,
@@ -25,6 +25,7 @@ export interface BIDrilldownFilters {
   prioridade: string;
   faixaVencimento: string;
   classificacaoAvaliacao: string;
+  granularidade?: string;
   kioskMode: boolean;
 }
 
@@ -68,6 +69,7 @@ export const BIDrilldownModal: React.FC<BIDrilldownModalProps> = ({
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [page, setPage] = useState<number>(1);
   const [exporting, setExporting] = useState<boolean>(false);
+  const reqSeqRef = useRef<number>(0);
 
   const buildQueryString = useCallback(
     (overridePage?: number, exportAll = false) => {
@@ -75,6 +77,7 @@ export const BIDrilldownModal: React.FC<BIDrilldownModalProps> = ({
       if (tipo) qs.set('tipo', tipo);
       if (filters.dataInicio) qs.set('data_inicio', filters.dataInicio);
       if (filters.dataFim) qs.set('data_fim', filters.dataFim);
+      if (filters.granularidade) qs.set('granularidade', filters.granularidade);
       if (filters.grupoId) qs.set('grupo_id', filters.grupoId);
       if (filters.subgrupoId) qs.set('subgrupo_id', filters.subgrupoId);
       if (filters.centroCustoId) qs.set('centro_custo_id', filters.centroCustoId);
@@ -108,29 +111,42 @@ export const BIDrilldownModal: React.FC<BIDrilldownModalProps> = ({
   useEffect(() => {
     if (!tipo) {
       setData(null);
+      setErrorMsg(null);
+      setLoading(false);
       return;
     }
-    let active = true;
+    const controller = new AbortController();
+    const seq = ++reqSeqRef.current;
+
     (async () => {
       setLoading(true);
       setErrorMsg(null);
       try {
         const res = await fetch(`/api/dashboard/bi/drilldown?${buildQueryString()}`, {
           headers: getAuthHeaders(),
+          signal: controller.signal,
         });
         const json = await res.json().catch(() => null);
         if (!res.ok) {
           throw new Error(json?.error || 'Falha ao carregar detalhamento.');
         }
-        if (active) setData(json as BIDrilldownResponse);
+        if (seq === reqSeqRef.current && !controller.signal.aborted) {
+          setData(json as BIDrilldownResponse);
+        }
       } catch (err: any) {
-        if (active) setErrorMsg(err?.message || 'Erro ao buscar registros detalhados.');
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (seq === reqSeqRef.current) {
+          setErrorMsg(err?.message || 'Erro ao buscar registros detalhados.');
+        }
       } finally {
-        if (active) setLoading(false);
+        if (seq === reqSeqRef.current && !controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     })();
+
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [tipo, buildQueryString]);
 
@@ -184,12 +200,14 @@ export const BIDrilldownModal: React.FC<BIDrilldownModalProps> = ({
       const s = String(value ?? '—');
       const upper = s.toUpperCase();
       let color = 'bg-slate-100 text-slate-700 border-slate-200';
-      if (upper.includes('VENCID') || upper.includes('RUIM') || upper.includes('NÃO ATEND')) {
+      if (upper.includes('VENCID') || upper.includes('RUIM') || upper.includes('NÃO ATEND') || upper.includes('SEM MOVIMENT')) {
         color = 'bg-rose-50 text-rose-800 border-rose-200';
-      } else if (upper.includes('30D') || upper.includes('CRITICO') || upper.includes('SEPARAÇÃO') || upper.includes('ABERTA') || upper.includes('BOM')) {
+      } else if (upper.includes('30D') || upper.includes('CRITICO') || upper.includes('SEPARAÇÃO') || upper.includes('ABERTA') || upper.includes('BOM') || upper.includes('DIFERENÇA')) {
         color = 'bg-amber-50 text-amber-800 border-amber-200';
       } else if (upper.includes('ATENDID') || upper.includes('ÓTIMO') || upper.includes('FECHADA') || upper === 'A') {
         color = 'bg-emerald-50 text-emerald-800 border-emerald-200';
+      } else if (upper === 'N/I') {
+        color = 'bg-slate-100 text-slate-500 border-slate-200';
       }
       return (
         <span className={`inline-block px-2 py-0.5 rounded border text-[11px] font-semibold ${color}`}>

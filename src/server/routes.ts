@@ -30,6 +30,7 @@ import {
   ALL_SYSTEM_MODULES, 
   MODULOS_PADRAO_SISTEMA, 
   hasModulePermission,
+  hasAreaAccess,
   requireRole,
   type UserSession
 } from './auth.ts';
@@ -2706,17 +2707,22 @@ apiRouter.get('/dashboard/bi', (req, res) => {
     res.status(401).json({ error: 'Não autenticado.' });
     return;
   }
+  const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+  if (!hasAreaAccess(user, areaSigla)) {
+    res.status(403).json({ error: `Acesso negado. Você não possui autorização para consultar dados da área operacional "${areaSigla}".` });
+    return;
+  }
   if (user.perfil === 'requisitante' || !hasModulePermission(user, 'dashboard')) {
     res.status(403).json({ error: 'Acesso restrito. Requisitantes ou perfis sem permissão não possuem autorização para o Dashboard BI.' });
     return;
   }
 
   try {
-    const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
     const central = getCentralDb();
     const data = computeDashboardBI(db, central, areaSigla, {
       data_inicio: req.query.data_inicio as string | undefined,
       data_fim: req.query.data_fim as string | undefined,
+      granularidade: req.query.granularidade as string | undefined,
       grupo_id: req.query.grupo_id as string | undefined,
       subgrupo_id: req.query.subgrupo_id as string | undefined,
       centro_custo_id: req.query.centro_custo_id as string | undefined,
@@ -2741,6 +2747,11 @@ apiRouter.get('/dashboard/bi/drilldown', (req, res) => {
     res.status(401).json({ error: 'Não autenticado.' });
     return;
   }
+  const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+  if (!hasAreaAccess(user, areaSigla)) {
+    res.status(403).json({ error: `Acesso negado à área operacional "${areaSigla}".` });
+    return;
+  }
   if (user.perfil === 'requisitante' || !hasModulePermission(user, 'dashboard')) {
     res.status(403).json({ error: 'Acesso restrito ao detalhamento do Dashboard BI.' });
     return;
@@ -2753,12 +2764,12 @@ apiRouter.get('/dashboard/bi/drilldown', (req, res) => {
   }
 
   try {
-    const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
     const central = getCentralDb();
     const result = queryBIDrilldown(db, central, areaSigla, {
       tipo,
       data_inicio: req.query.data_inicio as string | undefined,
       data_fim: req.query.data_fim as string | undefined,
+      granularidade: req.query.granularidade as string | undefined,
       grupo_id: req.query.grupo_id as string | undefined,
       subgrupo_id: req.query.subgrupo_id as string | undefined,
       centro_custo_id: req.query.centro_custo_id as string | undefined,
@@ -2789,17 +2800,22 @@ apiRouter.get('/dashboard/bi/export', (req, res) => {
     res.status(401).json({ error: 'Não autenticado.' });
     return;
   }
+  const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+  if (!hasAreaAccess(user, areaSigla)) {
+    res.status(403).json({ error: `Acesso negado à exportação da área operacional "${areaSigla}".` });
+    return;
+  }
   if (user.perfil === 'requisitante' || !hasModulePermission(user, 'dashboard')) {
     res.status(403).json({ error: 'Acesso restrito à exportação completa do Dashboard BI.' });
     return;
   }
 
   try {
-    const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
     const central = getCentralDb();
     const payload = exportBIAllRecords(db, central, areaSigla, {
       data_inicio: req.query.data_inicio as string | undefined,
       data_fim: req.query.data_fim as string | undefined,
+      granularidade: req.query.granularidade as string | undefined,
       grupo_id: req.query.grupo_id as string | undefined,
       subgrupo_id: req.query.subgrupo_id as string | undefined,
       centro_custo_id: req.query.centro_custo_id as string | undefined,

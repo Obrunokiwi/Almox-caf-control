@@ -71,6 +71,14 @@ interface DashboardBIViewProps {
 
 type PeriodPreset = '30d' | '90d' | '6m' | '12m' | 'mes_atual' | 'mes_anterior' | 'ano_atual' | 'custom';
 type BITab = 'executiva' | 'operacao' | 'criticidade' | 'fornecedores' | 'qualidade';
+type GranularidadeOption = 'auto' | 'diario' | 'semanal' | 'mensal' | 'anual';
+
+const GRANULARIDADE_LABELS: Record<'diario' | 'semanal' | 'mensal' | 'anual', string> = {
+  diario: 'Diária',
+  semanal: 'Semanal',
+  mensal: 'Mensal',
+  anual: 'Anual',
+};
 
 const TAB_CONFIG: Array<{ id: BITab; label: string; shortLabel: string }> = [
   { id: 'executiva', label: '1. Visão Executiva', shortLabel: 'Visão Executiva' },
@@ -188,6 +196,7 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
   const [preset, setPreset] = useState<PeriodPreset>('90d');
   const [dataInicio, setDataInicio] = useState<string>(() => getIsoDateDaysAgo(89));
   const [dataFim, setDataFim] = useState<string>(() => getTodayIso());
+  const [granularidade, setGranularidade] = useState<GranularidadeOption>('auto');
   const [grupoId, setGrupoId] = useState<string>('');
   const [subgrupoId, setSubgrupoId] = useState<string>('');
   const [centroCustoId, setCentroCustoId] = useState<string>('');
@@ -216,7 +225,8 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
   const [abcFiltroClasse, setAbcFiltroClasse] = useState<'TODOS' | 'A' | 'B' | 'C'>('TODOS');
   const [fornRankingMode, setFornRankingMode] = useState<'valor' | 'itens'>('valor');
 
-  const isFetchingRef = useRef<boolean>(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const fetchSeqRef = useRef<number>(0);
   const isDark = kioskMode && kioskTheme === 'dark';
 
   // Tema visual unificado garantindo alto contraste em Light e Dark
@@ -303,6 +313,7 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
       const qs = new URLSearchParams();
       if (dataInicio) qs.set('data_inicio', dataInicio);
       if (dataFim) qs.set('data_fim', dataFim);
+      if (granularidade && granularidade !== 'auto') qs.set('granularidade', granularidade);
       if (grupoId) qs.set('grupo_id', grupoId);
       if (subgrupoId) qs.set('subgrupo_id', subgrupoId);
       if (centroCustoId) qs.set('centro_custo_id', centroCustoId);
@@ -319,6 +330,7 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
     [
       dataInicio,
       dataFim,
+      granularidade,
       grupoId,
       subgrupoId,
       centroCustoId,
@@ -334,24 +346,33 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
 
   const fetchDashboardBI = useCallback(
     async (isBackgroundRefresh = false) => {
-      if (isFetchingRef.current) return;
-      isFetchingRef.current = true;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      const seq = ++fetchSeqRef.current;
+
       if (!isBackgroundRefresh || !biData) setLoading(true);
       if (!isBackgroundRefresh) setErrorMsg(null);
 
       try {
         const res = await fetch(`/api/dashboard/bi?${buildApiParams()}`, {
           headers: getAuthHeaders(),
+          signal: controller.signal,
         });
         const json = await res.json().catch(() => null);
         if (!res.ok) {
           throw new Error(json?.error || 'Não foi possível carregar os indicadores do BI.');
         }
+        if (seq !== fetchSeqRef.current || controller.signal.aborted) return;
         setBiData(json as DashboardBIData);
         setLastUpdatedAt(new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
         setStaleWarning(null);
         setErrorMsg(null);
       } catch (err: any) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (seq !== fetchSeqRef.current) return;
         const msg = err?.message || 'Erro de comunicação ao atualizar o Dashboard BI.';
         if (isBackgroundRefresh && biData) {
           // Mantém último conjunto válido em tela no Modo TV
@@ -360,8 +381,9 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
           setErrorMsg(msg);
         }
       } finally {
-        isFetchingRef.current = false;
-        setLoading(false);
+        if (seq === fetchSeqRef.current && !controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     },
     [buildApiParams, biData]
@@ -369,10 +391,16 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
 
   useEffect(() => {
     fetchDashboardBI(false);
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     dataInicio,
     dataFim,
+    granularidade,
     grupoId,
     subgrupoId,
     centroCustoId,
@@ -386,11 +414,25 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
     areaSigla,
   ]);
 
-  // Gestão de Tela Cheia e ESC no Modo TV
+  // Gestão de Tela Cheia e ESC no Modo TV (com limpeza imediata de PII em memória)
   const toggleKioskMode = async (enable: boolean) => {
-    setKioskMode(enable);
     if (enable) {
       setDrillTipo(null);
+      setPdfModalOpen(false);
+      setBiData((prev) =>
+        prev
+          ? {
+              ...prev,
+              qualidade_atendimento: {
+                ...prev.qualidade_atendimento,
+                avaliacoes: [],
+              },
+            }
+          : prev
+      );
+    }
+    setKioskMode(enable);
+    if (enable) {
       if (!kioskTabs.includes(activeTab)) {
         setActiveTab(kioskTabs[0] || 'executiva');
       }
@@ -573,34 +615,48 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
         { Categoria: 'Posição Atual (Hoje)', Indicador: 'Produtos Zerados', Valor: full.kpis.itens_zerados },
         { Categoria: 'Posição Atual (Hoje)', Indicador: 'Produtos Abaixo do Mínimo', Valor: full.kpis.itens_abaixo_minimo },
         { Categoria: 'Posição Atual (Hoje)', Indicador: 'Produtos em Situação Crítica (Sem Duplicidade)', Valor: full.kpis.produtos_situacao_critica },
-        { Categoria: 'Posição Atual (Hoje)', Indicador: 'Índice de Criticidade (%)', Valor: full.kpis.indice_criticidade_pct ?? 'Sem dados' },
-        { Categoria: 'Movimentação Período', Indicador: 'Entradas no Período (Qtd)', Valor: full.kpis.qtd_entradas_periodo },
-        { Categoria: 'Movimentação Período', Indicador: 'Entradas no Período (R$)', Valor: full.kpis.valor_entradas_periodo },
-        { Categoria: 'Movimentação Período', Indicador: 'Saídas Totais no Período (Qtd)', Valor: full.kpis.qtd_saidas_periodo },
-        { Categoria: 'Movimentação Período', Indicador: 'Saídas via Requisições (Qtd)', Valor: full.kpis.qtd_saidas_requisicoes },
-        { Categoria: 'Movimentação Período', Indicador: 'Saídas Consumo Direto / Manuais (Qtd)', Valor: full.kpis.qtd_saidas_manuais },
-        { Categoria: 'Movimentação Período', Indicador: 'Saídas Totais no Período (R$)', Valor: full.kpis.valor_saidas_periodo },
+        { Categoria: 'Posição Atual (Hoje)', Indicador: 'Índice de Criticidade — Abastecimento (%)', Valor: full.criticidade.indice_criticidade_abastecimento_pct ?? 'Sem dados' },
+        { Categoria: 'Posição Atual (Hoje)', Indicador: 'Índice de Criticidade — Validade (%)', Valor: full.criticidade.indice_criticidade_validade_pct ?? 'Não aplicável' },
+        { Categoria: 'Posição Atual (Hoje)', Indicador: 'Lotes Reais Monitorados de Validade', Valor: full.criticidade.total_lotes_validade_monitorados },
+        { Categoria: 'Movimentação Kardex', Indicador: 'Entradas no Período (Qtd)', Valor: full.kpis.qtd_entradas_periodo },
+        { Categoria: 'Movimentação Kardex', Indicador: 'Entradas no Período (R$)', Valor: full.kpis.valor_entradas_periodo },
+        { Categoria: 'Movimentação Kardex', Indicador: 'Saídas Totais no Período (Qtd)', Valor: full.kpis.qtd_saidas_periodo },
+        { Categoria: 'Movimentação Kardex', Indicador: 'Saídas via Requisições (Qtd)', Valor: full.kpis.qtd_saidas_requisicoes },
+        { Categoria: 'Movimentação Kardex', Indicador: 'Saídas Consumo Direto / Manuais (Qtd)', Valor: full.kpis.qtd_saidas_manuais },
+        { Categoria: 'Movimentação Kardex', Indicador: 'Saídas Totais no Período (R$)', Valor: full.kpis.valor_saidas_periodo },
+        { Categoria: 'Auditoria Kardex', Indicador: 'Itens de Requisição com Divergência no Kardex', Valor: full.divergencias_movimentacao?.total_itens_divergentes ?? 0 },
+        { Categoria: 'Auditoria Kardex', Indicador: 'Impacto Financeiro Estimado das Divergências (R$)', Valor: full.divergencias_movimentacao?.valor_impacto_estimado ?? 0 },
         { Categoria: 'Operação', Indicador: 'Requisições Total', Valor: full.operacao.total_requisicoes },
-        { Categoria: 'Operação', Indicador: 'Requisições Concluídas (Entregues)', Valor: full.operacao.requisicoes_concluidas },
+        { Categoria: 'Operação', Indicador: 'Requisições Concluídas (Total)', Valor: full.operacao.requisicoes_concluidas },
+        { Categoria: 'Operação', Indicador: 'Entregas Comprovadas (Histórico Entrega)', Valor: full.operacao.requisicoes_entregues_comprovadas },
+        { Categoria: 'Operação', Indicador: 'Concluídas Legado sem Evento Entrega', Valor: full.operacao.requisicoes_concluidas_legado_sem_entrega },
+        { Categoria: 'Operação', Indicador: 'Em Análise / Rascunho', Valor: full.operacao.requisicoes_em_analise },
         { Categoria: 'Operação', Indicador: 'Requisições Em Separação (Abertas)', Valor: full.operacao.requisicoes_em_separacao },
         { Categoria: 'Operação', Indicador: 'Taxa de Conclusão (%)', Valor: full.operacao.taxa_conclusao_pct ?? 'Sem dados' },
-        { Categoria: 'Operação', Indicador: 'Tempo Médio Atendimento (h)', Valor: full.operacao.tempo_medio_atendimento_horas ?? 'Sem dados' },
-        { Categoria: 'Recebimentos', Indicador: 'Notas Fiscais Recebidas', Valor: full.recebimentos_fornecedores.total_recebimentos },
-        { Categoria: 'Recebimentos', Indicador: 'Valor Total Recebido (R$)', Valor: full.recebimentos_fornecedores.valor_financeiro_recebido },
+        { Categoria: 'Operação', Indicador: 'Lead Time Separação (h)', Valor: full.operacao.tempo_medio_separacao_horas ?? 'Sem dados' },
+        { Categoria: 'Operação', Indicador: 'Lead Time Entrega Comprovada (h)', Valor: full.operacao.tempo_medio_entrega_comprovada_horas ?? 'Sem dados' },
+        { Categoria: 'Recebimentos', Indicador: 'Referência Temporal NF', Valor: full.recebimentos_fornecedores.referencia_temporal_utilizada },
+        { Categoria: 'Recebimentos', Indicador: 'Notas Fiscais Fechadas', Valor: full.recebimentos_fornecedores.notas_fechadas ?? full.recebimentos_fornecedores.recebimentos_fechados },
+        { Categoria: 'Recebimentos', Indicador: 'Valor Notas Fechadas (R$)', Valor: full.recebimentos_fornecedores.valor_recebimentos_fechados },
+        { Categoria: 'Recebimentos', Indicador: 'Notas Fiscais Abertas', Valor: full.recebimentos_fornecedores.notas_abertas ?? full.recebimentos_fornecedores.recebimentos_abertos },
+        { Categoria: 'Recebimentos', Indicador: 'Valor Notas Abertas (R$)', Valor: full.recebimentos_fornecedores.valor_notas_abertas },
+        { Categoria: 'Recebimentos', Indicador: 'Valor Total Consolidado Recebido (R$)', Valor: full.recebimentos_fornecedores.valor_financeiro_recebido },
         { Categoria: 'Qualidade', Indicador: 'Requisições Elegíveis para Avaliação', Valor: full.qualidade_atendimento.total_elegiveis },
-        { Categoria: 'Qualidade', Indicador: 'Avaliações Respondidas', Valor: full.qualidade_atendimento.total_avaliacoes },
-        { Categoria: 'Qualidade', Indicador: 'Média Geral de Satisfação', Valor: full.qualidade_atendimento.media_geral ?? 'Sem dados' },
+        { Categoria: 'Qualidade', Indicador: 'Avaliações Respondidas (Geral)', Valor: full.qualidade_atendimento.total_avaliacoes_respondidas_geral ?? full.qualidade_atendimento.total_avaliacoes },
+        { Categoria: 'Qualidade', Indicador: 'Taxa de Participação Geral (%)', Valor: full.qualidade_atendimento.taxa_participacao_geral_pct ?? full.qualidade_atendimento.taxa_participacao_pct ?? 'Sem dados' },
+        { Categoria: 'Qualidade', Indicador: 'Média Geral de Satisfação (Invariada)', Valor: full.qualidade_atendimento.media_geral ?? 'Sem dados' },
         { Categoria: 'Qualidade', Indicador: 'Total com Sugestão / Comentário', Valor: full.qualidade_atendimento.total_com_sugestao },
       ];
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(kpiRows), 'KPIs Executivos');
 
-      // Aba 2: Evolução Mensal
+      // Aba 2: Evolução Temporal (conforme granularidade aplicada)
       XLSX.utils.book_append_sheet(
         wb,
         XLSX.utils.json_to_sheet(
           full.evolucao_mensal.length > 0
             ? full.evolucao_mensal.map((m) => ({
-                Mês: m.mes_label,
+                Período: m.mes_label,
+                Chave: m.ano_mes,
                 'Entradas (Qtd)': m.entradas_qtd,
                 'Entradas (R$)': m.entradas_valor,
                 'Saídas Requisições (Qtd)': m.saidas_req_qtd,
@@ -611,7 +667,7 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
               }))
             : [{ Aviso: 'Sem movimentação no período' }]
         ),
-        'Evolucao Mensal'
+        'Evolucao Temporal'
       );
 
       // Aba 3: Operação & Requisições (lista completa)
@@ -725,6 +781,7 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
           listas.recebimentos.length > 0
             ? listas.recebimentos.map((nf: any) => ({
                 'Nota Fiscal': nf.numero_documento,
+                'Ref. Recebimento/Fecham.': String(nf.data_referencia_recebimento || nf.data_emissao || '').slice(0, 10),
                 Emissão: String(nf.data_emissao || '').slice(0, 10),
                 Fornecedor: nf.fornecedor_nome,
                 Situação: nf.situacao,
@@ -748,13 +805,13 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                 Setor: av.centro_custo_nome,
                 ...(kioskMode ? {} : { Solicitante: av.solicitante_nome || '' }),
                 Entrega: formatDateBR(av.data_atendimento),
-                'P1 Horário Previsto (nota)': av.avaliacao_entrega,
+                'P1 Horário Previsto (nota)': av.avaliacao_entrega ?? 'N/I',
                 'P1 Conceito': av.conceito_horario_previsto,
-                'P2 Conforme Solicitado (nota)': av.avaliacao_qualidade,
+                'P2 Conforme Solicitado (nota)': av.avaliacao_qualidade ?? 'N/I',
                 'P2 Conceito': av.conceito_conforme_solicitado,
-                'P3 Funcionário Educado (nota)': av.avaliacao_agilidade,
+                'P3 Funcionário Educado (nota)': av.avaliacao_agilidade ?? 'N/I',
                 'P3 Conceito': av.conceito_funcionario_educado,
-                Média: av.avaliacao_media,
+                Média: av.avaliacao_media ?? 'N/I',
                 ...(kioskMode ? {} : { 'Sugestão / Comentário': av.avaliacao_sugestao || '' }),
               }))
             : [{ Aviso: 'Nenhuma avaliação registrada no período' }]
@@ -762,8 +819,32 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
         'Qualidade Atendimento'
       );
 
+      // Aba 10: Divergências Auditoria Requisições × Kardex Real (não soma nos totais do Kardex)
+      const divList = Array.isArray(listas.divergencias_movimentacao) ? listas.divergencias_movimentacao : [];
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.json_to_sheet(
+          divList.length > 0
+            ? divList.map((d: any) => ({
+                Requisição: d.numero_requisicao,
+                Status: d.status,
+                'Data Ref.': String(d.data_referencia || '').slice(0, 10),
+                Setor: d.centro_custo_nome,
+                Código: d.produto_codigo,
+                Produto: d.produto_nome,
+                'Qtd Requisição': d.quantidade_requisicao,
+                'Qtd Kardex Líquida': d.quantidade_kardex_liquida,
+                'Diferença Estimada': d.diferenca_estimada,
+                'Impacto Estimado (R$)': d.valor_estimado,
+                Ocorrência: d.tipo_label || d.tipo_divergencia,
+              }))
+            : [{ Aviso: 'Nenhuma divergência entre requisições atendidas e saídas reais no Kardex' }]
+        ),
+        'Divergencias Kardex'
+      );
+
       XLSX.writeFile(wb, `dashboard_bi_${areaSigla.toLowerCase()}_${dataInicio}_${dataFim}.xlsx`);
-      toast.success('Excel Exportado', 'Planilha gerencial completa (9 abas) gerada com sucesso.');
+      toast.success('Excel Exportado', 'Planilha gerencial completa (10 abas) gerada com sucesso.');
     } catch (err: any) {
       toast.error('Erro ao Exportar', err?.message || 'Não foi possível gerar o arquivo Excel completo.');
     } finally {
@@ -907,6 +988,14 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                 <span className="font-mono tabular-nums">
                   {formatDateBR(dataInicio)} a {formatDateBR(dataFim)}
                 </span>
+                {biData?.periodo?.granularidade_aplicada && (
+                  <>
+                    <span aria-hidden="true" className="mx-1.5 opacity-60">·</span>
+                    <span>
+                      Série {GRANULARIDADE_LABELS[biData.periodo.granularidade_aplicada]}
+                    </span>
+                  </>
+                )}
                 {lastUpdatedAt && (
                   <>
                     <span aria-hidden="true" className="mx-1.5 opacity-60">·</span>
@@ -1134,6 +1223,19 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                   aria-label="Data final"
                   className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono focus:outline-none focus:border-[#00237D] ${ui.input}`}
                 />
+                <select
+                  value={granularidade}
+                  onChange={(e) => setGranularidade(e.target.value as GranularidadeOption)}
+                  aria-label="Granularidade temporal"
+                  title="Granularidade dos gráficos temporais"
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs focus:outline-none focus:border-[#00237D] ${ui.input}`}
+                >
+                  <option value="auto">Granularidade: Auto</option>
+                  <option value="diario">Série: Diária</option>
+                  <option value="semanal">Série: Semanal</option>
+                  <option value="mensal">Série: Mensal</option>
+                  <option value="anual">Série: Anual</option>
+                </select>
               </div>
             </div>
 
@@ -1294,6 +1396,7 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
               <option value="ruim">Ruim (&lt; 2,5)</option>
               <option value="com_sugestao">Com Sugestão / Comentário</option>
               <option value="sem_sugestao">Sem Sugestão</option>
+              <option value="pendentes">Pendentes (Sem Avaliação)</option>
             </select>
           </div>
         </div>
@@ -1400,10 +1503,15 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                     <span>{formatNum(biData.kpis.total_produtos_ativos)} SKUs</span>
                     <span aria-hidden="true" className="mx-1.5 opacity-60">·</span>
                     <span className={biData.kpis.produtos_situacao_critica > 0 ? 'text-rose-600 font-semibold' : ''}>
-                      {biData.kpis.produtos_situacao_critica} crítico(s)
+                      Abast: {formatPct(biData.criticidade.indice_criticidade_abastecimento_pct)}
                     </span>
                     <span aria-hidden="true" className="mx-1.5 opacity-60">·</span>
-                    <span>{biData.kpis.itens_zerados} zerado(s)</span>
+                    <span>
+                      Valid:{' '}
+                      {biData.criticidade.indice_criticidade_validade_pct !== null
+                        ? formatPct(biData.criticidade.indice_criticidade_validade_pct)
+                        : 'N/A'}
+                    </span>
                   </div>
                 </button>
 
@@ -1414,7 +1522,7 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                 >
                   <div className="flex items-center justify-between gap-2 w-full">
                     <span className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>
-                      Saídas no Período
+                      Saídas no Período (Kardex Real)
                     </span>
                     <TrendingUp className="w-4 h-4 text-teal-600" />
                   </div>
@@ -1453,7 +1561,9 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                         {biData.kpis.requisicoes_atendidas}/{biData.kpis.requisicoes_total - biData.kpis.requisicoes_canceladas} válidas
                       </span>
                       <span aria-hidden="true" className="mx-1.5 opacity-60">·</span>
-                      <span>Média: {formatHours(biData.kpis.tempo_medio_atendimento_horas)}</span>
+                      <span>
+                        Entrega: {formatHours(biData.operacao.tempo_medio_entrega_comprovada_horas ?? biData.kpis.tempo_medio_atendimento_horas)}
+                      </span>
                     </div>
                     {renderVariationBadge(biData.comparacao_periodo_anterior.taxa_atendimento_pct)}
                   </div>
@@ -1485,13 +1595,46 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                 </button>
               </div>
 
+              {/* Aviso separado de Divergências entre Requisições Atendidas e Kardex (sem misturar aos saldos reais) */}
+              {biData.divergencias_movimentacao && biData.divergencias_movimentacao.total_itens_divergentes > 0 && (
+                <div
+                  className={`border rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                    isDark ? 'bg-slate-900 border-amber-700/60 text-slate-200' : 'bg-amber-50 border-amber-200 text-amber-950'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 text-xs">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold">Auditoria Kardex × Requisições (Painel Isolado): </span>
+                      <span>
+                        {biData.divergencias_movimentacao.total_itens_divergentes} item(ns) em{' '}
+                        {biData.divergencias_movimentacao.total_requisicoes_divergentes} requisição(ões) com diferença entre
+                        atendido e saída líquida real no Kardex (impacto estimado:{' '}
+                        <strong className="font-mono">{formatBRL(biData.divergencias_movimentacao.valor_impacto_estimado)}</strong>
+                        ). Os saldos e gráficos do Kardex acima permanecem 100% puros.
+                      </span>
+                    </div>
+                  </div>
+                  {!kioskMode && (
+                    <button
+                      type="button"
+                      onClick={() => openDrill('divergencias_movimentacao')}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <span>Auditar Divergências</span>
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* Gráfico Consolidado + Painel Comparativo */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                 <div className={`lg:col-span-8 border rounded-xl p-5 ${ui.card}`}>
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
                     <div>
                       <h3 className={`text-sm font-bold ${ui.title}`}>
-                        Evolução Mensal: Entradas vs. Saídas Consolidadas
+                        Evolução {GRANULARIDADE_LABELS[biData.periodo.granularidade_aplicada || 'mensal']}: Entradas vs. Saídas (Kardex Real)
                       </h3>
                       <p className={`text-xs mt-0.5 font-mono tabular-nums ${ui.muted}`}>
                         Entradas: {formatBRL(biData.kpis.valor_entradas_periodo)} ({formatNum(biData.kpis.qtd_entradas_periodo)} un)
@@ -1789,7 +1932,7 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                   <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Total Requisições</div>
                   <div className="mt-2 text-2xl font-bold font-mono tabular-nums">{formatNum(biData.operacao.total_requisicoes)}</div>
                   <div className={`mt-1.5 text-xs ${ui.muted}`}>
-                    {biData.operacao.requisicoes_concluidas} concluídas · {biData.operacao.requisicoes_abertas} abertas
+                    {biData.operacao.requisicoes_entregues_comprovadas} comprovadas · {biData.operacao.requisicoes_concluidas_legado_sem_entrega} legado · {biData.operacao.requisicoes_abertas} abertas
                   </div>
                 </button>
 
@@ -1798,12 +1941,12 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                   onClick={() => openDrill('requisicoes')}
                   className={`text-left border rounded-xl p-4 cursor-pointer hover:border-blue-500 ${ui.card}`}
                 >
-                  <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Em Separação (Abertas)</div>
+                  <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Em Separação / Análise</div>
                   <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-blue-600">
                     {formatNum(biData.operacao.requisicoes_em_separacao)}
                   </div>
                   <div className={`mt-1.5 text-xs ${ui.muted}`}>
-                    Aguardando entrega física (não concluídas)
+                    {formatNum(biData.operacao.qtd_unidades_em_separacao)} un em separação · {biData.operacao.requisicoes_em_analise} em análise/rascunho
                   </div>
                 </button>
 
@@ -1818,11 +1961,13 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                 </div>
 
                 <div className={`border rounded-xl p-4 ${ui.card}`}>
-                  <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Tempo Médio Atendimento</div>
+                  <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Lead Times Operacionais</div>
                   <div className="mt-2 text-2xl font-bold font-mono tabular-nums">
-                    {formatHours(biData.operacao.tempo_medio_atendimento_horas)}
+                    {formatHours(biData.operacao.tempo_medio_entrega_comprovada_horas ?? biData.operacao.tempo_medio_atendimento_horas)}
                   </div>
-                  <div className={`mt-1.5 text-xs ${ui.muted}`}>Lead time das entregas concluídas</div>
+                  <div className={`mt-1.5 text-xs font-mono tabular-nums ${ui.muted}`}>
+                    Separação: {formatHours(biData.operacao.tempo_medio_separacao_horas)} · Geral: {formatHours(biData.operacao.tempo_medio_atendimento_horas)}
+                  </div>
                 </div>
 
                 <div className={`border rounded-xl p-4 ${ui.card}`}>
@@ -1831,17 +1976,26 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                     {formatPct(biData.operacao.taxa_atendimento_unidades_pct)}
                   </div>
                   <div className={`mt-1.5 text-xs font-mono tabular-nums ${ui.muted}`}>
-                    {formatNum(biData.operacao.qtd_unidades_atendidas)} / {formatNum(biData.operacao.qtd_unidades_solicitadas)} un
+                    {formatNum(biData.operacao.qtd_unidades_atendidas)} / {formatNum(biData.operacao.qtd_unidades_solicitadas)} un ({formatNum(biData.operacao.qtd_unidades_entregues)} entr.)
                   </div>
                 </div>
               </div>
+
+              {biData.operacao.requisicoes_concluidas_legado_sem_entrega > 0 && (
+                <div className={`border rounded-xl px-4 py-2.5 text-xs flex items-center gap-2 ${ui.subCard}`}>
+                  <Info className="w-4 h-4 text-[#00237D] shrink-0" />
+                  <span>{biData.operacao.nota_metodologica_legado}</span>
+                </div>
+              )}
 
               {/* Gráficos Operacionais */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                 <div className={`lg:col-span-7 border rounded-xl p-5 ${ui.card}`}>
                   <div className="flex items-center justify-between gap-2 mb-4">
                     <div>
-                      <h3 className={`text-sm font-bold ${ui.title}`}>Evolução Mensal de Requisições e Lead Time</h3>
+                      <h3 className={`text-sm font-bold ${ui.title}`}>
+                        Evolução {GRANULARIDADE_LABELS[biData.periodo.granularidade_aplicada || 'mensal']} de Requisições e Lead Time
+                      </h3>
                       <p className={`text-xs mt-0.5 ${ui.muted}`}>
                         Comparativo entre pedidos concluídos, em aberto/separação e não atendidos
                       </p>
@@ -2009,19 +2163,36 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
           {/* =============================================================== */}
           {activeTab === 'criticidade' && (
             <div className="space-y-5">
-              {/* 4 KPIs de Criticidade */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+              {/* 5 KPIs de Criticidade (Abastecimento e Validade explicitamente separados) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
                 <button
                   type="button"
                   onClick={() => openDrill('produtos_criticos')}
                   className={`text-left border rounded-xl p-4 cursor-pointer hover:border-rose-500 ${ui.card}`}
                 >
-                  <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Índice de Criticidade</div>
+                  <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Criticidade Abastecimento</div>
                   <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-rose-600">
-                    {formatPct(biData.criticidade.indice_criticidade_pct)}
+                    {formatPct(biData.criticidade.indice_criticidade_abastecimento_pct ?? biData.criticidade.indice_criticidade_pct)}
                   </div>
                   <div className={`mt-1.5 text-xs ${ui.muted}`}>
                     {biData.criticidade.produtos_situacao_critica} de {biData.criticidade.produtos_ativos} SKUs ativos
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openDrill('lotes_validade')}
+                  className={`text-left border rounded-xl p-4 cursor-pointer hover:border-amber-500 ${ui.card}`}
+                >
+                  <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Criticidade Validade</div>
+                  <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-amber-600">
+                    {biData.criticidade.indice_criticidade_validade_pct !== null &&
+                    biData.criticidade.indice_criticidade_validade_pct !== undefined
+                      ? formatPct(biData.criticidade.indice_criticidade_validade_pct)
+                      : 'Não aplicável'}
+                  </div>
+                  <div className={`mt-1.5 text-xs ${ui.muted}`}>
+                    {biData.criticidade.lotes_criticos_validade_num} de {biData.criticidade.total_lotes_validade_monitorados} lotes reais ({biData.criticidade.lotes_excluidos_sem_validade_ou_placeholder} s/ valid. excl.)
                   </div>
                 </button>
 
@@ -2307,12 +2478,12 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                   onClick={() => openDrill('recebimentos_nf')}
                   className={`text-left border rounded-xl p-4 cursor-pointer hover:border-[#00237D] ${ui.card}`}
                 >
-                  <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Notas Fiscais Recebidas</div>
+                  <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Notas Fiscais no Período</div>
                   <div className="mt-2 text-2xl font-bold font-mono tabular-nums">
-                    {formatNum(biData.recebimentos_fornecedores.total_recebimentos)}
+                    {formatNum(biData.recebimentos_fornecedores.total_notas_registradas ?? biData.recebimentos_fornecedores.total_recebimentos)}
                   </div>
                   <div className={`mt-1.5 text-xs ${ui.muted}`}>
-                    {biData.recebimentos_fornecedores.recebimentos_fechados} fechada(s) · {biData.recebimentos_fornecedores.recebimentos_abertos} aberta(s)
+                    {biData.recebimentos_fornecedores.notas_fechadas ?? biData.recebimentos_fornecedores.recebimentos_fechados} fechada(s) · {biData.recebimentos_fornecedores.notas_abertas ?? biData.recebimentos_fornecedores.recebimentos_abertos} aberta(s)
                   </div>
                 </button>
 
@@ -2325,7 +2496,9 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                   <div className="mt-2 text-2xl font-bold font-mono tabular-nums">
                     {formatNum(biData.recebimentos_fornecedores.total_fornecedores_distintos)}
                   </div>
-                  <div className={`mt-1.5 text-xs ${ui.muted}`}>Com entregas registradas no período</div>
+                  <div className={`mt-1.5 text-xs ${ui.muted}`}>
+                    {biData.recebimentos_fornecedores.fornecedores_com_notas_fechadas} com nota fechada no período
+                  </div>
                 </button>
 
                 <div className={`border rounded-xl p-4 ${ui.card}`}>
@@ -2343,30 +2516,38 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                   onClick={() => openDrill('recebimentos_nf')}
                   className={`text-left border rounded-xl p-4 cursor-pointer hover:border-[#00237D] ${ui.card}`}
                 >
-                  <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Valor Financeiro Recebido</div>
+                  <div className={`text-[11px] font-bold uppercase tracking-wider ${ui.muted}`}>Valor Financeiro (Fechadas / Abertas)</div>
                   <div className="mt-2 text-2xl font-bold font-mono tabular-nums">
                     {formatBRL(biData.recebimentos_fornecedores.valor_financeiro_recebido)}
                   </div>
-                  <div className="mt-1.5">{renderVariationBadge(biData.comparacao_periodo_anterior.valor_recebimentos)}</div>
+                  <div className={`mt-1 text-[11px] font-mono tabular-nums ${ui.muted}`}>
+                    Fech: {formatBRL(biData.recebimentos_fornecedores.valor_recebimentos_fechados)} · Ab: {formatBRL(biData.recebimentos_fornecedores.valor_notas_abertas)}
+                  </div>
+                  <div className="mt-0.5">{renderVariationBadge(biData.comparacao_periodo_anterior.valor_recebimentos)}</div>
                 </button>
               </div>
 
-              {/* Aviso Transparente sobre Indicadores Não Registrados no Schema */}
+              {/* Aviso Transparente sobre Indicadores Não Registrados e Referência Temporal */}
               <div className={`border rounded-xl p-4 flex items-start gap-3 ${isDark ? 'bg-slate-900 border-amber-700/60 text-slate-200' : 'bg-amber-50 border-amber-200 text-amber-900'}`}>
                 <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                 <div className="text-xs space-y-1">
-                  <div className="font-bold">Indicadores de Qualidade no Recebimento e Pontualidade de Entrega</div>
+                  <div className="font-bold">Indicadores de Qualidade no Recebimento e Referência Temporal</div>
                   <p>
                     <strong>Indicador indisponível — informação não registrada:</strong> a base de produção não registra critérios estruturados de aprovação qualitativa, não conformidades (embalagem, integridade, temperatura, conformidade documental) ou data prevista de entrega nas notas fiscais. Situação <code>FECHADA</code> refere-se apenas ao encerramento administrativo da nota fiscal.
+                  </p>
+                  <p className="font-medium">
+                    Referência temporal adotada: {biData.recebimentos_fornecedores.referencia_temporal_utilizada}.
                   </p>
                 </div>
               </div>
 
-              {/* Evolução Mensal Recebimentos + Top 5 por Recebimentos */}
+              {/* Evolução Recebimentos + Top 5 por Recebimentos */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                 <div className={`lg:col-span-7 border rounded-xl p-5 ${ui.card}`}>
-                  <h3 className={`text-sm font-bold mb-1 ${ui.title}`}>Evolução Mensal de Recebimentos (Notas Fiscais)</h3>
-                  <p className={`text-xs mb-4 ${ui.muted}`}>Valor recebido (R$) e quantidade de notas fiscais emitidas por mês</p>
+                  <h3 className={`text-sm font-bold mb-1 ${ui.title}`}>
+                    Evolução {GRANULARIDADE_LABELS[biData.periodo.granularidade_aplicada || 'mensal']} de Recebimentos (Notas Fiscais)
+                  </h3>
+                  <p className={`text-xs mb-4 ${ui.muted}`}>Valor recebido (R$) e quantidade de notas fiscais no período</p>
                   <div className="h-64 w-full">
                     <ResponsiveContainer width="100%" height="100%">
                       <ComposedChart data={biData.recebimentos_fornecedores.evolucao_mensal_recebimentos} margin={{ top: 8, right: 12, left: 4, bottom: 4 }}>
@@ -2475,7 +2656,7 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                     <thead className={ui.tableHead}>
                       <tr className="text-left text-[11px] uppercase tracking-wider">
                         <th className="py-2.5 pr-2 font-semibold">Fornecedor</th>
-                        <th className="py-2.5 px-2 font-semibold text-right">Notas Fiscais</th>
+                        <th className="py-2.5 px-2 font-semibold text-right">Notas Fiscais (Fech./Ab.)</th>
                         <th className="py-2.5 px-2 font-semibold text-right">Linhas</th>
                         <th className="py-2.5 px-2 font-semibold text-right">Unidades</th>
                         <th className="py-2.5 pl-2 font-semibold text-right">Valor Total</th>
@@ -2501,7 +2682,12 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                               <Truck className="w-4 h-4 text-slate-400 shrink-0" />
                               <span>{f.nome}</span>
                             </td>
-                            <td className={`py-2.5 px-2 text-right font-mono tabular-nums ${ui.text}`}>{f.notas_count}</td>
+                            <td className={`py-2.5 px-2 text-right font-mono tabular-nums ${ui.text}`}>
+                              {f.notas_count}{' '}
+                              <span className={`text-[11px] ${ui.muted}`}>
+                                ({f.notas_fechadas ?? 0}F/{f.notas_abertas ?? 0}A)
+                              </span>
+                            </td>
                             <td className={`py-2.5 px-2 text-right font-mono tabular-nums ${ui.muted}`}>{f.itens_linhas}</td>
                             <td className={`py-2.5 px-2 text-right font-mono tabular-nums ${ui.text}`}>{formatNum(f.entradas_qtd)}</td>
                             <td className={`py-2.5 pl-2 text-right font-mono tabular-nums font-semibold ${ui.title}`}>{formatBRL(f.valor_total)}</td>
@@ -2535,7 +2721,7 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                       : 'Sem dados'}
                   </div>
                   <div className={`mt-1.5 text-xs ${ui.muted}`}>
-                    {biData.qualidade_atendimento.total_avaliacoes} respondida(s) de {biData.qualidade_atendimento.total_elegiveis} elegíveis ({formatPct(biData.qualidade_atendimento.taxa_participacao_pct)})
+                    {biData.qualidade_atendimento.total_avaliacoes_respondidas_geral ?? biData.qualidade_atendimento.total_avaliacoes} respondida(s) de {biData.qualidade_atendimento.total_elegiveis} elegíveis ({formatPct(biData.qualidade_atendimento.taxa_participacao_geral_pct ?? biData.qualidade_atendimento.taxa_participacao_pct)})
                   </div>
                 </button>
 
@@ -2578,6 +2764,24 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                   </div>
                 </button>
               </div>
+
+              {biData.qualidade_atendimento.resultados_filtrados?.filtro_ativo && (
+                <div className={`border rounded-xl px-4 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${ui.subCard}`}>
+                  <div>
+                    <span className="font-bold">Filtro de Classificação Ativo ({biData.qualidade_atendimento.resultados_filtrados.filtro_ativo}): </span>
+                    <span className="font-mono font-semibold">
+                      {biData.qualidade_atendimento.resultados_filtrados.total} registro(s)
+                    </span>
+                    {biData.qualidade_atendimento.resultados_filtrados.percentual_sobre_respondidas !== null && (
+                      <span> ({formatPct(biData.qualidade_atendimento.resultados_filtrados.percentual_sobre_respondidas)} sobre respondidas)</span>
+                    )}
+                    {biData.qualidade_atendimento.resultados_filtrados.media_geral !== null && (
+                      <span> · Média do recorte: {formatNum(biData.qualidade_atendimento.resultados_filtrados.media_geral)} / 5.0</span>
+                    )}
+                  </div>
+                  <span className={ui.muted}>Os cards gerais acima mantêm o universo completo do período.</span>
+                </div>
+              )}
 
               {/* 3 Perguntas Reais + Evolução Mensal Qualidade */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -2738,10 +2942,10 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
                                   {formatDateBR(av.data_atendimento)}
                                 </td>
                                 <td className={`py-3 px-2 text-center font-mono tabular-nums ${ui.text}`}>
-                                  {av.conceito_horario_previsto} ({av.avaliacao_entrega}) · {av.conceito_conforme_solicitado} ({av.avaliacao_qualidade}) · {av.conceito_funcionario_educado} ({av.avaliacao_agilidade})
+                                  {av.conceito_horario_previsto} ({av.avaliacao_entrega ?? 'N/I'}) · {av.conceito_conforme_solicitado} ({av.avaliacao_qualidade ?? 'N/I'}) · {av.conceito_funcionario_educado} ({av.avaliacao_agilidade ?? 'N/I'})
                                 </td>
                                 <td className="py-3 px-2 text-center font-mono font-bold text-amber-600">
-                                  {formatNum(av.avaliacao_media)}
+                                  {av.avaliacao_media !== null && av.avaliacao_media !== undefined ? formatNum(av.avaliacao_media) : 'N/I'}
                                 </td>
                                 <td className={`py-3 pl-2 italic ${ui.text}`}>{av.avaliacao_sugestao || '—'}</td>
                               </tr>
@@ -2798,6 +3002,7 @@ export const DashboardBIView: React.FC<DashboardBIViewProps> = ({
         filters={{
           dataInicio,
           dataFim,
+          granularidade: granularidade !== 'auto' ? granularidade : '',
           grupoId,
           subgrupoId,
           centroCustoId,

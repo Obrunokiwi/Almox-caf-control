@@ -734,6 +734,8 @@ export interface DashboardBIData {
     periodo_anterior_inicio: string;
     periodo_anterior_fim: string;
     dias_periodo: number;
+    granularidade_solicitada?: 'auto' | 'diario' | 'semanal' | 'mensal' | 'anual';
+    granularidade_aplicada?: 'diario' | 'semanal' | 'mensal' | 'anual';
   };
   filtros_aplicados: {
     grupo_id: number | null;
@@ -744,6 +746,7 @@ export interface DashboardBIData {
     prioridade: string | null;
     faixa_vencimento: string | null;
     classificacao_avaliacao: string | null;
+    granularidade?: string | null;
   };
   kpis: {
     // Posição instantânea atual (não representa saldo histórico da data final do filtro)
@@ -755,7 +758,11 @@ export interface DashboardBIData {
     itens_zerados: number;
     produtos_situacao_critica: number;
     indice_criticidade_pct: number | null;
-    // Movimentações no período selecionado
+    indice_criticidade_abastecimento_pct: number | null;
+    indice_criticidade_validade_pct: number | null;
+    lotes_criticos_validade_count: number;
+    total_lotes_validade_monitorados: number;
+    // Movimentações reais do Kardex no período selecionado
     valor_entradas_periodo: number;
     qtd_entradas_periodo: number;
     valor_saidas_periodo: number;
@@ -763,11 +770,17 @@ export interface DashboardBIData {
     qtd_saidas_requisicoes: number;
     qtd_saidas_manuais: number;
     devolucoes_estornos_qtd: number;
+    // Divergências entre requisições e Kardex (nunca misturadas aos saldos reais do Kardex)
+    divergencias_itens_count: number;
+    divergencias_valor_estimado: number;
     // Requisições no período selecionado (em_separacao NÃO é contabilizada como entregue!)
     requisicoes_total: number;
     requisicoes_atendidas: number;
+    requisicoes_entregues_comprovadas: number;
+    requisicoes_concluidas_legado: number;
     requisicoes_abertas: number;
     requisicoes_aguardando: number;
+    requisicoes_em_analise: number;
     requisicoes_em_separacao: number;
     requisicoes_pendentes: number;
     requisicoes_nao_atendidas: number;
@@ -778,6 +791,11 @@ export interface DashboardBIData {
     taxa_atendimento_integral_pct: number | null;
     taxa_conclusao_pct: number | null;
     tempo_medio_atendimento_horas: number | null;
+    // Recebimentos
+    notas_fechadas: number;
+    notas_abertas: number;
+    valor_recebimentos_fechados: number;
+    valor_notas_abertas: number;
     // Validade FEFO (posição atual de lotes com saldo > 0)
     lotes_vencidos: number;
     lotes_critico_30d: number;
@@ -802,9 +820,35 @@ export interface DashboardBIData {
     valor_recebimentos: BIComparacaoMetrica;
     qualidade_media: BIComparacaoMetrica;
   };
+  divergencias_movimentacao: {
+    observacao_metodologica: string;
+    total_itens_divergentes: number;
+    total_requisicoes_divergentes: number;
+    qtd_sem_movimentacao_kardex: number;
+    qtd_diferenca_parcial: number;
+    quantidade_impacto_estimado: number;
+    valor_impacto_estimado: number;
+    itens_preview: Array<{
+      requisicao_id: number;
+      numero_requisicao: string;
+      status: string;
+      data_referencia: string;
+      centro_custo_nome: string;
+      produto_id: number;
+      produto_codigo: string;
+      produto_nome: string;
+      quantidade_requisicao: number;
+      quantidade_kardex_liquida: number;
+      diferenca_estimada: number;
+      valor_estimado: number;
+      tipo_divergencia: 'sem_movimentacao_kardex' | 'divergencia_quantidade';
+    }>;
+  };
   operacao: {
     total_requisicoes: number;
     requisicoes_concluidas: number;
+    requisicoes_entregues_comprovadas: number;
+    requisicoes_concluidas_legado_sem_entrega: number;
     requisicoes_abertas: number;
     requisicoes_aguardando: number;
     requisicoes_em_analise: number;
@@ -817,11 +861,16 @@ export interface DashboardBIData {
     taxa_atendimento_integral_pct: number | null;
     taxa_conclusao_pct: number | null;
     tempo_medio_atendimento_horas: number | null;
+    tempo_medio_separacao_horas: number | null;
+    tempo_medio_entrega_comprovada_horas: number | null;
     qtd_linhas_itens_solicitados: number;
     qtd_linhas_itens_atendidos: number;
     qtd_unidades_solicitadas: number;
     qtd_unidades_atendidas: number;
+    qtd_unidades_entregues: number;
+    qtd_unidades_em_separacao: number;
     taxa_atendimento_unidades_pct: number | null;
+    nota_metodologica_legado: string;
     distribuicao_status: Array<{
       status: string;
       label: string;
@@ -878,6 +927,15 @@ export interface DashboardBIData {
     valor_em_risco_90d: number;
     indice_criticidade_pct: number | null;
     formula_indice_criticidade: string;
+    indice_criticidade_abastecimento_pct: number | null;
+    formula_indice_abastecimento: string;
+    indice_criticidade_validade_pct: number | null;
+    lotes_vencidos_monitorados: number;
+    lotes_vencer_30d_monitorados: number;
+    lotes_criticos_validade_num: number;
+    total_lotes_validade_monitorados: number;
+    lotes_excluidos_sem_validade_ou_placeholder: number;
+    formula_indice_validade: string;
     distribuicao_faixas_validade: Array<{
       faixa: string;
       label: string;
@@ -905,10 +963,17 @@ export interface DashboardBIData {
     }>;
   };
   recebimentos_fornecedores: {
+    referencia_temporal_utilizada: string;
     total_recebimentos: number;
+    total_notas_registradas: number;
     recebimentos_fechados: number;
     recebimentos_abertos: number;
+    notas_fechadas: number;
+    notas_abertas: number;
+    valor_recebimentos_fechados: number;
+    valor_notas_abertas: number;
     total_fornecedores_distintos: number;
+    fornecedores_com_notas_fechadas: number;
     valor_financeiro_recebido: number;
     qtd_itens_linhas_recebidos: number;
     qtd_unidades_recebidas: number;
@@ -939,6 +1004,8 @@ export interface DashboardBIData {
       fornecedor_id: number | null;
       nome: string;
       notas_count: number;
+      notas_fechadas?: number;
+      notas_abertas?: number;
       itens_linhas: number;
       entradas_qtd: number;
       valor_total: number;
@@ -947,6 +1014,8 @@ export interface DashboardBIData {
       fornecedor_id: number | null;
       nome: string;
       notas_count: number;
+      notas_fechadas?: number;
+      notas_abertas?: number;
       itens_linhas: number;
       entradas_qtd: number;
       valor_total: number;
@@ -956,6 +1025,8 @@ export interface DashboardBIData {
       fornecedor_id: number | null;
       nome: string;
       notas_count: number;
+      notas_fechadas?: number;
+      notas_abertas?: number;
       itens_linhas: number;
       entradas_qtd: number;
       valor_total: number;
@@ -1055,8 +1126,23 @@ export interface DashboardBIData {
   qualidade_atendimento: {
     total_elegiveis: number;
     total_avaliacoes: number;
+    total_avaliacoes_respondidas_geral: number;
     total_pendentes: number;
     taxa_participacao_pct: number | null;
+    taxa_participacao_geral_pct: number | null;
+    distribuicao_classificacoes: {
+      otimo: { qtd: number; pct: number };
+      bom: { qtd: number; pct: number };
+      ruim: { qtd: number; pct: number };
+      com_sugestao: { qtd: number; pct: number };
+      sem_sugestao: { qtd: number; pct: number };
+    };
+    resultados_filtrados: {
+      filtro_ativo: string | null;
+      total: number;
+      percentual_sobre_respondidas: number | null;
+      media_geral: number | null;
+    };
     media_geral: number | null;
     // Mapeamento real das 3 perguntas conforme AvaliacaoAtendimentoModal.tsx:
     // Pergunta 1 (Horário previsto) -> avaliacao_entrega
@@ -1111,13 +1197,13 @@ export interface DashboardBIData {
       centro_custo_nome: string;
       solicitante_nome?: string;
       data_atendimento: string;
-      avaliacao_agilidade: number;
-      avaliacao_qualidade: number;
-      avaliacao_entrega: number;
-      avaliacao_media: number;
-      conceito_horario_previsto: 'Ótimo' | 'Bom' | 'Ruim';
-      conceito_conforme_solicitado: 'Ótimo' | 'Bom' | 'Ruim';
-      conceito_funcionario_educado: 'Ótimo' | 'Bom' | 'Ruim';
+      avaliacao_agilidade: number | null;
+      avaliacao_qualidade: number | null;
+      avaliacao_entrega: number | null;
+      avaliacao_media: number | null;
+      conceito_horario_previsto: 'Ótimo' | 'Bom' | 'Ruim' | 'N/I';
+      conceito_conforme_solicitado: 'Ótimo' | 'Bom' | 'Ruim' | 'N/I';
+      conceito_funcionario_educado: 'Ótimo' | 'Bom' | 'Ruim' | 'N/I';
       avaliacao_sugestao?: string | null;
       avaliacao_data: string;
     }>;

@@ -266,6 +266,19 @@ export function switchUserSessionArea(token: string, targetAreaSigla: string): s
   return createSession(user.id, siglaNorm);
 }
 
+export function hasAreaAccess(user: UserSession | null, areaSigla?: string | null): boolean {
+  if (!user) return false;
+  if (user.id === 1 || user.login === 'admin' || user.perfil === 'admin' || user.perfil === 'ti_dpo') {
+    return true;
+  }
+  if ((user as any).acesso_area_negado) {
+    return false;
+  }
+  if (!areaSigla) return (user.areas_liberadas || []).length > 0;
+  const norm = areaSigla.toUpperCase().trim();
+  return Boolean((user.areas_liberadas || []).some((a) => String(a.sigla || '').toUpperCase().trim() === norm));
+}
+
 export function authenticateRequest(req: Request): UserSession | null {
   const authHeader = req.headers.authorization;
   if (!authHeader) {
@@ -285,15 +298,16 @@ export function authenticateRequest(req: Request): UserSession | null {
   }
 
   const sessionUser = getSessionUser(token, headerArea);
-  if (!sessionUser || (sessionUser as any).acesso_area_negado) {
-    const uid = parseInt(token, 10);
-    if (!isNaN(uid)) {
-      return getUserById(uid, headerArea);
-    }
-    return null;
+  if (sessionUser) {
+    return sessionUser;
   }
 
-  return sessionUser;
+  const uid = parseInt(token, 10);
+  if (!isNaN(uid)) {
+    return getUserById(uid, headerArea);
+  }
+
+  return null;
 }
 
 export function requireRole(allowedRoles: Array<'admin' | 'ti_dpo' | 'almoxarife' | 'requisitante'>) {
@@ -301,6 +315,12 @@ export function requireRole(allowedRoles: Array<'admin' | 'ti_dpo' | 'almoxarife
     const user = authenticateRequest(req);
     if (!user) {
       res.status(401).json({ error: 'Não autenticado' });
+      return;
+    }
+
+    const requestedArea = (req.headers['x-area-sigla'] || req.query.area || user.area_sigla) as string | undefined;
+    if (!hasAreaAccess(user, requestedArea)) {
+      res.status(403).json({ error: `Acesso negado à área operacional solicitada (${String(requestedArea || '').toUpperCase()}).` });
       return;
     }
 
@@ -345,6 +365,12 @@ export function requireModule(moduloChave: string) {
     const user = authenticateRequest(req);
     if (!user) {
       res.status(401).json({ error: 'Não autenticado' });
+      return;
+    }
+
+    const requestedArea = (req.headers['x-area-sigla'] || req.query.area || user.area_sigla) as string | undefined;
+    if (!hasAreaAccess(user, requestedArea)) {
+      res.status(403).json({ error: `Acesso negado à área operacional solicitada (${String(requestedArea || '').toUpperCase()}).` });
       return;
     }
 
