@@ -24,6 +24,16 @@ export type UnidadeMedida =
   | 'ROLO' 
   | string;
 
+export interface GrupoAreaResumo {
+  area_sigla: string;
+  area_nome: string;
+  ativos: number;
+  inativos: number;
+  total: number;
+  historicos_excluidos: number;
+  listas_reposicao?: number;
+}
+
 export interface GrupoProduto {
   id: number;
   codigo?: string | null;
@@ -32,17 +42,49 @@ export interface GrupoProduto {
   area_id_sugerida?: number | null;
   ativo: number;
   total_produtos?: number;
+  total_produtos_ativos?: number;
+  total_produtos_inativos?: number;
+  total_produtos_global?: number;
+  total_historicos_global?: number;
+  total_listas_reposicao_global?: number;
   total_subgrupos?: number;
+  areas_afetadas?: string[];
+  por_area?: GrupoAreaResumo[];
 }
 
 export interface SubgrupoProduto {
   id: number;
   grupo_id?: number | null;
   grupo_nome?: string | null;
+  grupo_codigo?: string | null;
   codigo?: string | null;
   nome: string;
   ativo: number;
   total_produtos?: number;
+  total_produtos_ativos?: number;
+  total_produtos_inativos?: number;
+  total_produtos_global?: number;
+  total_historicos_global?: number;
+  areas_afetadas?: string[];
+  por_area?: GrupoAreaResumo[];
+}
+
+export interface ProdutoTransferenciaItem {
+  id: number;
+  area_sigla: string;
+  area_nome: string;
+  codigo: string;
+  nome: string;
+  descricao?: string | null;
+  grupo_id: number | null;
+  grupo_nome?: string | null;
+  grupo_codigo?: string | null;
+  subgrupo_id: number | null;
+  subgrupo_nome?: string | null;
+  unidade_medida: string;
+  tipo: TipoProduto;
+  ativo: number;
+  version_signature: string;
 }
 export type StatusRequisicao = 
   | 'aguardando_atendimento'

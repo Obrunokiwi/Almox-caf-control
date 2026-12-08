@@ -1,0 +1,2702 @@
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  getCentralDb,
+  getAreaDb,
+  getAllActiveAreas,
+  syncMirrorsToAllAreas,
+  registrarLogAcesso,
+} from './db.ts';
+import { hasAreaAccess, type UserSession } from './auth.ts';
+import type {
+  GrupoAreaResumo,
+  GrupoProduto,
+  SubgrupoProduto,
+  ProdutoTransferenciaItem,
+  TipoProduto,
+} from '../types/index.ts';
+
+// ============================================================================
+// ERRO HTTP PADRONIZADO DO DOMÍNIO DE GRUPOS E SUBGRUPOS
+// ============================================================================
+
+export class CatalogDomainError extends Error {
+  statusCode: number;
+  details?: Record<string, any>;
+
+  constructor(statusCode: number, message: string, details?: Record<string, any>) {
+    super(message);
+    this.name = 'CatalogDomainError';
+    this.statusCode = statusCode;
+    this.details = details;
+  }
+}
+
+// ============================================================================
+// NORMALIZAÇÃO, UNICIDADE E PROTEÇÃO DE CONCORRÊNCIA / DUPLO CLIQUE
+// ============================================================================
+
+/**
+ * Normaliza textos cadastrais (trim + colapso de espaços internos + caixa alta)
+ * para armazenamento padronizado e comparação insensível a maiúsculas/minúsculas e espaços extras.
+ */
+export function normalizeCatalogText(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  return String(value).trim().replace(/\s+/g, ' ').toUpperCase();
+}
+
+/**
+ * Chave canônica de comparação (sem espaços extras e em caixa alta).
+ */
+export function canonicalCompareKey(value: unknown): string {
+  return normalizeCatalogText(value);
+}
+
+// Controle em memória contra duplo clique (idempotency_key) e execução concorrente de mutações críticas
+const inFlightOperations = new Set<string>();
+const completedIdempotencyKeys = new Map<string, { timestamp: number; summary: any }>();
+const IDEMPOTENCY_TTL_MS = 5 * 60 * 1000; // 5 minutos
+let catalogMutationLock = false;
+
+function cleanupExpiredIdempotencyKeys() {
+  const now = Date.now();
+  for (const [key, entry] of completedIdempotencyKeys.entries()) {
+    if (now - entry.timestamp > IDEMPOTENCY_TTL_MS) {
+      completedIdempotencyKeys.delete(key);
+    }
+  }
+}
+
+/**
+ * Garante proteção contra duplo clique via idempotency_key e serialização
+ * segura das mutações críticas de grupos/subgrupos no processo Node.js.
+ */
+function runSerializedCatalogMutation<T>(
+  idempotencyKey: string | undefined,
+  operationScope: string,
+  fn: () => T
+): T {
+  cleanupExpiredIdempotencyKeys();
+
+  const normalizedKey = idempotencyKey ? String(idempotencyKey).trim() : '';
+  const scopedKey = normalizedKey ? `${operationScope}:${normalizedKey}` : '';
+
+  if (scopedKey) {
+    if (inFlightOperations.has(scopedKey) || completedIdempotencyKeys.has(scopedKey)) {
+      throw new CatalogDomainError(
+        409,
+        'Esta solicitação já está sendo processada ou já foi concluída recentemente (proteção contra duplo clique).'
+      );
+    }
+  }
+
+  if (catalogMutationLock) {
+    throw new CatalogDomainError(
+      409,
+      'Outra operação de reorganização de grupos/subgrupos está em execução simultânea. Aguarde alguns instantes e tente novamente.'
+    );
+  }
+
+  catalogMutationLock = true;
+  if (scopedKey) {
+    inFlightOperations.add(scopedKey);
+  }
+
+  try {
+    const result = fn();
+    if (scopedKey) {
+      completedIdempotencyKeys.set(scopedKey, { timestamp: Date.now(), summary: true });
+    }
+    return result;
+  } finally {
+    if (scopedKey) {
+      inFlightOperations.delete(scopedKey);
+    }
+    catalogMutationLock = false;
+  }
+}
+
+/**
+ * Executa uma transação coordenada (BEGIN IMMEDIATE ... COMMIT / ROLLBACK)
+ * sobre múltiplos bancos SQLite (banco central + bancos de áreas operacionais).
+ * Caso ocorra qualquer exceção em qualquer etapa, todos os bancos abertos sofrem ROLLBACK integral.
+ */
+function executeMultiDbTransaction<T>(dbs: DatabaseSync[], fn: () => T): T {
+  const uniqueDbs: DatabaseSync[] = [];
+  const seen = new Set<DatabaseSync>();
+  for (const conn of dbs) {
+    if (conn && !seen.has(conn)) {
+      seen.add(conn);
+      uniqueDbs.push(conn);
+    }
+  }
+
+  const opened: DatabaseSync[] = [];
+  try {
+    for (const conn of uniqueDbs) {
+      conn.exec('BEGIN IMMEDIATE TRANSACTION;');
+      opened.push(conn);
+    }
+    const result = fn();
+    // Commit na ordem inversa (áreas primeiro, central por último ou vice-versa; todas já com lock IMMEDIATE)
+    for (let i = opened.length - 1; i >= 0; i--) {
+      opened[i].exec('COMMIT;');
+    }
+    return result;
+  } catch (err) {
+    for (let i = opened.length - 1; i >= 0; i--) {
+      try {
+        opened[i].exec('ROLLBACK;');
+      } catch {
+        // ignora se a conexão já reverteu automaticamente
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Propaga cirurgicamente um grupo para uma conexão de área dentro de uma transação já aberta,
+ * usando UPSERT in-place (sem disparar DELETE / ON DELETE CASCADE).
+ */
+function upsertGrupoInAreaTx(
+  areaDb: DatabaseSync,
+  grupo: { id: number; codigo: string | null; nome: string; tipo_padrao: string; ativo: number }
+) {
+  if (grupo.codigo) {
+    areaDb
+      .prepare("UPDATE grupos_produtos SET codigo = NULL WHERE UPPER(COALESCE(codigo, '')) = UPPER(?) AND id != ?")
+      .run(String(grupo.codigo), grupo.id);
+  }
+  areaDb
+    .prepare(`
+      INSERT INTO grupos_produtos (id, codigo, nome, tipo_padrao, ativo)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        codigo = excluded.codigo,
+        nome = excluded.nome,
+        tipo_padrao = excluded.tipo_padrao,
+        ativo = excluded.ativo
+    `)
+    .run(grupo.id, grupo.codigo, grupo.nome, grupo.tipo_padrao, grupo.ativo ?? 1);
+}
+
+/**
+ * Propaga cirurgicamente um subgrupo para uma conexão de área dentro de uma transação já aberta,
+ * usando UPSERT in-place (sem disparar DELETE).
+ */
+function upsertSubgrupoInAreaTx(
+  areaDb: DatabaseSync,
+  subgrupo: { id: number; grupo_id: number | null; codigo: string | null; nome: string; ativo: number; criado_em?: string | null }
+) {
+  areaDb
+    .prepare(`
+      INSERT INTO subgrupos_produtos (id, grupo_id, codigo, nome, ativo, criado_em)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        grupo_id = excluded.grupo_id,
+        codigo = excluded.codigo,
+        nome = excluded.nome,
+        ativo = excluded.ativo
+    `)
+    .run(
+      subgrupo.id,
+      subgrupo.grupo_id ?? null,
+      subgrupo.codigo ?? null,
+      subgrupo.nome,
+      subgrupo.ativo ?? 1,
+      subgrupo.criado_em || new Date().toISOString()
+    );
+}
+
+/**
+ * Verifica integridade relacional pós-operação em um banco de área:
+ * Nenhum produto não excluído pode apontar para um subgrupo pertencente a outro grupo.
+ */
+function assertAreaProductGroupSubgroupIntegrity(areaDb: DatabaseSync, areaSigla: string, filterProductIds?: number[]) {
+  if (filterProductIds && filterProductIds.length > 0) {
+    const CHUNK = 400;
+    for (let i = 0; i < filterProductIds.length; i += CHUNK) {
+      const slice = filterProductIds.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => '?').join(',');
+      const invalid = areaDb
+        .prepare(`
+          SELECT p.id, p.codigo, p.grupo_id, p.subgrupo_id, sg.grupo_id as sg_grupo_id
+          FROM produtos p
+          LEFT JOIN subgrupos_produtos sg ON p.subgrupo_id = sg.id
+          WHERE p.id IN (${placeholders})
+            AND p.subgrupo_id IS NOT NULL
+            AND (sg.id IS NULL OR COALESCE(sg.grupo_id, -1) != COALESCE(p.grupo_id, -2))
+          LIMIT 1
+        `)
+        .get(...slice) as any;
+      if (invalid) {
+        throw new CatalogDomainError(
+          500,
+          `Falha de integridade pós-operação na área ${areaSigla}: o produto ${invalid.codigo} ficou com grupo/subgrupo inconsistente. Operação revertida.`
+        );
+      }
+    }
+    return;
+  }
+
+  const invalid = areaDb
+    .prepare(`
+      SELECT p.id, p.codigo, p.grupo_id, p.subgrupo_id, sg.grupo_id as sg_grupo_id
+      FROM produtos p
+      LEFT JOIN subgrupos_produtos sg ON p.subgrupo_id = sg.id
+      WHERE COALESCE(p.excluido, 0) = 0
+        AND p.subgrupo_id IS NOT NULL
+        AND (sg.id IS NULL OR COALESCE(sg.grupo_id, -1) != COALESCE(p.grupo_id, -2))
+      LIMIT 1
+    `)
+    .get() as any;
+
+  if (invalid) {
+    throw new CatalogDomainError(
+      500,
+      `Falha de integridade pós-operação na área ${areaSigla}: o produto ${invalid.codigo} ficou com grupo/subgrupo inconsistente. Operação revertida.`
+    );
+  }
+}
+
+// ============================================================================
+// PERMISSÕES DE CATÁLOGO COMPARTILHADO E MULTIÁREA (§11)
+// ============================================================================
+
+export function assertCatalogEditorRole(user: UserSession | null, activeAreaSigla?: string) {
+  if (!user) {
+    throw new CatalogDomainError(401, 'Não autenticado.');
+  }
+  if (user.perfil !== 'admin' && user.perfil !== 'ti_dpo' && user.perfil !== 'almoxarife') {
+    throw new CatalogDomainError(
+      403,
+      'Acesso negado. Apenas Administradores e Almoxarifes autorizados podem gerenciar grupos e subgrupos.'
+    );
+  }
+  if (activeAreaSigla && !hasAreaAccess(user, activeAreaSigla)) {
+    throw new CatalogDomainError(
+      403,
+      `Acesso negado. Seu usuário não possui permissão para operar na área ${activeAreaSigla.toUpperCase()}.`
+    );
+  }
+}
+
+export function assertCatalogAdminRole(user: UserSession | null, activeAreaSigla?: string) {
+  if (!user) {
+    throw new CatalogDomainError(401, 'Não autenticado.');
+  }
+  if (user.perfil !== 'admin' && user.perfil !== 'ti_dpo') {
+    throw new CatalogDomainError(403, 'Apenas Administradores podem excluir grupos ou subgrupos de produtos.');
+  }
+  if (activeAreaSigla && !hasAreaAccess(user, activeAreaSigla)) {
+    throw new CatalogDomainError(
+      403,
+      `Acesso negado à área operacional ${activeAreaSigla.toUpperCase()}.`
+    );
+  }
+}
+
+/**
+ * Verifica se o usuário possui permissão em todas as áreas operacionais afetadas por uma alteração
+ * no catálogo compartilhado (edição de grupo/subgrupo, transferência de subgrupo, unificação de grupos).
+ */
+function assertUserHasAccessToAffectedAreas(user: UserSession, affectedAreaSiglas: string[], actionLabel: string) {
+  if (user.perfil === 'admin' || user.perfil === 'ti_dpo' || user.id === 1 || user.login === 'admin') {
+    return;
+  }
+  const unauthorized = affectedAreaSiglas.filter((sigla) => !hasAreaAccess(user, sigla));
+  if (unauthorized.length > 0) {
+    throw new CatalogDomainError(
+      403,
+      `Operação bloqueada (${actionLabel}): este registro do catálogo compartilhado possui vínculos na(s) área(s) [${unauthorized.join(', ')}], para a(s) qual(is) seu usuário não possui permissão.`
+    );
+  }
+}
+
+// ============================================================================
+// CONTADORES MULTIÁREA E CONSULTA DE GRUPOS E SUBGRUPOS
+// ============================================================================
+
+interface AreaGroupStats {
+  ativos: number;
+  inativos: number;
+  historicos_excluidos: number;
+  listas_reposicao: number;
+}
+
+function collectGroupStatsAcrossAreas(): Map<string, Map<number, AreaGroupStats>> {
+  const areas = getAllActiveAreas();
+  const result = new Map<string, Map<number, AreaGroupStats>>();
+
+  for (const area of areas) {
+    const areaMap = new Map<number, AreaGroupStats>();
+    try {
+      const aDb = getAreaDb(area.sigla);
+      const prodRows = aDb
+        .prepare(`
+          SELECT
+            grupo_id,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND ativo = 1 THEN 1 ELSE 0 END) as ativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND COALESCE(ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 1 THEN 1 ELSE 0 END) as historicos_excluidos
+          FROM produtos
+          WHERE grupo_id IS NOT NULL
+          GROUP BY grupo_id
+        `)
+        .all() as any[];
+
+      for (const r of prodRows) {
+        const gid = Number(r.grupo_id);
+        areaMap.set(gid, {
+          ativos: Number(r.ativos || 0),
+          inativos: Number(r.inativos || 0),
+          historicos_excluidos: Number(r.historicos_excluidos || 0),
+          listas_reposicao: 0,
+        });
+      }
+
+      try {
+        const lrRows = aDb
+          .prepare(`
+            SELECT grupo_id, COUNT(*) as total
+            FROM listas_reposicao
+            WHERE grupo_id IS NOT NULL
+            GROUP BY grupo_id
+          `)
+          .all() as any[];
+        for (const lr of lrRows) {
+          const gid = Number(lr.grupo_id);
+          const prev = areaMap.get(gid) || { ativos: 0, inativos: 0, historicos_excluidos: 0, listas_reposicao: 0 };
+          prev.listas_reposicao = Number(lr.total || 0);
+          areaMap.set(gid, prev);
+        }
+      } catch {
+        // tabela listas_reposicao pode não ter registros
+      }
+    } catch {
+      // ignora erro isolado de leitura de área inativa/inacessível
+    }
+    result.set(area.sigla.toUpperCase(), areaMap);
+  }
+
+  return result;
+}
+
+interface AreaSubgroupStats {
+  ativos: number;
+  inativos: number;
+  historicos_excluidos: number;
+}
+
+function collectSubgroupStatsAcrossAreas(): Map<string, Map<number, AreaSubgroupStats>> {
+  const areas = getAllActiveAreas();
+  const result = new Map<string, Map<number, AreaSubgroupStats>>();
+
+  for (const area of areas) {
+    const areaMap = new Map<number, AreaSubgroupStats>();
+    try {
+      const aDb = getAreaDb(area.sigla);
+      const prodRows = aDb
+        .prepare(`
+          SELECT
+            subgrupo_id,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND ativo = 1 THEN 1 ELSE 0 END) as ativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND COALESCE(ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 1 THEN 1 ELSE 0 END) as historicos_excluidos
+          FROM produtos
+          WHERE subgrupo_id IS NOT NULL
+          GROUP BY subgrupo_id
+        `)
+        .all() as any[];
+
+      for (const r of prodRows) {
+        const sgId = Number(r.subgrupo_id);
+        areaMap.set(sgId, {
+          ativos: Number(r.ativos || 0),
+          inativos: Number(r.inativos || 0),
+          historicos_excluidos: Number(r.historicos_excluidos || 0),
+        });
+      }
+    } catch {
+      // ignora erro isolado
+    }
+    result.set(area.sigla.toUpperCase(), areaMap);
+  }
+
+  return result;
+}
+
+export function listGruposProdutos(activeAreaSigla = 'ALM'): GrupoProduto[] {
+  const central = getCentralDb();
+  const areas = getAllActiveAreas();
+  const activeNorm = String(activeAreaSigla || 'ALM').toUpperCase().trim();
+  const statsByArea = collectGroupStatsAcrossAreas();
+
+  const rows = central
+    .prepare(`
+      SELECT
+        gp.*,
+        (SELECT COUNT(*) FROM subgrupos_produtos sg WHERE sg.grupo_id = gp.id AND sg.ativo = 1) as total_subgrupos
+      FROM grupos_produtos gp
+      WHERE gp.ativo = 1
+      ORDER BY gp.nome ASC
+    `)
+    .all() as any[];
+
+  return rows.map((r) => {
+    const gid = Number(r.id);
+    const porArea: GrupoAreaResumo[] = [];
+    const areasAfetadas: string[] = [];
+    let totalGlobal = 0;
+    let totalHistoricosGlobal = 0;
+    let totalListasGlobal = 0;
+    let activeAtivos = 0;
+    let activeInativos = 0;
+
+    for (const area of areas) {
+      const sigla = area.sigla.toUpperCase();
+      const st = statsByArea.get(sigla)?.get(gid) || {
+        ativos: 0,
+        inativos: 0,
+        historicos_excluidos: 0,
+        listas_reposicao: 0,
+      };
+      const totalArea = st.ativos + st.inativos;
+      totalGlobal += totalArea;
+      totalHistoricosGlobal += st.historicos_excluidos;
+      totalListasGlobal += st.listas_reposicao;
+
+      if (sigla === activeNorm) {
+        activeAtivos = st.ativos;
+        activeInativos = st.inativos;
+      }
+
+      if (totalArea > 0 || st.historicos_excluidos > 0 || st.listas_reposicao > 0) {
+        areasAfetadas.push(sigla);
+      }
+
+      porArea.push({
+        area_sigla: sigla,
+        area_nome: area.nome,
+        ativos: st.ativos,
+        inativos: st.inativos,
+        total: totalArea,
+        historicos_excluidos: st.historicos_excluidos,
+        listas_reposicao: st.listas_reposicao,
+      });
+    }
+
+    return {
+      id: gid,
+      codigo: r.codigo,
+      nome: r.nome,
+      tipo_padrao: (r.tipo_padrao === 'nao_consumivel' ? 'nao_consumivel' : 'consumivel') as TipoProduto,
+      ativo: Number(r.ativo ?? 1),
+      total_subgrupos: Number(r.total_subgrupos || 0),
+      total_produtos: activeAtivos + activeInativos,
+      total_produtos_ativos: activeAtivos,
+      total_produtos_inativos: activeInativos,
+      total_produtos_global: totalGlobal,
+      total_historicos_global: totalHistoricosGlobal,
+      total_listas_reposicao_global: totalListasGlobal,
+      areas_afetadas: areasAfetadas,
+      por_area: porArea,
+    };
+  });
+}
+
+export function listSubgruposProdutos(activeAreaSigla = 'ALM', grupoIdFilter?: number | null): SubgrupoProduto[] {
+  const central = getCentralDb();
+  const areas = getAllActiveAreas();
+  const activeNorm = String(activeAreaSigla || 'ALM').toUpperCase().trim();
+  const statsByArea = collectSubgroupStatsAcrossAreas();
+
+  let sql = `
+    SELECT
+      sg.*,
+      gp.nome as grupo_nome,
+      gp.codigo as grupo_codigo
+    FROM subgrupos_produtos sg
+    LEFT JOIN grupos_produtos gp ON sg.grupo_id = gp.id
+    WHERE sg.ativo = 1
+  `;
+  const params: any[] = [];
+  if (grupoIdFilter !== undefined && grupoIdFilter !== null && !Number.isNaN(Number(grupoIdFilter))) {
+    sql += ' AND sg.grupo_id = ?';
+    params.push(Number(grupoIdFilter));
+  }
+  sql += ' ORDER BY gp.nome ASC, sg.nome ASC';
+
+  const rows = central.prepare(sql).all(...params) as any[];
+
+  return rows.map((r) => {
+    const sgId = Number(r.id);
+    const porArea: GrupoAreaResumo[] = [];
+    const areasAfetadas: string[] = [];
+    let totalGlobal = 0;
+    let totalHistoricosGlobal = 0;
+    let activeAtivos = 0;
+    let activeInativos = 0;
+
+    for (const area of areas) {
+      const sigla = area.sigla.toUpperCase();
+      const st = statsByArea.get(sigla)?.get(sgId) || {
+        ativos: 0,
+        inativos: 0,
+        historicos_excluidos: 0,
+      };
+      const totalArea = st.ativos + st.inativos;
+      totalGlobal += totalArea;
+      totalHistoricosGlobal += st.historicos_excluidos;
+
+      if (sigla === activeNorm) {
+        activeAtivos = st.ativos;
+        activeInativos = st.inativos;
+      }
+
+      if (totalArea > 0 || st.historicos_excluidos > 0) {
+        areasAfetadas.push(sigla);
+      }
+
+      porArea.push({
+        area_sigla: sigla,
+        area_nome: area.nome,
+        ativos: st.ativos,
+        inativos: st.inativos,
+        total: totalArea,
+        historicos_excluidos: st.historicos_excluidos,
+      });
+    }
+
+    return {
+      id: sgId,
+      grupo_id: r.grupo_id !== null && r.grupo_id !== undefined ? Number(r.grupo_id) : null,
+      grupo_nome: r.grupo_nome || null,
+      grupo_codigo: r.grupo_codigo || null,
+      codigo: r.codigo || null,
+      nome: r.nome,
+      ativo: Number(r.ativo ?? 1),
+      total_produtos: activeAtivos + activeInativos,
+      total_produtos_ativos: activeAtivos,
+      total_produtos_inativos: activeInativos,
+      total_produtos_global: totalGlobal,
+      total_historicos_global: totalHistoricosGlobal,
+      areas_afetadas: areasAfetadas,
+      por_area: porArea,
+    };
+  });
+}
+
+/**
+ * Consulta o impacto multiárea de um grupo (incluindo distribuição de tipos dos produtos vinculados
+ * para avisos de alteração de tipo_padrao).
+ */
+export function getGrupoImpacto(grupoId: number, activeAreaSigla = 'ALM') {
+  const central = getCentralDb();
+  const grupo = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(grupoId) as any;
+  if (!grupo) {
+    throw new CatalogDomainError(404, 'Grupo de produtos não encontrado.');
+  }
+
+  const areas = getAllActiveAreas();
+  const porArea: Array<{
+    area_sigla: string;
+    area_nome: string;
+    ativos: number;
+    inativos: number;
+    total: number;
+    consumiveis: number;
+    nao_consumiveis: number;
+    historicos_excluidos: number;
+    listas_reposicao: number;
+  }> = [];
+
+  let totalConsumiveis = 0;
+  let totalNaoConsumiveis = 0;
+  let totalProdutosGlobal = 0;
+  const areasAfetadas: string[] = [];
+
+  for (const area of areas) {
+    try {
+      const aDb = getAreaDb(area.sigla);
+      const row = aDb
+        .prepare(`
+          SELECT
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND ativo = 1 THEN 1 ELSE 0 END) as ativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND COALESCE(ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND tipo = 'consumivel' THEN 1 ELSE 0 END) as consumiveis,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND tipo = 'nao_consumivel' THEN 1 ELSE 0 END) as nao_consumiveis,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 1 THEN 1 ELSE 0 END) as historicos_excluidos
+          FROM produtos
+          WHERE grupo_id = ?
+        `)
+        .get(grupoId) as any;
+
+      let lrCount = 0;
+      try {
+        lrCount = Number(
+          (aDb.prepare('SELECT COUNT(*) as c FROM listas_reposicao WHERE grupo_id = ?').get(grupoId) as any)?.c || 0
+        );
+      } catch {}
+
+      const ativos = Number(row?.ativos || 0);
+      const inativos = Number(row?.inativos || 0);
+      const consumiveis = Number(row?.consumiveis || 0);
+      const naoConsumiveis = Number(row?.nao_consumiveis || 0);
+      const historicos = Number(row?.historicos_excluidos || 0);
+      const total = ativos + inativos;
+
+      totalConsumiveis += consumiveis;
+      totalNaoConsumiveis += naoConsumiveis;
+      totalProdutosGlobal += total;
+
+      if (total > 0 || historicos > 0 || lrCount > 0) {
+        areasAfetadas.push(area.sigla.toUpperCase());
+      }
+
+      porArea.push({
+        area_sigla: area.sigla.toUpperCase(),
+        area_nome: area.nome,
+        ativos,
+        inativos,
+        total,
+        consumiveis,
+        nao_consumiveis: naoConsumiveis,
+        historicos_excluidos: historicos,
+        listas_reposicao: lrCount,
+      });
+    } catch {}
+  }
+
+  const subgruposCount = Number(
+    (central.prepare('SELECT COUNT(*) as c FROM subgrupos_produtos WHERE grupo_id = ?').get(grupoId) as any)?.c || 0
+  );
+
+  return {
+    grupo: {
+      id: Number(grupo.id),
+      codigo: grupo.codigo,
+      nome: grupo.nome,
+      tipo_padrao: grupo.tipo_padrao,
+      ativo: Number(grupo.ativo ?? 1),
+    },
+    area_ativa: activeAreaSigla.toUpperCase(),
+    total_subgrupos: subgruposCount,
+    total_produtos_global: totalProdutosGlobal,
+    total_consumiveis: totalConsumiveis,
+    total_nao_consumiveis: totalNaoConsumiveis,
+    areas_afetadas: areasAfetadas,
+    por_area: porArea,
+  };
+}
+
+// ============================================================================
+// CRIAÇÃO, EDIÇÃO E EXCLUSÃO PROTEGIDA DE GRUPOS (§3 e §9)
+// ============================================================================
+
+function generateNextGroupCode(central: DatabaseSync, allGroups: any[]): string {
+  const existingCodes = new Set(allGroups.map((g) => canonicalCompareKey(g.codigo)).filter(Boolean));
+  let seq = allGroups.length + 1;
+  let candidate = `GRP-${String(seq).padStart(3, '0')}`;
+  while (existingCodes.has(candidate)) {
+    seq++;
+    candidate = `GRP-${String(seq).padStart(3, '0')}`;
+  }
+  return candidate;
+}
+
+export function createGrupoProduto(params: {
+  user: UserSession | null;
+  ip?: string;
+  activeAreaSigla: string;
+  codigo?: string;
+  nome?: string;
+  tipo_padrao?: string;
+}) {
+  const { user, ip = '127.0.0.1', activeAreaSigla } = params;
+  assertCatalogEditorRole(user, activeAreaSigla);
+
+  const nomeNorm = normalizeCatalogText(params.nome);
+  if (!nomeNorm) {
+    throw new CatalogDomainError(400, 'O nome do grupo de produtos é obrigatório.');
+  }
+
+  const tipoNorm: TipoProduto = params.tipo_padrao === 'nao_consumivel' ? 'nao_consumivel' : 'consumivel';
+  const central = getCentralDb();
+  const allGroups = central.prepare('SELECT id, codigo, nome, ativo FROM grupos_produtos').all() as any[];
+
+  const dupNome = allGroups.find((g) => canonicalCompareKey(g.nome) === nomeNorm);
+  if (dupNome) {
+    throw new CatalogDomainError(
+      409,
+      `Já existe um grupo cadastrado com o nome "${dupNome.nome}" (Código: ${dupNome.codigo || `ID ${dupNome.id}`}).`
+    );
+  }
+
+  let codNorm = normalizeCatalogText(params.codigo);
+  if (codNorm) {
+    const dupCodigo = allGroups.find((g) => canonicalCompareKey(g.codigo) === codNorm);
+    if (dupCodigo) {
+      throw new CatalogDomainError(
+        409,
+        `Já existe um grupo cadastrado com o código "${dupCodigo.codigo}" (${dupCodigo.nome}).`
+      );
+    }
+  } else {
+    codNorm = generateNextGroupCode(central, allGroups);
+  }
+
+  const info = central
+    .prepare(`
+      INSERT INTO grupos_produtos (codigo, nome, tipo_padrao, ativo)
+      VALUES (?, ?, ?, 1)
+    `)
+    .run(codNorm, nomeNorm, tipoNorm);
+
+  syncMirrorsToAllAreas();
+
+  const novo = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(info.lastInsertRowid) as any;
+
+  registrarLogAcesso(
+    user!,
+    ip,
+    'catalogo_criacao_grupo',
+    JSON.stringify({
+      operacao: 'CRIACAO_GRUPO',
+      grupo_id: Number(novo.id),
+      codigo: novo.codigo,
+      nome: novo.nome,
+      tipo_padrao: novo.tipo_padrao,
+    }),
+    activeAreaSigla
+  );
+
+  return novo;
+}
+
+export function updateGrupoProduto(params: {
+  user: UserSession | null;
+  ip?: string;
+  activeAreaSigla: string;
+  id: number;
+  codigo?: string;
+  nome?: string;
+  tipo_padrao?: string;
+  idempotency_key?: string;
+}) {
+  const { user, ip = '127.0.0.1', activeAreaSigla, id } = params;
+  assertCatalogEditorRole(user, activeAreaSigla);
+
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new CatalogDomainError(400, 'Identificador de grupo inválido.');
+  }
+
+  const nomeNorm = normalizeCatalogText(params.nome);
+  if (!nomeNorm) {
+    throw new CatalogDomainError(400, 'O nome do grupo de produtos é obrigatório.');
+  }
+
+  if (
+    params.tipo_padrao !== undefined &&
+    params.tipo_padrao !== null &&
+    params.tipo_padrao !== 'consumivel' &&
+    params.tipo_padrao !== 'nao_consumivel'
+  ) {
+    throw new CatalogDomainError(400, 'Tipo padrão inválido. Valores permitidos: consumivel ou nao_consumivel.');
+  }
+
+  return runSerializedCatalogMutation(params.idempotency_key, `edit_grupo_${id}`, () => {
+    const central = getCentralDb();
+    const existing = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(id) as any;
+    if (!existing) {
+      throw new CatalogDomainError(404, 'Grupo de produtos não encontrado.');
+    }
+
+    // Verifica permissões multiárea caso o grupo possua produtos vinculados em outras áreas (§11)
+    const impacto = getGrupoImpacto(id, activeAreaSigla);
+    assertUserHasAccessToAffectedAreas(user!, impacto.areas_afetadas, 'edição de grupo compartilhado');
+
+    const codInput = params.codigo !== undefined ? normalizeCatalogText(params.codigo) : normalizeCatalogText(existing.codigo);
+    if (!codInput) {
+      throw new CatalogDomainError(400, 'O código do grupo não pode ficar em branco.');
+    }
+
+    const allGroups = central.prepare('SELECT id, codigo, nome FROM grupos_produtos WHERE id != ?').all(id) as any[];
+    const dupNome = allGroups.find((g) => canonicalCompareKey(g.nome) === nomeNorm);
+    if (dupNome) {
+      throw new CatalogDomainError(
+        409,
+        `Não é possível salvar: já existe outro grupo com o nome "${dupNome.nome}" (Código: ${dupNome.codigo || dupNome.id}).`
+      );
+    }
+
+    const dupCodigo = allGroups.find((g) => canonicalCompareKey(g.codigo) === codInput);
+    if (dupCodigo) {
+      throw new CatalogDomainError(
+        409,
+        `Não é possível salvar: já existe outro grupo com o código "${dupCodigo.codigo}" (${dupCodigo.nome}).`
+      );
+    }
+
+    const novoTipo: TipoProduto =
+      params.tipo_padrao === 'nao_consumivel'
+        ? 'nao_consumivel'
+        : params.tipo_padrao === 'consumivel'
+        ? 'consumivel'
+        : existing.tipo_padrao;
+
+    const areas = getAllActiveAreas();
+    const areaDbs = areas.map((a) => getAreaDb(a.sigla));
+
+    // Atualiza atomicamente no banco central e nos espelhos das áreas,
+    // preservando ID interno, subgrupos vinculados e SEM alterar produtos.tipo existentes (§3).
+    executeMultiDbTransaction([central, ...areaDbs], () => {
+      central
+        .prepare(`
+          UPDATE grupos_produtos
+          SET codigo = ?,
+              nome = ?,
+              tipo_padrao = ?
+          WHERE id = ?
+        `)
+        .run(codInput, nomeNorm, novoTipo, id);
+
+      const updatedRow = {
+        id,
+        codigo: codInput,
+        nome: nomeNorm,
+        tipo_padrao: novoTipo,
+        ativo: Number(existing.ativo ?? 1),
+      };
+
+      for (const aDb of areaDbs) {
+        upsertGrupoInAreaTx(aDb, updatedRow);
+      }
+    });
+
+    const updated = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(id) as any;
+
+    registrarLogAcesso(
+      user!,
+      ip,
+      'catalogo_edicao_grupo',
+      JSON.stringify({
+        operacao: 'EDICAO_GRUPO',
+        grupo_id: id,
+        areas_afetadas: impacto.areas_afetadas,
+        total_produtos_vinculados: impacto.total_produtos_global,
+        valores_anteriores: {
+          codigo: existing.codigo,
+          nome: existing.nome,
+          tipo_padrao: existing.tipo_padrao,
+        },
+        valores_novos: {
+          codigo: updated.codigo,
+          nome: updated.nome,
+          tipo_padrao: updated.tipo_padrao,
+        },
+        produtos_existentes_alterados_tipo: false,
+      }),
+      activeAreaSigla
+    );
+
+    return {
+      ...updated,
+      areas_afetadas: impacto.areas_afetadas,
+      total_produtos_global: impacto.total_produtos_global,
+    };
+  });
+}
+
+export function deleteGrupoProduto(params: {
+  user: UserSession | null;
+  ip?: string;
+  activeAreaSigla: string;
+  id: number;
+}) {
+  const { user, ip = '127.0.0.1', activeAreaSigla, id } = params;
+  assertCatalogAdminRole(user, activeAreaSigla);
+
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new CatalogDomainError(400, 'Identificador de grupo inválido.');
+  }
+
+  return runSerializedCatalogMutation(undefined, `delete_grupo_${id}`, () => {
+    const central = getCentralDb();
+    const existing = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(id) as any;
+    if (!existing) {
+      throw new CatalogDomainError(404, 'Grupo de produtos não encontrado.');
+    }
+
+    // 1. Verifica subgrupos vinculados (ativos ou inativos) no banco central e nas áreas (§9)
+    const subgruposCentral = Number(
+      (central.prepare('SELECT COUNT(*) as c FROM subgrupos_produtos WHERE grupo_id = ?').get(id) as any)?.c || 0
+    );
+
+    const areas = getAllActiveAreas();
+    let totalAtivos = 0;
+    let totalInativos = 0;
+    let totalHistoricosExcluidos = 0;
+    let totalListasReposicao = 0;
+    let subgruposAreasMax = subgruposCentral;
+    const detalhesAreas: string[] = [];
+
+    for (const area of areas) {
+      const aDb = getAreaDb(area.sigla);
+      const pStats = aDb
+        .prepare(`
+          SELECT
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND ativo = 1 THEN 1 ELSE 0 END) as ativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND COALESCE(ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 1 THEN 1 ELSE 0 END) as historicos
+          FROM produtos
+          WHERE grupo_id = ?
+        `)
+        .get(id) as any;
+
+      const sgArea = Number(
+        (aDb.prepare('SELECT COUNT(*) as c FROM subgrupos_produtos WHERE grupo_id = ?').get(id) as any)?.c || 0
+      );
+      if (sgArea > subgruposAreasMax) subgruposAreasMax = sgArea;
+
+      let lrArea = 0;
+      try {
+        lrArea = Number(
+          (aDb.prepare('SELECT COUNT(*) as c FROM listas_reposicao WHERE grupo_id = ?').get(id) as any)?.c || 0
+        );
+      } catch {}
+
+      const aAtivos = Number(pStats?.ativos || 0);
+      const aInativos = Number(pStats?.inativos || 0);
+      const aHist = Number(pStats?.historicos || 0);
+
+      totalAtivos += aAtivos;
+      totalInativos += aInativos;
+      totalHistoricosExcluidos += aHist;
+      totalListasReposicao += lrArea;
+
+      if (aAtivos > 0 || aInativos > 0 || aHist > 0 || lrArea > 0) {
+        const parts: string[] = [];
+        if (aAtivos > 0) parts.push(`${aAtivos} produto(s) ativo(s)`);
+        if (aInativos > 0) parts.push(`${aInativos} produto(s) inativo(s)`);
+        if (aHist > 0) parts.push(`${aHist} produto(s) com histórico preservado`);
+        if (lrArea > 0) parts.push(`${lrArea} lista(s) histórica(s) de reposição`);
+        detalhesAreas.push(`${area.sigla}: ${parts.join(', ')}`);
+      }
+    }
+
+    if (
+      subgruposAreasMax > 0 ||
+      totalAtivos > 0 ||
+      totalInativos > 0 ||
+      totalHistoricosExcluidos > 0 ||
+      totalListasReposicao > 0
+    ) {
+      const motivos: string[] = [];
+      if (subgruposAreasMax > 0) motivos.push(`${subgruposAreasMax} subgrupo(s) vinculado(s)`);
+      if (detalhesAreas.length > 0) motivos.push(...detalhesAreas);
+
+      throw new CatalogDomainError(
+        409,
+        `Não é possível excluir este grupo porque existem produtos ou subgrupos vinculados (${motivos.join(' | ')}). Utilize a funcionalidade de transferência antes de solicitar a exclusão.`,
+        {
+          subgrupos_vinculados: subgruposAreasMax,
+          produtos_ativos: totalAtivos,
+          produtos_inativos: totalInativos,
+          produtos_historicos: totalHistoricosExcluidos,
+          listas_reposicao: totalListasReposicao,
+          detalhes_por_area: detalhesAreas,
+        }
+      );
+    }
+
+    const areaDbs = areas.map((a) => getAreaDb(a.sigla));
+    executeMultiDbTransaction([central, ...areaDbs], () => {
+      for (const aDb of areaDbs) {
+        aDb.prepare('DELETE FROM grupos_produtos WHERE id = ?').run(id);
+      }
+      central.prepare('DELETE FROM grupos_produtos WHERE id = ?').run(id);
+    });
+
+    registrarLogAcesso(
+      user!,
+      ip,
+      'catalogo_exclusao_grupo',
+      JSON.stringify({
+        operacao: 'EXCLUSAO_GRUPO',
+        grupo_id: id,
+        codigo: existing.codigo,
+        nome: existing.nome,
+      }),
+      activeAreaSigla
+    );
+
+    return { message: 'Grupo excluído com sucesso.' };
+  });
+}
+
+// ============================================================================
+// CRIAÇÃO, EDIÇÃO E EXCLUSÃO PROTEGIDA DE SUBGRUPOS (§4 e §9)
+// ============================================================================
+
+function generateNextSubgroupCode(allSubgroups: any[]): string {
+  const existingCodes = new Set(allSubgroups.map((s) => canonicalCompareKey(s.codigo)).filter(Boolean));
+  let seq = allSubgroups.length + 1;
+  let candidate = `SGRP-${String(seq).padStart(3, '0')}`;
+  while (existingCodes.has(candidate)) {
+    seq++;
+    candidate = `SGRP-${String(seq).padStart(3, '0')}`;
+  }
+  return candidate;
+}
+
+export function createSubgrupoProduto(params: {
+  user: UserSession | null;
+  ip?: string;
+  activeAreaSigla: string;
+  grupo_id?: number | null;
+  codigo?: string;
+  nome?: string;
+}) {
+  const { user, ip = '127.0.0.1', activeAreaSigla } = params;
+  assertCatalogEditorRole(user, activeAreaSigla);
+
+  const nomeNorm = normalizeCatalogText(params.nome);
+  if (!nomeNorm) {
+    throw new CatalogDomainError(400, 'O nome do subgrupo é obrigatório.');
+  }
+
+  const central = getCentralDb();
+  const grupoId =
+    params.grupo_id !== undefined && params.grupo_id !== null && String(params.grupo_id).trim() !== ''
+      ? Number(params.grupo_id)
+      : null;
+
+  if (grupoId !== null) {
+    if (!Number.isInteger(grupoId) || grupoId <= 0) {
+      throw new CatalogDomainError(400, 'Grupo pai inválido para o subgrupo.');
+    }
+    const parentGroup = central.prepare('SELECT id, nome, ativo FROM grupos_produtos WHERE id = ?').get(grupoId) as any;
+    if (!parentGroup || !parentGroup.ativo) {
+      throw new CatalogDomainError(404, 'O grupo pai selecionado não existe ou está inativo.');
+    }
+  }
+
+  const allSubgroups = central.prepare('SELECT id, grupo_id, codigo, nome FROM subgrupos_produtos').all() as any[];
+
+  // Unicidade de nome dentro do mesmo grupo pai (ignorando caixa e espaços extras)
+  const dupNome = allSubgroups.find(
+    (s) => Number(s.grupo_id || 0) === Number(grupoId || 0) && canonicalCompareKey(s.nome) === nomeNorm
+  );
+  if (dupNome) {
+    throw new CatalogDomainError(
+      409,
+      `Já existe um subgrupo com o nome "${dupNome.nome}" vinculado a este mesmo grupo.`
+    );
+  }
+
+  let codNorm = normalizeCatalogText(params.codigo);
+  if (codNorm) {
+    const dupCodigo = allSubgroups.find((s) => canonicalCompareKey(s.codigo) === codNorm);
+    if (dupCodigo) {
+      throw new CatalogDomainError(
+        409,
+        `Já existe um subgrupo cadastrado com o código "${dupCodigo.codigo}" (${dupCodigo.nome}).`
+      );
+    }
+  } else {
+    codNorm = generateNextSubgroupCode(allSubgroups);
+  }
+
+  const info = central
+    .prepare(`
+      INSERT INTO subgrupos_produtos (grupo_id, codigo, nome, ativo)
+      VALUES (?, ?, ?, 1)
+    `)
+    .run(grupoId, codNorm, nomeNorm);
+
+  syncMirrorsToAllAreas();
+
+  const novo = central
+    .prepare(`
+      SELECT sg.*, gp.nome as grupo_nome, gp.codigo as grupo_codigo
+      FROM subgrupos_produtos sg
+      LEFT JOIN grupos_produtos gp ON sg.grupo_id = gp.id
+      WHERE sg.id = ?
+    `)
+    .get(info.lastInsertRowid) as any;
+
+  registrarLogAcesso(
+    user!,
+    ip,
+    'catalogo_criacao_subgrupo',
+    JSON.stringify({
+      operacao: 'CRIACAO_SUBGRUPO',
+      subgrupo_id: Number(novo.id),
+      grupo_id: novo.grupo_id,
+      grupo_nome: novo.grupo_nome,
+      codigo: novo.codigo,
+      nome: novo.nome,
+    }),
+    activeAreaSigla
+  );
+
+  return novo;
+}
+
+export function updateSubgrupoProduto(params: {
+  user: UserSession | null;
+  ip?: string;
+  activeAreaSigla: string;
+  id: number;
+  grupo_id?: number | null;
+  codigo?: string;
+  nome?: string;
+  idempotency_key?: string;
+}) {
+  const { user, ip = '127.0.0.1', activeAreaSigla, id } = params;
+  assertCatalogEditorRole(user, activeAreaSigla);
+
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new CatalogDomainError(400, 'Identificador de subgrupo inválido.');
+  }
+
+  const nomeNorm = normalizeCatalogText(params.nome);
+  if (!nomeNorm) {
+    throw new CatalogDomainError(400, 'O nome do subgrupo é obrigatório.');
+  }
+
+  return runSerializedCatalogMutation(params.idempotency_key, `edit_subgrupo_${id}`, () => {
+    const central = getCentralDb();
+    const existing = central
+      .prepare(`
+        SELECT sg.*, gp.nome as grupo_nome
+        FROM subgrupos_produtos sg
+        LEFT JOIN grupos_produtos gp ON sg.grupo_id = gp.id
+        WHERE sg.id = ?
+      `)
+      .get(id) as any;
+
+    if (!existing) {
+      throw new CatalogDomainError(404, 'Subgrupo de produtos não encontrado.');
+    }
+
+    // Regra §4: A alteração de grupo pai NÃO pode ocorrer por edição simples; exige rota específica de transferência de subgrupo.
+    if (params.grupo_id !== undefined) {
+      const requestedGrupoId =
+        params.grupo_id === null || String(params.grupo_id).trim() === '' ? null : Number(params.grupo_id);
+      const currentGrupoId =
+        existing.grupo_id === null || existing.grupo_id === undefined ? null : Number(existing.grupo_id);
+
+      if (requestedGrupoId !== currentGrupoId) {
+        throw new CatalogDomainError(
+          409,
+          'A alteração do grupo pai de um subgrupo não é permitida pela edição simples. Utilize a funcionalidade específica "Transferir Subgrupo" para mover o subgrupo e seus produtos vinculados com segurança.'
+        );
+      }
+    }
+
+    const areas = getAllActiveAreas();
+    const affectedAreas: string[] = [];
+    let totalProdutosAfetados = 0;
+
+    for (const area of areas) {
+      const aDb = getAreaDb(area.sigla);
+      const count = Number(
+        (aDb.prepare('SELECT COUNT(*) as c FROM produtos WHERE subgrupo_id = ?').get(id) as any)?.c || 0
+      );
+      if (count > 0) {
+        affectedAreas.push(area.sigla.toUpperCase());
+        totalProdutosAfetados += count;
+      }
+    }
+
+    assertUserHasAccessToAffectedAreas(user!, affectedAreas, 'edição de subgrupo compartilhado');
+
+    const codInput =
+      params.codigo !== undefined ? normalizeCatalogText(params.codigo) : normalizeCatalogText(existing.codigo);
+    if (!codInput) {
+      throw new CatalogDomainError(400, 'O código do subgrupo não pode ficar em branco.');
+    }
+
+    const otherSubgroups = central
+      .prepare('SELECT id, grupo_id, codigo, nome FROM subgrupos_produtos WHERE id != ?')
+      .all(id) as any[];
+
+    const dupNome = otherSubgroups.find(
+      (s) =>
+        Number(s.grupo_id || 0) === Number(existing.grupo_id || 0) && canonicalCompareKey(s.nome) === nomeNorm
+    );
+    if (dupNome) {
+      throw new CatalogDomainError(
+        409,
+        `Não é possível salvar: já existe outro subgrupo com o nome "${dupNome.nome}" dentro do grupo "${existing.grupo_nome || 'Geral'}".`
+      );
+    }
+
+    const dupCodigo = otherSubgroups.find((s) => canonicalCompareKey(s.codigo) === codInput);
+    if (dupCodigo) {
+      throw new CatalogDomainError(
+        409,
+        `Não é possível salvar: já existe outro subgrupo com o código "${dupCodigo.codigo}" (${dupCodigo.nome}).`
+      );
+    }
+
+    const areaDbs = areas.map((a) => getAreaDb(a.sigla));
+
+    // Atualiza subgrupos_produtos no banco central e nos espelhos, e sincroniza a coluna desnormalizada
+    // produtos.subgrupo_nome nos produtos vinculados a este subgrupo (sem alterar ID, código, saldo ou histórico).
+    executeMultiDbTransaction([central, ...areaDbs], () => {
+      central
+        .prepare(`
+          UPDATE subgrupos_produtos
+          SET codigo = ?,
+              nome = ?
+          WHERE id = ?
+        `)
+        .run(codInput, nomeNorm, id);
+
+      const updatedSubgrupo = {
+        id,
+        grupo_id: existing.grupo_id !== null && existing.grupo_id !== undefined ? Number(existing.grupo_id) : null,
+        codigo: codInput,
+        nome: nomeNorm,
+        ativo: Number(existing.ativo ?? 1),
+        criado_em: existing.criado_em,
+      };
+
+      for (let idx = 0; idx < areas.length; idx++) {
+        const aDb = areaDbs[idx];
+        upsertSubgrupoInAreaTx(aDb, updatedSubgrupo);
+        aDb.prepare('UPDATE produtos SET subgrupo_nome = ? WHERE subgrupo_id = ?').run(nomeNorm, id);
+        assertAreaProductGroupSubgroupIntegrity(aDb, areas[idx].sigla);
+      }
+    });
+
+    const updated = central
+      .prepare(`
+        SELECT sg.*, gp.nome as grupo_nome, gp.codigo as grupo_codigo
+        FROM subgrupos_produtos sg
+        LEFT JOIN grupos_produtos gp ON sg.grupo_id = gp.id
+        WHERE sg.id = ?
+      `)
+      .get(id) as any;
+
+    registrarLogAcesso(
+      user!,
+      ip,
+      'catalogo_edicao_subgrupo',
+      JSON.stringify({
+        operacao: 'EDICAO_SUBGRUPO',
+        subgrupo_id: id,
+        grupo_id: existing.grupo_id,
+        grupo_nome: existing.grupo_nome,
+        areas_afetadas: affectedAreas,
+        total_produtos_vinculados: totalProdutosAfetados,
+        valores_anteriores: {
+          codigo: existing.codigo,
+          nome: existing.nome,
+        },
+        valores_novos: {
+          codigo: updated.codigo,
+          nome: updated.nome,
+        },
+      }),
+      activeAreaSigla
+    );
+
+    return {
+      ...updated,
+      areas_afetadas: affectedAreas,
+      total_produtos_global: totalProdutosAfetados,
+    };
+  });
+}
+
+export function deleteSubgrupoProduto(params: {
+  user: UserSession | null;
+  ip?: string;
+  activeAreaSigla: string;
+  id: number;
+}) {
+  const { user, ip = '127.0.0.1', activeAreaSigla, id } = params;
+  assertCatalogAdminRole(user, activeAreaSigla);
+
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new CatalogDomainError(400, 'Identificador de subgrupo inválido.');
+  }
+
+  return runSerializedCatalogMutation(undefined, `delete_subgrupo_${id}`, () => {
+    const central = getCentralDb();
+    const existing = central
+      .prepare(`
+        SELECT sg.*, gp.nome as grupo_nome
+        FROM subgrupos_produtos sg
+        LEFT JOIN grupos_produtos gp ON sg.grupo_id = gp.id
+        WHERE sg.id = ?
+      `)
+      .get(id) as any;
+
+    if (!existing) {
+      throw new CatalogDomainError(404, 'Subgrupo de produtos não encontrado.');
+    }
+
+    const areas = getAllActiveAreas();
+    let totalAtivos = 0;
+    let totalInativos = 0;
+    let totalHistoricos = 0;
+    const detalhesAreas: string[] = [];
+
+    for (const area of areas) {
+      const aDb = getAreaDb(area.sigla);
+      const pStats = aDb
+        .prepare(`
+          SELECT
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND ativo = 1 THEN 1 ELSE 0 END) as ativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND COALESCE(ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 1 THEN 1 ELSE 0 END) as historicos
+          FROM produtos
+          WHERE subgrupo_id = ?
+        `)
+        .get(id) as any;
+
+      const aAtivos = Number(pStats?.ativos || 0);
+      const aInativos = Number(pStats?.inativos || 0);
+      const aHist = Number(pStats?.historicos || 0);
+
+      totalAtivos += aAtivos;
+      totalInativos += aInativos;
+      totalHistoricos += aHist;
+
+      if (aAtivos > 0 || aInativos > 0 || aHist > 0) {
+        const parts: string[] = [];
+        if (aAtivos > 0) parts.push(`${aAtivos} ativo(s)`);
+        if (aInativos > 0) parts.push(`${aInativos} inativo(s)`);
+        if (aHist > 0) parts.push(`${aHist} histórico(s)`);
+        detalhesAreas.push(`${area.sigla}: ${parts.join(', ')}`);
+      }
+    }
+
+    if (totalAtivos > 0 || totalInativos > 0 || totalHistoricos > 0) {
+      throw new CatalogDomainError(
+        409,
+        `Não é possível excluir o subgrupo "${existing.nome}" porque existem produtos vinculados (${detalhesAreas.join(' | ')}). Transfira os produtos para outro subgrupo ou para "Sem Subgrupo" antes de solicitar a exclusão.`,
+        {
+          produtos_ativos: totalAtivos,
+          produtos_inativos: totalInativos,
+          produtos_historicos: totalHistoricos,
+          detalhes_por_area: detalhesAreas,
+        }
+      );
+    }
+
+    const areaDbs = areas.map((a) => getAreaDb(a.sigla));
+    executeMultiDbTransaction([central, ...areaDbs], () => {
+      for (const aDb of areaDbs) {
+        aDb.prepare('DELETE FROM subgrupos_produtos WHERE id = ?').run(id);
+      }
+      central.prepare('DELETE FROM subgrupos_produtos WHERE id = ?').run(id);
+    });
+
+    registrarLogAcesso(
+      user!,
+      ip,
+      'catalogo_exclusao_subgrupo',
+      JSON.stringify({
+        operacao: 'EXCLUSAO_SUBGRUPO',
+        subgrupo_id: id,
+        codigo: existing.codigo,
+        nome: existing.nome,
+        grupo_id: existing.grupo_id,
+        grupo_nome: existing.grupo_nome,
+      }),
+      activeAreaSigla
+    );
+
+    return { message: 'Subgrupo excluído com sucesso.' };
+  });
+}
+
+// ============================================================================
+// LISTAGEM PAGINADA DE PRODUTOS VINCULADOS PARA TRANSFERÊNCIA / CONSULTA (§5.2)
+// ============================================================================
+
+const ALLOWED_PRODUCT_SORT_COLUMNS: Record<string, string> = {
+  codigo: 'p.codigo',
+  nome: 'p.nome',
+  subgrupo: "COALESCE(sg.nome, p.subgrupo_nome, '')",
+  unidade_medida: 'p.unidade_medida',
+  tipo: 'p.tipo',
+  ativo: 'p.ativo',
+};
+
+export function listProdutosVinculadosCatalogo(params: {
+  user: UserSession | null;
+  areaSigla: string;
+  grupoId?: number;
+  subgrupoOriginId?: number;
+  buscaCodigo?: string;
+  buscaNome?: string;
+  filtroSubgrupo?: string; // 'todos' | 'sem_subgrupo' | '<id>'
+  filtroAtivo?: string; // 'todos' | '1' | '0'
+  sortBy?: string;
+  sortDir?: string;
+  page?: number;
+  pageSize?: number;
+  selectionMode?: string; // 'ids_filtrados' | 'ids_grupo'
+}) {
+  const { user, areaSigla } = params;
+  if (!user) {
+    throw new CatalogDomainError(401, 'Não autenticado.');
+  }
+  const areaNorm = String(areaSigla || 'ALM').toUpperCase().trim();
+  if (!hasAreaAccess(user, areaNorm)) {
+    throw new CatalogDomainError(403, `Acesso negado à área operacional ${areaNorm}.`);
+  }
+
+  const central = getCentralDb();
+  const areas = getAllActiveAreas();
+  const areaObj = areas.find((a) => a.sigla.toUpperCase() === areaNorm) || {
+    id: 1,
+    sigla: areaNorm,
+    nome: areaNorm,
+  };
+  const areaDb = getAreaDb(areaObj.sigla);
+
+  let grupoRow: any = null;
+  if (params.grupoId !== undefined) {
+    grupoRow = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(params.grupoId) as any;
+    if (!grupoRow) {
+      throw new CatalogDomainError(404, 'Grupo de produtos não encontrado.');
+    }
+  }
+
+  let subgrupoOriginRow: any = null;
+  if (params.subgrupoOriginId !== undefined) {
+    subgrupoOriginRow = central
+      .prepare('SELECT sg.*, gp.nome as grupo_nome, gp.codigo as grupo_codigo FROM subgrupos_produtos sg LEFT JOIN grupos_produtos gp ON sg.grupo_id = gp.id WHERE sg.id = ?')
+      .get(params.subgrupoOriginId) as any;
+    if (!subgrupoOriginRow) {
+      throw new CatalogDomainError(404, 'Subgrupo de produtos não encontrado.');
+    }
+  }
+
+  const baseWhere: string[] = ['COALESCE(p.excluido, 0) = 0'];
+  const baseParams: any[] = [];
+
+  if (params.grupoId !== undefined) {
+    baseWhere.push('p.grupo_id = ?');
+    baseParams.push(params.grupoId);
+  }
+  if (params.subgrupoOriginId !== undefined) {
+    baseWhere.push('p.subgrupo_id = ?');
+    baseParams.push(params.subgrupoOriginId);
+  }
+
+  // Contagem total bruta no grupo/subgrupo nesta área (sem os filtros de pesquisa)
+  const totalScopeRow = areaDb
+    .prepare(`
+      SELECT
+        COUNT(*) as total,
+        SUM(CASE WHEN p.ativo = 1 THEN 1 ELSE 0 END) as ativos,
+        SUM(CASE WHEN COALESCE(p.ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
+        SUM(CASE WHEN p.tipo = 'consumivel' THEN 1 ELSE 0 END) as consumiveis,
+        SUM(CASE WHEN p.tipo = 'nao_consumivel' THEN 1 ELSE 0 END) as nao_consumiveis
+      FROM produtos p
+      WHERE ${baseWhere.join(' AND ')}
+    `)
+    .get(...baseParams) as any;
+
+  // Se selectionMode === 'ids_grupo', retorna todos os IDs e assinaturas do grupo/subgrupo inteiro na área
+  if (params.selectionMode === 'ids_grupo') {
+    const allGroupRows = areaDb
+      .prepare(`
+        SELECT p.id, p.grupo_id, p.subgrupo_id, p.tipo
+        FROM produtos p
+        WHERE ${baseWhere.join(' AND ')}
+        ORDER BY p.codigo ASC
+      `)
+      .all(...baseParams) as any[];
+
+    return {
+      mode: 'ids_grupo',
+      area_sigla: areaObj.sigla,
+      total: allGroupRows.length,
+      consumiveis: allGroupRows.filter((r) => r.tipo === 'consumivel').length,
+      nao_consumiveis: allGroupRows.filter((r) => r.tipo === 'nao_consumivel').length,
+      items: allGroupRows.map((r) => ({
+        id: Number(r.id),
+        tipo: r.tipo as TipoProduto,
+        version_signature: `${r.id}:${r.grupo_id ?? 'null'}:${r.subgrupo_id ?? 'null'}`,
+      })),
+    };
+  }
+
+  const filterWhere = [...baseWhere];
+  const filterParams = [...baseParams];
+
+  const buscaCod = String(params.buscaCodigo || '').trim();
+  if (buscaCod) {
+    filterWhere.push('UPPER(p.codigo) LIKE UPPER(?)');
+    filterParams.push(`%${buscaCod}%`);
+  }
+
+  const buscaNome = String(params.buscaNome || '').trim();
+  if (buscaNome) {
+    filterWhere.push('(UPPER(p.nome) LIKE UPPER(?) OR UPPER(COALESCE(p.descricao, \'\')) LIKE UPPER(?))');
+    filterParams.push(`%${buscaNome}%`, `%${buscaNome}%`);
+  }
+
+  const filtroSg = String(params.filtroSubgrupo || 'todos').trim();
+  if (filtroSg === 'sem_subgrupo') {
+    filterWhere.push('p.subgrupo_id IS NULL');
+  } else if (filtroSg && filtroSg !== 'todos') {
+    const sgNum = Number(filtroSg);
+    if (!Number.isNaN(sgNum) && sgNum > 0) {
+      filterWhere.push('p.subgrupo_id = ?');
+      filterParams.push(sgNum);
+    }
+  }
+
+  const filtroAtivo = String(params.filtroAtivo || 'todos').trim();
+  if (filtroAtivo === '1') {
+    filterWhere.push('p.ativo = 1');
+  } else if (filtroAtivo === '0') {
+    filterWhere.push('COALESCE(p.ativo, 0) = 0');
+  }
+
+  const sortCol = ALLOWED_PRODUCT_SORT_COLUMNS[String(params.sortBy || 'codigo')] || 'p.codigo';
+  const sortDirection = String(params.sortDir || 'asc').toLowerCase() === 'desc' ? 'DESC' : 'ASC';
+
+  if (params.selectionMode === 'ids_filtrados') {
+    const filteredIdsRows = areaDb
+      .prepare(`
+        SELECT p.id, p.grupo_id, p.subgrupo_id, p.tipo
+        FROM produtos p
+        LEFT JOIN subgrupos_produtos sg ON p.subgrupo_id = sg.id
+        WHERE ${filterWhere.join(' AND ')}
+        ORDER BY ${sortCol} ${sortDirection}, p.id ASC
+      `)
+      .all(...filterParams) as any[];
+
+    return {
+      mode: 'ids_filtrados',
+      area_sigla: areaObj.sigla,
+      total: filteredIdsRows.length,
+      consumiveis: filteredIdsRows.filter((r) => r.tipo === 'consumivel').length,
+      nao_consumiveis: filteredIdsRows.filter((r) => r.tipo === 'nao_consumivel').length,
+      items: filteredIdsRows.map((r) => ({
+        id: Number(r.id),
+        tipo: r.tipo as TipoProduto,
+        version_signature: `${r.id}:${r.grupo_id ?? 'null'}:${r.subgrupo_id ?? 'null'}`,
+      })),
+    };
+  }
+
+  const totalFilteredRow = areaDb
+    .prepare(`
+      SELECT
+        COUNT(*) as total,
+        SUM(CASE WHEN p.tipo = 'consumivel' THEN 1 ELSE 0 END) as consumiveis,
+        SUM(CASE WHEN p.tipo = 'nao_consumivel' THEN 1 ELSE 0 END) as nao_consumiveis
+      FROM produtos p
+      LEFT JOIN subgrupos_produtos sg ON p.subgrupo_id = sg.id
+      WHERE ${filterWhere.join(' AND ')}
+    `)
+    .get(...filterParams) as any;
+
+  const totalFiltered = Number(totalFilteredRow?.total || 0);
+  const pageSize = Math.min(200, Math.max(5, Number(params.pageSize) || 25));
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+  const page = Math.min(totalPages, Math.max(1, Number(params.page) || 1));
+  const offset = (page - 1) * pageSize;
+
+  const rows = areaDb
+    .prepare(`
+      SELECT
+        p.id,
+        p.codigo,
+        p.nome,
+        p.descricao,
+        p.grupo_id,
+        gp.nome as grupo_nome,
+        gp.codigo as grupo_codigo,
+        p.subgrupo_id,
+        COALESCE(sg.nome, p.subgrupo_nome) as subgrupo_nome,
+        p.unidade_medida,
+        p.tipo,
+        p.ativo
+      FROM produtos p
+      LEFT JOIN grupos_produtos gp ON p.grupo_id = gp.id
+      LEFT JOIN subgrupos_produtos sg ON p.subgrupo_id = sg.id
+      WHERE ${filterWhere.join(' AND ')}
+      ORDER BY ${sortCol} ${sortDirection}, p.id ASC
+      LIMIT ? OFFSET ?
+    `)
+    .all(...filterParams, pageSize, offset) as any[];
+
+  const items: ProdutoTransferenciaItem[] = rows.map((r) => ({
+    id: Number(r.id),
+    area_sigla: areaObj.sigla,
+    area_nome: areaObj.nome,
+    codigo: r.codigo,
+    nome: r.nome,
+    descricao: r.descricao || null,
+    grupo_id: r.grupo_id !== null && r.grupo_id !== undefined ? Number(r.grupo_id) : null,
+    grupo_nome: r.grupo_nome || grupoRow?.nome || null,
+    grupo_codigo: r.grupo_codigo || grupoRow?.codigo || null,
+    subgrupo_id: r.subgrupo_id !== null && r.subgrupo_id !== undefined ? Number(r.subgrupo_id) : null,
+    subgrupo_nome: r.subgrupo_id ? (r.subgrupo_nome || null) : null,
+    unidade_medida: r.unidade_medida,
+    tipo: (r.tipo === 'nao_consumivel' ? 'nao_consumivel' : 'consumivel') as TipoProduto,
+    ativo: Number(r.ativo ?? 1),
+    version_signature: `${r.id}:${r.grupo_id ?? 'null'}:${r.subgrupo_id ?? 'null'}`,
+  }));
+
+  const subgruposOrigem =
+    params.grupoId !== undefined
+      ? (central
+          .prepare('SELECT id, codigo, nome, grupo_id, ativo FROM subgrupos_produtos WHERE grupo_id = ? AND ativo = 1 ORDER BY nome ASC')
+          .all(params.grupoId) as any[])
+      : [];
+
+  return {
+    area_sigla: areaObj.sigla,
+    area_nome: areaObj.nome,
+    grupo: grupoRow
+      ? {
+          id: Number(grupoRow.id),
+          codigo: grupoRow.codigo,
+          nome: grupoRow.nome,
+          tipo_padrao: grupoRow.tipo_padrao,
+          total_produtos_area: Number(totalScopeRow?.total || 0),
+          total_ativos_area: Number(totalScopeRow?.ativos || 0),
+          total_inativos_area: Number(totalScopeRow?.inativos || 0),
+          total_consumiveis_area: Number(totalScopeRow?.consumiveis || 0),
+          total_nao_consumiveis_area: Number(totalScopeRow?.nao_consumiveis || 0),
+          total_subgrupos: subgruposOrigem.length,
+        }
+      : null,
+    subgrupo: subgrupoOriginRow
+      ? {
+          id: Number(subgrupoOriginRow.id),
+          codigo: subgrupoOriginRow.codigo,
+          nome: subgrupoOriginRow.nome,
+          grupo_id: subgrupoOriginRow.grupo_id,
+          grupo_nome: subgrupoOriginRow.grupo_nome,
+        }
+      : null,
+    subgrupos_origem: subgruposOrigem,
+    paginacao: {
+      total: totalFiltered,
+      consumiveis_filtrados: Number(totalFilteredRow?.consumiveis || 0),
+      nao_consumiveis_filtrados: Number(totalFilteredRow?.nao_consumiveis || 0),
+      page,
+      page_size: pageSize,
+      total_pages: totalPages,
+    },
+    items,
+  };
+}
+
+// ============================================================================
+// TRANSFERÊNCIA EM MASSA ATÔMICA DE PRODUTOS ENTRE GRUPOS E SUBGRUPOS (§5 e §6)
+// ============================================================================
+
+export function transferirProdutosGrupo(params: {
+  user: UserSession | null;
+  ip?: string;
+  areaSigla: string;
+  grupo_origem_id: number;
+  grupo_destino_id: number;
+  subgrupo_destino_id?: number | null;
+  produto_ids: number[];
+  expected_versions?: Record<string, string> | string[];
+  confirmado?: boolean;
+  idempotency_key?: string;
+  _simulate_failure_after_count?: number;
+}) {
+  const { user, ip = '127.0.0.1' } = params;
+  const areaNorm = String(params.areaSigla || 'ALM').toUpperCase().trim();
+  assertCatalogEditorRole(user, areaNorm);
+
+  if (params.confirmado !== true) {
+    throw new CatalogDomainError(
+      400,
+      'A transferência de produtos exige confirmação explícita do usuário autorizado.'
+    );
+  }
+
+  const grupoOrigemId = Number(params.grupo_origem_id);
+  const grupoDestinoId = Number(params.grupo_destino_id);
+  if (!Number.isInteger(grupoOrigemId) || grupoOrigemId <= 0) {
+    throw new CatalogDomainError(400, 'Grupo de origem inválido.');
+  }
+  if (!Number.isInteger(grupoDestinoId) || grupoDestinoId <= 0) {
+    throw new CatalogDomainError(400, 'Grupo de destino inválido.');
+  }
+
+  const subgrupoDestinoId =
+    params.subgrupo_destino_id === null ||
+    params.subgrupo_destino_id === undefined ||
+    String(params.subgrupo_destino_id).trim() === ''
+      ? null
+      : Number(params.subgrupo_destino_id);
+
+  if (subgrupoDestinoId !== null && (!Number.isInteger(subgrupoDestinoId) || subgrupoDestinoId <= 0)) {
+    throw new CatalogDomainError(400, 'Subgrupo de destino inválido.');
+  }
+
+  if (!Array.isArray(params.produto_ids) || params.produto_ids.length === 0) {
+    throw new CatalogDomainError(400, 'Selecione ao menos um produto para realizar a transferência.');
+  }
+
+  const uniqueProductIds = Array.from(
+    new Set(
+      params.produto_ids
+        .map((n) => Number(n))
+        .filter((n) => Number.isInteger(n) && n > 0)
+    )
+  );
+
+  if (uniqueProductIds.length === 0 || uniqueProductIds.length !== new Set(params.produto_ids).size) {
+    throw new CatalogDomainError(400, 'Lista de identificadores de produtos contém valores inválidos.');
+  }
+
+  return runSerializedCatalogMutation(params.idempotency_key, `transfer_prods_${areaNorm}`, () => {
+    const central = getCentralDb();
+    const areas = getAllActiveAreas();
+    const areaObj = areas.find((a) => a.sigla.toUpperCase() === areaNorm);
+    if (!areaObj) {
+      throw new CatalogDomainError(404, `Área operacional "${areaNorm}" não encontrada ou inativa.`);
+    }
+
+    const grupoOrigem = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(grupoOrigemId) as any;
+    if (!grupoOrigem || !grupoOrigem.ativo) {
+      throw new CatalogDomainError(404, 'O grupo de origem não existe ou está inativo.');
+    }
+
+    const grupoDestino = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(grupoDestinoId) as any;
+    if (!grupoDestino || !grupoDestino.ativo) {
+      throw new CatalogDomainError(404, 'O grupo de destino não existe ou está inativo.');
+    }
+
+    let subgrupoDestino: any = null;
+    if (subgrupoDestinoId !== null) {
+      subgrupoDestino = central
+        .prepare('SELECT * FROM subgrupos_produtos WHERE id = ?')
+        .get(subgrupoDestinoId) as any;
+
+      if (!subgrupoDestino || !subgrupoDestino.ativo) {
+        throw new CatalogDomainError(404, 'O subgrupo de destino selecionado não existe ou está inativo.');
+      }
+
+      // Regra estrita §4 / §5.3: Nunca permitir produto vinculado a subgrupo pertencente a outro grupo!
+      if (Number(subgrupoDestino.grupo_id || 0) !== grupoDestinoId) {
+        throw new CatalogDomainError(
+          400,
+          `Subgrupo incompatível: o subgrupo "${subgrupoDestino.nome}" não pertence ao grupo de destino "${grupoDestino.nome}".`
+        );
+      }
+    }
+
+    // Mapa opcional de assinaturas de concorrência enviadas pelo cliente
+    const expectedMap = new Map<number, string>();
+    if (Array.isArray(params.expected_versions)) {
+      for (const sig of params.expected_versions) {
+        const str = String(sig || '');
+        const pid = Number(str.split(':')[0]);
+        if (Number.isInteger(pid) && pid > 0) {
+          expectedMap.set(pid, str);
+        }
+      }
+    } else if (params.expected_versions && typeof params.expected_versions === 'object') {
+      for (const [k, v] of Object.entries(params.expected_versions)) {
+        const pid = Number(k);
+        if (Number.isInteger(pid) && pid > 0 && v) {
+          expectedMap.set(pid, String(v));
+        }
+      }
+    }
+
+    const areaDb = getAreaDb(areaObj.sigla);
+    const novoSubgrupoNome: string | null = subgrupoDestino ? String(subgrupoDestino.nome) : null;
+    const sampleCodigos: string[] = [];
+    let actuallyChangedCount = 0;
+
+    // Permite injeção controlada de falha APENAS quando flag explícita de teste isolado estiver ativa
+    const faultAfterCount =
+      process.env.ALMOX_ENABLE_TEST_FAULT_INJECTION === '1' &&
+      typeof params._simulate_failure_after_count === 'number' &&
+      params._simulate_failure_after_count >= 0
+        ? params._simulate_failure_after_count
+        : null;
+
+    executeMultiDbTransaction([areaDb], () => {
+      // Garante que o espelho local do grupo e subgrupo de destino estejam sincronizados
+      upsertGrupoInAreaTx(areaDb, {
+        id: Number(grupoDestino.id),
+        codigo: grupoDestino.codigo,
+        nome: grupoDestino.nome,
+        tipo_padrao: grupoDestino.tipo_padrao,
+        ativo: Number(grupoDestino.ativo ?? 1),
+      });
+
+      if (subgrupoDestino) {
+        upsertSubgrupoInAreaTx(areaDb, {
+          id: Number(subgrupoDestino.id),
+          grupo_id: Number(subgrupoDestino.grupo_id),
+          codigo: subgrupoDestino.codigo,
+          nome: subgrupoDestino.nome,
+          ativo: Number(subgrupoDestino.ativo ?? 1),
+          criado_em: subgrupoDestino.criado_em,
+        });
+      }
+
+      // 1. Validação integral pré-atualização em blocos (compatível com milhares de produtos)
+      const fetchedProducts: Array<{
+        id: number;
+        codigo: string;
+        nome: string;
+        grupo_id: number | null;
+        subgrupo_id: number | null;
+        excluido: number;
+      }> = [];
+
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < uniqueProductIds.length; i += CHUNK_SIZE) {
+        const chunk = uniqueProductIds.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = areaDb
+          .prepare(`
+            SELECT id, codigo, nome, grupo_id, subgrupo_id, COALESCE(excluido, 0) as excluido
+            FROM produtos
+            WHERE id IN (${placeholders})
+          `)
+          .all(...chunk) as any[];
+        for (const r of rows) {
+          fetchedProducts.push({
+            id: Number(r.id),
+            codigo: String(r.codigo),
+            nome: String(r.nome),
+            grupo_id: r.grupo_id !== null && r.grupo_id !== undefined ? Number(r.grupo_id) : null,
+            subgrupo_id: r.subgrupo_id !== null && r.subgrupo_id !== undefined ? Number(r.subgrupo_id) : null,
+            excluido: Number(r.excluido || 0),
+          });
+        }
+      }
+
+      if (fetchedProducts.length !== uniqueProductIds.length) {
+        throw new CatalogDomainError(
+          404,
+          'Um ou mais produtos selecionados não foram encontrados na área operacional ativa. Nenhuma alteração foi realizada.'
+        );
+      }
+
+      let hasEffectiveDifference = false;
+      for (const prod of fetchedProducts) {
+        if (prod.excluido === 1) {
+          throw new CatalogDomainError(
+            409,
+            `O produto ${prod.codigo} (${prod.nome}) encontra-se excluído e não pode ser transferido. Operação abortada.`
+          );
+        }
+
+        if (prod.grupo_id !== grupoOrigemId) {
+          throw new CatalogDomainError(
+            409,
+            `Alteração concorrente detectada: o produto ${prod.codigo} (${prod.nome}) não pertence mais ao grupo de origem selecionado. Recarregue a listagem e tente novamente.`
+          );
+        }
+
+        const expectedSig = expectedMap.get(prod.id);
+        const currentSig = `${prod.id}:${prod.grupo_id ?? 'null'}:${prod.subgrupo_id ?? 'null'}`;
+        if (expectedSig && expectedSig !== currentSig) {
+          throw new CatalogDomainError(
+            409,
+            `Conflito de concorrência detectado no produto ${prod.codigo} (${prod.nome}): sua classificação foi alterada por outro usuário antes da confirmação. Operação abortada integralmente.`
+          );
+        }
+
+        if (prod.grupo_id !== grupoDestinoId || prod.subgrupo_id !== subgrupoDestinoId) {
+          hasEffectiveDifference = true;
+        }
+      }
+
+      if (!hasEffectiveDifference) {
+        throw new CatalogDomainError(
+          400,
+          'Os produtos selecionados já se encontram vinculados exatamente ao grupo e subgrupo de destino informados.'
+        );
+      }
+
+      // 2. Atualização exclusivamente cadastral (grupo_id, subgrupo_id, subgrupo_nome)
+      // Jamais altera id, codigo, tipo, saldos, lotes, validades, custos ou Kardex (§2).
+      const updateStmt = areaDb.prepare(`
+        UPDATE produtos
+        SET grupo_id = ?,
+            subgrupo_id = ?,
+            subgrupo_nome = ?
+        WHERE id = ? AND grupo_id = ?
+      `);
+
+      for (let idx = 0; idx < fetchedProducts.length; idx++) {
+        const prod = fetchedProducts[idx];
+        const res = updateStmt.run(grupoDestinoId, subgrupoDestinoId, novoSubgrupoNome, prod.id, grupoOrigemId);
+        if (Number(res.changes) !== 1) {
+          throw new CatalogDomainError(
+            409,
+            `Falha de consistência ao atualizar o produto ${prod.codigo}. Rollback executado.`
+          );
+        }
+
+        if (prod.grupo_id !== grupoDestinoId || prod.subgrupo_id !== subgrupoDestinoId) {
+          actuallyChangedCount++;
+        }
+        if (sampleCodigos.length < 25) {
+          sampleCodigos.push(prod.codigo);
+        }
+
+        if (faultAfterCount !== null && idx + 1 >= faultAfterCount) {
+          throw new Error('FALHA_SIMULADA_TRANSACAO_MASSA');
+        }
+      }
+
+      // 3. Verificação pós-transferência de integridade grupo x subgrupo
+      assertAreaProductGroupSubgroupIntegrity(areaDb, areaObj.sigla, uniqueProductIds);
+    });
+
+    registrarLogAcesso(
+      user!,
+      ip,
+      'catalogo_transferencia_produtos',
+      JSON.stringify({
+        operacao: 'TRANSFERENCIA_PRODUTOS',
+        area_sigla: areaObj.sigla,
+        total_selecionados: uniqueProductIds.length,
+        total_reclassificados: actuallyChangedCount,
+        grupo_origem: { id: grupoOrigemId, codigo: grupoOrigem.codigo, nome: grupoOrigem.nome },
+        grupo_destino: { id: grupoDestinoId, codigo: grupoDestino.codigo, nome: grupoDestino.nome },
+        subgrupo_destino: subgrupoDestino
+          ? { id: Number(subgrupoDestino.id), codigo: subgrupoDestino.codigo, nome: subgrupoDestino.nome }
+          : { id: null, nome: 'SEM SUBGRUPO' },
+        amostra_codigos_produtos: sampleCodigos,
+        codigos_truncados: uniqueProductIds.length > sampleCodigos.length,
+      }),
+      areaObj.sigla
+    );
+
+    return {
+      success: true,
+      area_sigla: areaObj.sigla,
+      total_transferidos: uniqueProductIds.length,
+      total_reclassificados: actuallyChangedCount,
+      grupo_origem: { id: grupoOrigemId, codigo: grupoOrigem.codigo, nome: grupoOrigem.nome },
+      grupo_destino: { id: grupoDestinoId, codigo: grupoDestino.codigo, nome: grupoDestino.nome },
+      subgrupo_destino: subgrupoDestino
+        ? { id: Number(subgrupoDestino.id), codigo: subgrupoDestino.codigo, nome: subgrupoDestino.nome }
+        : null,
+      message: `${uniqueProductIds.length} produto(s) transferido(s) com sucesso para "${grupoDestino.nome}" (${subgrupoDestino ? subgrupoDestino.nome : 'Sem Subgrupo'}).`,
+    };
+  });
+}
+
+// ============================================================================
+// TRANSFERÊNCIA DE SUBGRUPO ENTRE GRUPOS (§7)
+// ============================================================================
+
+export function previewTransferenciaSubgrupo(params: {
+  user: UserSession | null;
+  activeAreaSigla: string;
+  subgrupoId: number;
+  grupoDestinoId?: number | null;
+}) {
+  const { user, activeAreaSigla, subgrupoId } = params;
+  assertCatalogEditorRole(user, activeAreaSigla);
+
+  const central = getCentralDb();
+  const subgrupo = central
+    .prepare(`
+      SELECT sg.*, gp.nome as grupo_atual_nome, gp.codigo as grupo_atual_codigo
+      FROM subgrupos_produtos sg
+      LEFT JOIN grupos_produtos gp ON sg.grupo_id = gp.id
+      WHERE sg.id = ?
+    `)
+    .get(subgrupoId) as any;
+
+  if (!subgrupo || !subgrupo.ativo) {
+    throw new CatalogDomainError(404, 'Subgrupo não encontrado ou inativo.');
+  }
+
+  const areas = getAllActiveAreas();
+  const porArea: GrupoAreaResumo[] = [];
+  const areasAfetadas: string[] = [];
+  let totalProdutosGlobal = 0;
+
+  for (const area of areas) {
+    const aDb = getAreaDb(area.sigla);
+    const st = aDb
+      .prepare(`
+        SELECT
+          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND ativo = 1 THEN 1 ELSE 0 END) as ativos,
+          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND COALESCE(ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
+          SUM(CASE WHEN COALESCE(excluido, 0) = 1 THEN 1 ELSE 0 END) as historicos
+        FROM produtos
+        WHERE subgrupo_id = ?
+      `)
+      .get(subgrupoId) as any;
+
+    const ativos = Number(st?.ativos || 0);
+    const inativos = Number(st?.inativos || 0);
+    const historicos = Number(st?.historicos || 0);
+    const total = ativos + inativos;
+    totalProdutosGlobal += total;
+
+    if (total > 0 || historicos > 0) {
+      areasAfetadas.push(area.sigla.toUpperCase());
+    }
+
+    porArea.push({
+      area_sigla: area.sigla.toUpperCase(),
+      area_nome: area.nome,
+      ativos,
+      inativos,
+      total,
+      historicos_excluidos: historicos,
+    });
+  }
+
+  let grupoDestino: any = null;
+  let conflitoNome: any = null;
+  let conflitoCodigo: any = null;
+  const motivosBloqueio: string[] = [];
+
+  const unauthorizedAreas =
+    user!.perfil === 'admin' || user!.perfil === 'ti_dpo'
+      ? []
+      : areasAfetadas.filter((sigla) => !hasAreaAccess(user, sigla));
+
+  if (unauthorizedAreas.length > 0) {
+    motivosBloqueio.push(
+      `Seu usuário não possui permissão na(s) área(s) [${unauthorizedAreas.join(', ')}] onde este subgrupo possui produtos vinculados.`
+    );
+  }
+
+  if (params.grupoDestinoId !== undefined && params.grupoDestinoId !== null) {
+    const gDestId = Number(params.grupoDestinoId);
+    grupoDestino = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(gDestId) as any;
+    if (!grupoDestino || !grupoDestino.ativo) {
+      motivosBloqueio.push('O grupo de destino selecionado não existe ou está inativo.');
+    } else if (Number(subgrupo.grupo_id || 0) === gDestId) {
+      motivosBloqueio.push('O grupo de destino deve ser diferente do grupo atual do subgrupo.');
+    } else {
+      const destSubgroups = central
+        .prepare('SELECT id, codigo, nome FROM subgrupos_produtos WHERE grupo_id = ? AND id != ?')
+        .all(gDestId, subgrupoId) as any[];
+
+      conflitoNome =
+        destSubgroups.find((s) => canonicalCompareKey(s.nome) === canonicalCompareKey(subgrupo.nome)) || null;
+      if (conflitoNome) {
+        motivosBloqueio.push(
+          `Conflito de nome: o grupo "${grupoDestino.nome}" já possui um subgrupo chamado "${conflitoNome.nome}" (${conflitoNome.codigo || `ID ${conflitoNome.id}`}). Não é permitida mesclagem automática.`
+        );
+      }
+
+      if (subgrupo.codigo) {
+        conflitoCodigo =
+          destSubgroups.find(
+            (s) => s.codigo && canonicalCompareKey(s.codigo) === canonicalCompareKey(subgrupo.codigo)
+          ) || null;
+        if (conflitoCodigo) {
+          motivosBloqueio.push(
+            `Conflito de código: já existe um subgrupo com o código "${conflitoCodigo.codigo}" no grupo de destino.`
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    subgrupo: {
+      id: Number(subgrupo.id),
+      codigo: subgrupo.codigo,
+      nome: subgrupo.nome,
+      grupo_atual_id: subgrupo.grupo_id ? Number(subgrupo.grupo_id) : null,
+      grupo_atual_nome: subgrupo.grupo_atual_nome || 'Sem Grupo',
+      grupo_atual_codigo: subgrupo.grupo_atual_codigo || null,
+    },
+    grupo_destino: grupoDestino
+      ? {
+          id: Number(grupoDestino.id),
+          codigo: grupoDestino.codigo,
+          nome: grupoDestino.nome,
+          tipo_padrao: grupoDestino.tipo_padrao,
+        }
+      : null,
+    total_produtos_vinculados: totalProdutosGlobal,
+    areas_afetadas: areasAfetadas,
+    por_area: porArea,
+    conflito_nome: conflitoNome,
+    conflito_codigo: conflitoCodigo,
+    pode_transferir: Boolean(grupoDestino && motivosBloqueio.length === 0),
+    motivos_bloqueio: motivosBloqueio,
+  };
+}
+
+export function transferirSubgrupo(params: {
+  user: UserSession | null;
+  ip?: string;
+  activeAreaSigla: string;
+  subgrupoId: number;
+  grupo_destino_id: number;
+  confirmado?: boolean;
+  idempotency_key?: string;
+}) {
+  const { user, ip = '127.0.0.1', activeAreaSigla, subgrupoId } = params;
+  assertCatalogEditorRole(user, activeAreaSigla);
+
+  if (params.confirmado !== true) {
+    throw new CatalogDomainError(400, 'A transferência de subgrupo exige confirmação explícita do usuário.');
+  }
+
+  const grupoDestinoId = Number(params.grupo_destino_id);
+  if (!Number.isInteger(subgrupoId) || subgrupoId <= 0) {
+    throw new CatalogDomainError(400, 'Identificador de subgrupo inválido.');
+  }
+  if (!Number.isInteger(grupoDestinoId) || grupoDestinoId <= 0) {
+    throw new CatalogDomainError(400, 'Selecione um grupo de destino válido.');
+  }
+
+  return runSerializedCatalogMutation(params.idempotency_key, `transfer_subgrupo_${subgrupoId}`, () => {
+    const preview = previewTransferenciaSubgrupo({
+      user,
+      activeAreaSigla,
+      subgrupoId,
+      grupoDestinoId,
+    });
+
+    assertUserHasAccessToAffectedAreas(user!, preview.areas_afetadas, 'transferência de subgrupo');
+
+    if (!preview.pode_transferir) {
+      const msg = preview.motivos_bloqueio[0] || 'Não é possível transferir este subgrupo para o grupo selecionado.';
+      const status = preview.conflito_nome || preview.conflito_codigo ? 409 : 400;
+      throw new CatalogDomainError(status, msg, { motivos_bloqueio: preview.motivos_bloqueio });
+    }
+
+    const central = getCentralDb();
+    const subgrupoRow = central.prepare('SELECT * FROM subgrupos_produtos WHERE id = ?').get(subgrupoId) as any;
+    const grupoDestinoRow = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(grupoDestinoId) as any;
+
+    const areas = getAllActiveAreas();
+    const areaDbs = areas.map((a) => getAreaDb(a.sigla));
+    let totalProdutosAtualizados = 0;
+
+    executeMultiDbTransaction([central, ...areaDbs], () => {
+      // 1. Atualiza o vínculo do subgrupo no banco central preservando seu ID interno (§7)
+      central.prepare('UPDATE subgrupos_produtos SET grupo_id = ? WHERE id = ?').run(grupoDestinoId, subgrupoId);
+
+      // 2. Propaga espelhos e atualiza produtos.grupo_id em todas as áreas operacionais
+      for (let idx = 0; idx < areas.length; idx++) {
+        const aDb = areaDbs[idx];
+        upsertGrupoInAreaTx(aDb, {
+          id: Number(grupoDestinoRow.id),
+          codigo: grupoDestinoRow.codigo,
+          nome: grupoDestinoRow.nome,
+          tipo_padrao: grupoDestinoRow.tipo_padrao,
+          ativo: Number(grupoDestinoRow.ativo ?? 1),
+        });
+
+        upsertSubgrupoInAreaTx(aDb, {
+          id: Number(subgrupoRow.id),
+          grupo_id: grupoDestinoId,
+          codigo: subgrupoRow.codigo,
+          nome: subgrupoRow.nome,
+          ativo: Number(subgrupoRow.ativo ?? 1),
+          criado_em: subgrupoRow.criado_em,
+        });
+
+        const updRes = aDb
+          .prepare(`
+            UPDATE produtos
+            SET grupo_id = ?,
+                subgrupo_nome = ?
+            WHERE subgrupo_id = ?
+          `)
+          .run(grupoDestinoId, subgrupoRow.nome, subgrupoId);
+
+        totalProdutosAtualizados += Number(updRes.changes || 0);
+        assertAreaProductGroupSubgroupIntegrity(aDb, areas[idx].sigla);
+      }
+    });
+
+    registrarLogAcesso(
+      user!,
+      ip,
+      'catalogo_transferencia_subgrupo',
+      JSON.stringify({
+        operacao: 'TRANSFERENCIA_SUBGRUPO',
+        subgrupo: { id: subgrupoId, codigo: subgrupoRow.codigo, nome: subgrupoRow.nome },
+        grupo_origem: {
+          id: preview.subgrupo.grupo_atual_id,
+          codigo: preview.subgrupo.grupo_atual_codigo,
+          nome: preview.subgrupo.grupo_atual_nome,
+        },
+        grupo_destino: {
+          id: grupoDestinoId,
+          codigo: grupoDestinoRow.codigo,
+          nome: grupoDestinoRow.nome,
+        },
+        total_produtos_atualizados: totalProdutosAtualizados,
+        areas_afetadas: preview.areas_afetadas,
+      }),
+      activeAreaSigla
+    );
+
+    return {
+      success: true,
+      subgrupo_id: subgrupoId,
+      grupo_origem_id: preview.subgrupo.grupo_atual_id,
+      grupo_destino_id: grupoDestinoId,
+      total_produtos_atualizados: totalProdutosAtualizados,
+      areas_afetadas: preview.areas_afetadas,
+      message: `Subgrupo "${subgrupoRow.nome}" transferido com sucesso para "${grupoDestinoRow.nome}" (${totalProdutosAtualizados} produto(s) atualizado(s)).`,
+    };
+  });
+}
+
+// ============================================================================
+// UNIFICAÇÃO CONTROLADA DE GRUPOS DUPLICADOS (§8)
+// ============================================================================
+
+export type AcaoUnificacaoSubgrupo = 'mover_subgrupo' | 'mapear_para_existente' | 'sem_subgrupo';
+
+export interface MapeamentoUnificacaoSubgrupo {
+  subgrupo_origem_id: number;
+  acao: AcaoUnificacaoSubgrupo;
+  subgrupo_destino_id?: number | null;
+}
+
+export function previewUnificacaoGrupos(params: {
+  user: UserSession | null;
+  activeAreaSigla: string;
+  grupoOrigemId: number;
+  grupoDestinoId: number;
+}) {
+  const { user, activeAreaSigla, grupoOrigemId, grupoDestinoId } = params;
+  assertCatalogEditorRole(user, activeAreaSigla);
+
+  if (!Number.isInteger(grupoOrigemId) || grupoOrigemId <= 0) {
+    throw new CatalogDomainError(400, 'Selecione um grupo de origem válido.');
+  }
+  if (!Number.isInteger(grupoDestinoId) || grupoDestinoId <= 0) {
+    throw new CatalogDomainError(400, 'Selecione um grupo de destino válido.');
+  }
+  if (grupoOrigemId === grupoDestinoId) {
+    throw new CatalogDomainError(400, 'O grupo de origem e o grupo de destino devem ser distintos.');
+  }
+
+  const central = getCentralDb();
+  const grupoOrigem = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(grupoOrigemId) as any;
+  if (!grupoOrigem || !grupoOrigem.ativo) {
+    throw new CatalogDomainError(404, 'Grupo de origem não encontrado ou inativo.');
+  }
+
+  const grupoDestino = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(grupoDestinoId) as any;
+  if (!grupoDestino || !grupoDestino.ativo) {
+    throw new CatalogDomainError(404, 'Grupo de destino não encontrado ou inativo.');
+  }
+
+  const subgruposOrigemRaw = central
+    .prepare('SELECT * FROM subgrupos_produtos WHERE grupo_id = ? AND ativo = 1 ORDER BY nome ASC')
+    .all(grupoOrigemId) as any[];
+
+  const subgruposDestinoRaw = central
+    .prepare('SELECT * FROM subgrupos_produtos WHERE grupo_id = ? AND ativo = 1 ORDER BY nome ASC')
+    .all(grupoDestinoId) as any[];
+
+  const areas = getAllActiveAreas();
+  const subgroupStats = collectSubgroupStatsAcrossAreas();
+
+  const produtosOrigemPorArea: Array<{
+    area_sigla: string;
+    area_nome: string;
+    ativos: number;
+    inativos: number;
+    sem_subgrupo: number;
+    com_subgrupo: number;
+    historicos_excluidos: number;
+    total_ativos_inativos: number;
+  }> = [];
+
+  let totalProdutosOrigem = 0;
+  let totalSemSubgrupoOrigem = 0;
+  let totalHistoricosOrigem = 0;
+  const areasAfetadas: string[] = [];
+
+  for (const area of areas) {
+    const aDb = getAreaDb(area.sigla);
+    const st = aDb
+      .prepare(`
+        SELECT
+          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND ativo = 1 THEN 1 ELSE 0 END) as ativos,
+          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND COALESCE(ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
+          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND subgrupo_id IS NULL THEN 1 ELSE 0 END) as sem_subgrupo,
+          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND subgrupo_id IS NOT NULL THEN 1 ELSE 0 END) as com_subgrupo,
+          SUM(CASE WHEN COALESCE(excluido, 0) = 1 THEN 1 ELSE 0 END) as historicos
+        FROM produtos
+        WHERE grupo_id = ?
+      `)
+      .get(grupoOrigemId) as any;
+
+    const ativos = Number(st?.ativos || 0);
+    const inativos = Number(st?.inativos || 0);
+    const semSg = Number(st?.sem_subgrupo || 0);
+    const comSg = Number(st?.com_subgrupo || 0);
+    const hist = Number(st?.historicos || 0);
+    const total = ativos + inativos;
+
+    totalProdutosOrigem += total;
+    totalSemSubgrupoOrigem += semSg;
+    totalHistoricosOrigem += hist;
+
+    if (total > 0 || hist > 0) {
+      areasAfetadas.push(area.sigla.toUpperCase());
+    }
+
+    produtosOrigemPorArea.push({
+      area_sigla: area.sigla.toUpperCase(),
+      area_nome: area.nome,
+      ativos,
+      inativos,
+      sem_subgrupo: semSg,
+      com_subgrupo: comSg,
+      historicos_excluidos: hist,
+      total_ativos_inativos: total,
+    });
+  }
+
+  const subgruposOrigem = subgruposOrigemRaw.map((sg) => {
+    const sgId = Number(sg.id);
+    let totalProdSg = 0;
+    const areasSg: string[] = [];
+    for (const area of areas) {
+      const sigla = area.sigla.toUpperCase();
+      const st = subgroupStats.get(sigla)?.get(sgId);
+      const count = (st?.ativos || 0) + (st?.inativos || 0);
+      const hist = st?.historicos_excluidos || 0;
+      totalProdSg += count;
+      if (count > 0 || hist > 0) areasSg.push(sigla);
+    }
+
+    const conflitoNome =
+      subgruposDestinoRaw.find((dest) => canonicalCompareKey(dest.nome) === canonicalCompareKey(sg.nome)) || null;
+    const conflitoCodigo = sg.codigo
+      ? subgruposDestinoRaw.find(
+          (dest) => dest.codigo && canonicalCompareKey(dest.codigo) === canonicalCompareKey(sg.codigo)
+        ) || null
+      : null;
+
+    return {
+      id: sgId,
+      codigo: sg.codigo,
+      nome: sg.nome,
+      total_produtos: totalProdSg,
+      areas_afetadas: areasSg,
+      tem_conflito: Boolean(conflitoNome || conflitoCodigo),
+      conflito_nome_com: conflitoNome
+        ? { id: Number(conflitoNome.id), codigo: conflitoNome.codigo, nome: conflitoNome.nome }
+        : null,
+      conflito_codigo_com: conflitoCodigo
+        ? { id: Number(conflitoCodigo.id), codigo: conflitoCodigo.codigo, nome: conflitoCodigo.nome }
+        : null,
+      permite_mover_direto: !conflitoNome && !conflitoCodigo,
+    };
+  });
+
+  const unauthorizedAreas =
+    user!.perfil === 'admin' || user!.perfil === 'ti_dpo'
+      ? []
+      : areasAfetadas.filter((sigla) => !hasAreaAccess(user, sigla));
+
+  return {
+    grupo_origem: {
+      id: Number(grupoOrigem.id),
+      codigo: grupoOrigem.codigo,
+      nome: grupoOrigem.nome,
+      tipo_padrao: grupoOrigem.tipo_padrao,
+    },
+    grupo_destino: {
+      id: Number(grupoDestino.id),
+      codigo: grupoDestino.codigo,
+      nome: grupoDestino.nome,
+      tipo_padrao: grupoDestino.tipo_padrao,
+    },
+    resumo_origem: {
+      total_produtos: totalProdutosOrigem,
+      total_sem_subgrupo: totalSemSubgrupoOrigem,
+      total_historicos_excluidos: totalHistoricosOrigem,
+      total_subgrupos: subgruposOrigem.length,
+      total_conflitos_subgrupos: subgruposOrigem.filter((s) => s.tem_conflito).length,
+      areas_afetadas: areasAfetadas,
+      produtos_por_area: produtosOrigemPorArea,
+    },
+    subgrupos_origem: subgruposOrigem,
+    subgrupos_destino: subgruposDestinoRaw.map((d) => ({
+      id: Number(d.id),
+      codigo: d.codigo,
+      nome: d.nome,
+    })),
+    permissoes: {
+      autorizado: unauthorizedAreas.length === 0,
+      areas_sem_permissao: unauthorizedAreas,
+    },
+    avisos: {
+      divergencia_tipo_padrao: grupoOrigem.tipo_padrao !== grupoDestino.tipo_padrao,
+      preservacao_grupo_origem:
+        'O grupo de origem não será excluído automaticamente. Após a unificação, ele permanecerá cadastrado e disponível para revisão ou exclusão manual por Administrador.',
+      impacto_relatorios_bi:
+        'Relatórios gerenciais e painéis do BI agrupam as movimentações pela classificação cadastral atual do produto, sem alterar nenhum registro histórico do Kardex.',
+    },
+  };
+}
+
+export function unificarGrupos(params: {
+  user: UserSession | null;
+  ip?: string;
+  activeAreaSigla: string;
+  grupo_origem_id: number;
+  grupo_destino_id: number;
+  mapeamento_subgrupos?: MapeamentoUnificacaoSubgrupo[];
+  confirmado?: boolean;
+  idempotency_key?: string;
+}) {
+  const { user, ip = '127.0.0.1', activeAreaSigla } = params;
+  assertCatalogEditorRole(user, activeAreaSigla);
+
+  if (params.confirmado !== true) {
+    throw new CatalogDomainError(400, 'A unificação de grupos exige confirmação explícita do usuário.');
+  }
+
+  const grupoOrigemId = Number(params.grupo_origem_id);
+  const grupoDestinoId = Number(params.grupo_destino_id);
+
+  return runSerializedCatalogMutation(
+    params.idempotency_key,
+    `unificar_grupos_${grupoOrigemId}_${grupoDestinoId}`,
+    () => {
+      const preview = previewUnificacaoGrupos({
+        user,
+        activeAreaSigla,
+        grupoOrigemId,
+        grupoDestinoId,
+      });
+
+      assertUserHasAccessToAffectedAreas(
+        user!,
+        preview.resumo_origem.areas_afetadas,
+        'unificação de grupos do catálogo compartilhado'
+      );
+
+      const central = getCentralDb();
+      const grupoDestinoRow = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(grupoDestinoId) as any;
+
+      const mapList = Array.isArray(params.mapeamento_subgrupos) ? params.mapeamento_subgrupos : [];
+      const mapByOriginSg = new Map<number, MapeamentoUnificacaoSubgrupo>();
+      for (const item of mapList) {
+        if (item && Number.isInteger(Number(item.subgrupo_origem_id))) {
+          mapByOriginSg.set(Number(item.subgrupo_origem_id), {
+            subgrupo_origem_id: Number(item.subgrupo_origem_id),
+            acao: item.acao,
+            subgrupo_destino_id:
+              item.subgrupo_destino_id !== undefined && item.subgrupo_destino_id !== null
+                ? Number(item.subgrupo_destino_id)
+                : null,
+          });
+        }
+      }
+
+      // Valida que TODO subgrupo de origem possui decisão explícita (proibida unificação automática implícita §8)
+      const destSubgroupsById = new Map<number, any>();
+      const destSubgroupsAll = central
+        .prepare('SELECT * FROM subgrupos_produtos WHERE grupo_id = ? AND ativo = 1')
+        .all(grupoDestinoId) as any[];
+      for (const d of destSubgroupsAll) {
+        destSubgroupsById.set(Number(d.id), d);
+      }
+
+      for (const sgOrig of preview.subgrupos_origem) {
+        const decision = mapByOriginSg.get(sgOrig.id);
+        if (!decision) {
+          throw new CatalogDomainError(
+            400,
+            `Defina explicitamente o destino do subgrupo "${sgOrig.nome}" antes de confirmar a unificação.`
+          );
+        }
+
+        if (
+          decision.acao !== 'mover_subgrupo' &&
+          decision.acao !== 'mapear_para_existente' &&
+          decision.acao !== 'sem_subgrupo'
+        ) {
+          throw new CatalogDomainError(400, `Ação inválida para o subgrupo "${sgOrig.nome}".`);
+        }
+
+        if (decision.acao === 'mover_subgrupo' && sgOrig.tem_conflito) {
+          throw new CatalogDomainError(
+            409,
+            `O subgrupo "${sgOrig.nome}" possui conflito de nome ou código no grupo de destino e não pode ser movido diretamente. Selecione um subgrupo existente de destino ou "Sem Subgrupo".`
+          );
+        }
+
+        if (decision.acao === 'mapear_para_existente') {
+          if (!decision.subgrupo_destino_id || !destSubgroupsById.has(decision.subgrupo_destino_id)) {
+            throw new CatalogDomainError(
+              400,
+              `Selecione um subgrupo válido pertencente ao grupo "${grupoDestinoRow.nome}" para mapear os produtos de "${sgOrig.nome}".`
+            );
+          }
+        }
+      }
+
+      const areas = getAllActiveAreas();
+      const areaDbs = areas.map((a) => getAreaDb(a.sigla));
+      let totalProdutosTransferidos = 0;
+      let totalSubgruposMovidos = 0;
+      let totalSubgruposRemapeados = 0;
+
+      executeMultiDbTransaction([central, ...areaDbs], () => {
+        // Garante grupo_destino espelhado em todas as áreas
+        for (const aDb of areaDbs) {
+          upsertGrupoInAreaTx(aDb, {
+            id: Number(grupoDestinoRow.id),
+            codigo: grupoDestinoRow.codigo,
+            nome: grupoDestinoRow.nome,
+            tipo_padrao: grupoDestinoRow.tipo_padrao,
+            ativo: Number(grupoDestinoRow.ativo ?? 1),
+          });
+        }
+
+        // 1. Processa cada subgrupo de origem conforme decisão explícita do usuário
+        for (const sgOrig of preview.subgrupos_origem) {
+          const decision = mapByOriginSg.get(sgOrig.id)!;
+          const sgRow = central.prepare('SELECT * FROM subgrupos_produtos WHERE id = ?').get(sgOrig.id) as any;
+
+          if (decision.acao === 'mover_subgrupo') {
+            central.prepare('UPDATE subgrupos_produtos SET grupo_id = ? WHERE id = ?').run(grupoDestinoId, sgOrig.id);
+            totalSubgruposMovidos++;
+
+            for (const aDb of areaDbs) {
+              upsertSubgrupoInAreaTx(aDb, {
+                id: Number(sgRow.id),
+                grupo_id: grupoDestinoId,
+                codigo: sgRow.codigo,
+                nome: sgRow.nome,
+                ativo: Number(sgRow.ativo ?? 1),
+                criado_em: sgRow.criado_em,
+              });
+              const r = aDb
+                .prepare('UPDATE produtos SET grupo_id = ?, subgrupo_nome = ? WHERE grupo_id = ? AND subgrupo_id = ?')
+                .run(grupoDestinoId, sgRow.nome, grupoOrigemId, sgOrig.id);
+              totalProdutosTransferidos += Number(r.changes || 0);
+            }
+          } else if (decision.acao === 'mapear_para_existente') {
+            const targetSg = destSubgroupsById.get(decision.subgrupo_destino_id!)!;
+            totalSubgruposRemapeados++;
+
+            for (const aDb of areaDbs) {
+              upsertSubgrupoInAreaTx(aDb, {
+                id: Number(targetSg.id),
+                grupo_id: grupoDestinoId,
+                codigo: targetSg.codigo,
+                nome: targetSg.nome,
+                ativo: Number(targetSg.ativo ?? 1),
+                criado_em: targetSg.criado_em,
+              });
+              const r = aDb
+                .prepare(
+                  'UPDATE produtos SET grupo_id = ?, subgrupo_id = ?, subgrupo_nome = ? WHERE grupo_id = ? AND subgrupo_id = ?'
+                )
+                .run(grupoDestinoId, Number(targetSg.id), targetSg.nome, grupoOrigemId, sgOrig.id);
+              totalProdutosTransferidos += Number(r.changes || 0);
+            }
+          } else if (decision.acao === 'sem_subgrupo') {
+            totalSubgruposRemapeados++;
+            for (const aDb of areaDbs) {
+              const r = aDb
+                .prepare(
+                  'UPDATE produtos SET grupo_id = ?, subgrupo_id = NULL, subgrupo_nome = NULL WHERE grupo_id = ? AND subgrupo_id = ?'
+                )
+                .run(grupoDestinoId, grupoOrigemId, sgOrig.id);
+              totalProdutosTransferidos += Number(r.changes || 0);
+            }
+          }
+        }
+
+        // 2. Transfere todos os demais produtos do grupo de origem (ex.: produtos sem subgrupo ou com subgrupo nulo/órfão)
+        for (const aDb of areaDbs) {
+          const rRest = aDb
+            .prepare(
+              'UPDATE produtos SET grupo_id = ?, subgrupo_id = NULL, subgrupo_nome = NULL WHERE grupo_id = ?'
+            )
+            .run(grupoDestinoId, grupoOrigemId);
+          totalProdutosTransferidos += Number(rRest.changes || 0);
+        }
+
+        // 3. Validação pós-unificação em todas as áreas (§8 Passo 10):
+        // - zero produtos restantes no grupo_origem
+        // - integridade grupo x subgrupo preservada
+        // - grupo_origem NÃO é excluído automaticamente!
+        for (let idx = 0; idx < areas.length; idx++) {
+          const aDb = areaDbs[idx];
+          const remaining = Number(
+            (aDb.prepare('SELECT COUNT(*) as c FROM produtos WHERE grupo_id = ?').get(grupoOrigemId) as any)?.c || 0
+          );
+          if (remaining !== 0) {
+            throw new CatalogDomainError(
+              500,
+              `Validação pós-unificação falhou na área ${areas[idx].sigla}: restaram ${remaining} produto(s) no grupo de origem. Rollback aplicado.`
+            );
+          }
+          assertAreaProductGroupSubgroupIntegrity(aDb, areas[idx].sigla);
+        }
+      });
+
+      const subgruposRestantesOrigem = Number(
+        (central.prepare('SELECT COUNT(*) as c FROM subgrupos_produtos WHERE grupo_id = ?').get(grupoOrigemId) as any)
+          ?.c || 0
+      );
+
+      registrarLogAcesso(
+        user!,
+        ip,
+        'catalogo_unificacao_grupos',
+        JSON.stringify({
+          operacao: 'UNIFICACAO_GRUPOS',
+          grupo_origem: preview.grupo_origem,
+          grupo_destino: preview.grupo_destino,
+          total_produtos_transferidos: totalProdutosTransferidos,
+          total_subgrupos_movidos: totalSubgruposMovidos,
+          total_subgrupos_remapeados: totalSubgruposRemapeados,
+          subgrupos_vazios_restantes_origem: subgruposRestantesOrigem,
+          grupo_origem_preservado_sem_exclusao_automatica: true,
+          areas_afetadas: preview.resumo_origem.areas_afetadas,
+          mapeamento_subgrupos: mapList,
+        }),
+        activeAreaSigla
+      );
+
+      return {
+        success: true,
+        grupo_origem: preview.grupo_origem,
+        grupo_destino: preview.grupo_destino,
+        total_produtos_transferidos: totalProdutosTransferidos,
+        total_subgrupos_movidos: totalSubgruposMovidos,
+        total_subgrupos_remapeados: totalSubgruposRemapeados,
+        subgrupos_restantes_origem: subgruposRestantesOrigem,
+        grupo_origem_excluido: false,
+        areas_afetadas: preview.resumo_origem.areas_afetadas,
+        message: `Unificação concluída com sucesso: ${totalProdutosTransferidos} produto(s) transferido(s) para "${preview.grupo_destino.nome}". O grupo de origem "${preview.grupo_origem.nome}" foi mantido cadastrado (vazio de produtos) conforme regra de segurança.`,
+      };
+    }
+  );
+}

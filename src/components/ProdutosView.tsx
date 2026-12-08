@@ -175,7 +175,11 @@ export const ProdutosView: React.FC<ProdutosViewProps> = ({
   } | null>(null);
 
   const { toast } = useToast();
-  const canEdit = currentUser && (currentUser.perfil === 'admin' || currentUser.perfil === 'almoxarife');
+  const canEdit =
+    currentUser &&
+    (currentUser.perfil === 'admin' ||
+      currentUser.perfil === 'ti_dpo' ||
+      currentUser.perfil === 'almoxarife');
   const activeAreaSigla =
     currentUser?.area_sigla ||
     sessionStorage.getItem('multi_almox_area_sigla') ||
@@ -1880,6 +1884,7 @@ export const ProdutosView: React.FC<ProdutosViewProps> = ({
           onRefresh();
         }}
         canEdit={Boolean(canEdit)}
+        currentUser={currentUser}
       />
     </div>
   );

@@ -51,6 +51,24 @@ import {
   queryBIDrilldown,
   exportBIAllRecords,
 } from './biService.ts';
+import {
+  CatalogDomainError,
+  listGruposProdutos,
+  listSubgruposProdutos,
+  getGrupoImpacto,
+  createGrupoProduto,
+  updateGrupoProduto,
+  deleteGrupoProduto,
+  createSubgrupoProduto,
+  updateSubgrupoProduto,
+  deleteSubgrupoProduto,
+  listProdutosVinculadosCatalogo,
+  transferirProdutosGrupo,
+  previewTransferenciaSubgrupo,
+  transferirSubgrupo,
+  previewUnificacaoGrupos,
+  unificarGrupos,
+} from './gruposService.ts';
 
 export const apiRouter = Router();
 
@@ -4246,151 +4264,208 @@ apiRouter.get('/produtos/:id/lotes', (req, res) => {
 });
 
 // ============================================================================
-// GRUPOS DE PRODUTOS & SUGESTÃO DE CÓDIGO
+// GRUPOS E SUBGRUPOS DE PRODUTOS (MELHORIA Nº 008 — CATÁLOGO COMPARTILHADO)
 // ============================================================================
+
+function handleCatalogRouteError(res: any, err: any, fallbackMessage: string) {
+  if (err instanceof CatalogDomainError) {
+    res.status(err.statusCode).json({
+      error: err.message,
+      ...(err.details ? { details: err.details } : {}),
+    });
+    return;
+  }
+  res.status(500).json({ error: `${fallbackMessage}: ${err?.message || 'Erro interno'}` });
+}
 
 apiRouter.get('/grupos-produtos', (req, res) => {
   try {
-    const central = getCentralDb();
-    const areaDb = (req as any).areaDb || db;
-    const rows = central.prepare(`
-      SELECT gp.*,
-             (SELECT COUNT(*) FROM subgrupos_produtos sg WHERE sg.grupo_id = gp.id AND sg.ativo = 1) as total_subgrupos
-      FROM grupos_produtos gp
-      WHERE gp.ativo = 1
-      ORDER BY gp.nome ASC
-    `).all() as any[];
-
-    for (const r of rows) {
-      try {
-        const pRow = areaDb.prepare('SELECT COUNT(*) as c FROM produtos WHERE grupo_id = ? AND ativo = 1').get(r.id) as any;
-        r.total_produtos = pRow ? pRow.c : 0;
-      } catch {
-        r.total_produtos = 0;
-      }
+    const user = authenticateRequest(req);
+    const explicitArea = (req.headers['x-area-sigla'] || req.query.area) as string | undefined;
+    if (user && explicitArea && !hasAreaAccess(user, explicitArea)) {
+      res.status(403).json({ error: `Acesso negado à área operacional ${String(explicitArea).toUpperCase()}.` });
+      return;
     }
-
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const rows = listGruposProdutos(activeAreaSigla);
     res.json(rows);
   } catch (err: any) {
-    res.status(500).json({ error: 'Erro ao buscar grupos de produtos: ' + err.message });
+    handleCatalogRouteError(res, err, 'Erro ao buscar grupos de produtos');
+  }
+});
+
+// Rotas estáticas de transferência em massa e unificação DEVEM vir antes de /grupos-produtos/:id
+apiRouter.get('/grupos-produtos/preview-unificacao', (req, res) => {
+  try {
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const preview = previewUnificacaoGrupos({
+      user,
+      activeAreaSigla,
+      grupoOrigemId: Number(req.query.grupo_origem_id),
+      grupoDestinoId: Number(req.query.grupo_destino_id),
+    });
+    res.json(preview);
+  } catch (err: any) {
+    handleCatalogRouteError(res, err, 'Erro ao gerar prévia de unificação de grupos');
+  }
+});
+
+apiRouter.post('/grupos-produtos/transferir-produtos', (req, res) => {
+  try {
+    const user = authenticateRequest(req);
+    const body = req.body || {};
+    const targetAreaSigla = String(body.area_sigla || (req as any).areaSigla || user?.area_sigla || 'ALM')
+      .toUpperCase()
+      .trim();
+
+    const result = transferirProdutosGrupo({
+      user,
+      ip: req.ip || '127.0.0.1',
+      areaSigla: targetAreaSigla,
+      grupo_origem_id: Number(body.grupo_origem_id),
+      grupo_destino_id: Number(body.grupo_destino_id),
+      subgrupo_destino_id:
+        body.subgrupo_destino_id === null ||
+        body.subgrupo_destino_id === undefined ||
+        String(body.subgrupo_destino_id).trim() === ''
+          ? null
+          : Number(body.subgrupo_destino_id),
+      produto_ids: Array.isArray(body.produto_ids) ? body.produto_ids : [],
+      expected_versions: body.expected_versions,
+      confirmado: body.confirmado === true,
+      idempotency_key: body.idempotency_key,
+      _simulate_failure_after_count: body._simulate_failure_after_count,
+    });
+    res.json(result);
+  } catch (err: any) {
+    handleCatalogRouteError(res, err, 'Erro ao transferir produtos entre grupos');
+  }
+});
+
+apiRouter.post('/grupos-produtos/unificar', (req, res) => {
+  try {
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const body = req.body || {};
+
+    const result = unificarGrupos({
+      user,
+      ip: req.ip || '127.0.0.1',
+      activeAreaSigla,
+      grupo_origem_id: Number(body.grupo_origem_id),
+      grupo_destino_id: Number(body.grupo_destino_id),
+      mapeamento_subgrupos: Array.isArray(body.mapeamento_subgrupos) ? body.mapeamento_subgrupos : [],
+      confirmado: body.confirmado === true,
+      idempotency_key: body.idempotency_key,
+    });
+    res.json(result);
+  } catch (err: any) {
+    handleCatalogRouteError(res, err, 'Erro ao unificar grupos de produtos');
+  }
+});
+
+apiRouter.get('/grupos-produtos/:id/impacto', (req, res) => {
+  try {
+    const user = authenticateRequest(req);
+    if (!user) {
+      res.status(401).json({ error: 'Não autenticado.' });
+      return;
+    }
+    const activeAreaSigla = (req as any).areaSigla || user.area_sigla || 'ALM';
+    if (!hasAreaAccess(user, activeAreaSigla)) {
+      res.status(403).json({ error: `Acesso negado à área operacional ${activeAreaSigla}.` });
+      return;
+    }
+    const impacto = getGrupoImpacto(Number(req.params.id), activeAreaSigla);
+    res.json(impacto);
+  } catch (err: any) {
+    handleCatalogRouteError(res, err, 'Erro ao consultar impacto do grupo');
+  }
+});
+
+apiRouter.get('/grupos-produtos/:id/produtos', (req, res) => {
+  try {
+    const user = authenticateRequest(req);
+    const targetAreaSigla = String(req.query.area || (req as any).areaSigla || user?.area_sigla || 'ALM')
+      .toUpperCase()
+      .trim();
+
+    const data = listProdutosVinculadosCatalogo({
+      user,
+      areaSigla: targetAreaSigla,
+      grupoId: Number(req.params.id),
+      buscaCodigo: req.query.busca_codigo as string | undefined,
+      buscaNome: req.query.busca_nome as string | undefined,
+      filtroSubgrupo: req.query.subgrupo_id as string | undefined,
+      filtroAtivo: req.query.ativo as string | undefined,
+      sortBy: req.query.sort_by as string | undefined,
+      sortDir: req.query.sort_dir as string | undefined,
+      page: req.query.page ? Number(req.query.page) : 1,
+      pageSize: req.query.page_size ? Number(req.query.page_size) : 25,
+      selectionMode: req.query.selection_mode as string | undefined,
+    });
+    res.json(data);
+  } catch (err: any) {
+    handleCatalogRouteError(res, err, 'Erro ao listar produtos vinculados ao grupo');
   }
 });
 
 apiRouter.post('/grupos-produtos', (req, res) => {
-  const user = authenticateRequest(req);
-  if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
-    res.status(403).json({ error: 'Apenas Administradores e Almoxarifes podem cadastrar grupos de produtos' });
-    return;
-  }
-
-  const { codigo, nome, tipo_padrao } = req.body || {};
-  if (!nome || !String(nome).trim()) {
-    res.status(400).json({ error: 'O nome do grupo de produtos é obrigatório' });
-    return;
-  }
-
-  const nomeNorm = String(nome).trim().toUpperCase();
-  const tipoNorm = tipo_padrao === 'nao_consumivel' ? 'nao_consumivel' : 'consumivel';
-  const central = getCentralDb();
-
-  let codNorm = codigo && String(codigo).trim() ? String(codigo).trim().toUpperCase() : '';
-  if (!codNorm) {
-    const count = (central.prepare('SELECT COUNT(*) as c FROM grupos_produtos').get() as any)?.c || 0;
-    codNorm = `GRP-${String(count + 1).padStart(3, '0')}`;
-  }
-
   try {
-    const info = central.prepare(`
-      INSERT INTO grupos_produtos (codigo, nome, tipo_padrao, ativo)
-      VALUES (?, ?, ?, 1)
-    `).run(codNorm, nomeNorm, tipoNorm);
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const { codigo, nome, tipo_padrao } = req.body || {};
 
-    // Propaga imediatamente para todas as áreas operacionais (Almoxarifado, CAF, etc.)
-    syncMirrorsToAllAreas();
-
-    const novo = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(info.lastInsertRowid);
+    const novo = createGrupoProduto({
+      user,
+      ip: req.ip || '127.0.0.1',
+      activeAreaSigla,
+      codigo,
+      nome,
+      tipo_padrao,
+    });
     res.status(201).json(novo);
   } catch (err: any) {
-    res.status(500).json({ error: 'Erro ao cadastrar grupo de produtos: ' + err.message });
+    handleCatalogRouteError(res, err, 'Erro ao cadastrar grupo de produtos');
   }
 });
 
 apiRouter.put('/grupos-produtos/:id', (req, res) => {
-  const user = authenticateRequest(req);
-  if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
-    res.status(403).json({ error: 'Apenas Administradores e Almoxarifes podem editar grupos' });
-    return;
-  }
-
-  const { id } = req.params;
-  const { codigo, nome, tipo_padrao, ativo } = req.body || {};
-
-  if (!nome || !String(nome).trim()) {
-    res.status(400).json({ error: 'O nome do grupo de produtos é obrigatório' });
-    return;
-  }
-
   try {
-    const central = getCentralDb();
-    central.prepare(`
-      UPDATE grupos_produtos
-      SET codigo = COALESCE(?, codigo),
-          nome = ?,
-          tipo_padrao = COALESCE(?, tipo_padrao),
-          ativo = COALESCE(?, ativo)
-      WHERE id = ?
-    `).run(
-      codigo ? String(codigo).trim().toUpperCase() : null,
-      String(nome).trim().toUpperCase(),
-      tipo_padrao === 'nao_consumivel' ? 'nao_consumivel' : (tipo_padrao ? 'consumivel' : null),
-      ativo !== undefined ? (ativo ? 1 : 0) : null,
-      Number(id)
-    );
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const { codigo, nome, tipo_padrao, idempotency_key } = req.body || {};
 
-    // Propaga imediatamente para todas as áreas operacionais
-    syncMirrorsToAllAreas();
-
-    const updated = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(Number(id));
+    const updated = updateGrupoProduto({
+      user,
+      ip: req.ip || '127.0.0.1',
+      activeAreaSigla,
+      id: Number(req.params.id),
+      codigo,
+      nome,
+      tipo_padrao,
+      idempotency_key,
+    });
     res.json(updated);
   } catch (err: any) {
-    res.status(500).json({ error: 'Erro ao atualizar grupo de produtos: ' + err.message });
+    handleCatalogRouteError(res, err, 'Erro ao atualizar grupo de produtos');
   }
 });
 
 apiRouter.delete('/grupos-produtos/:id', (req, res) => {
-  const user = authenticateRequest(req);
-  if (!user || user.perfil !== 'admin') {
-    res.status(403).json({ error: 'Apenas Administradores podem excluir grupos' });
-    return;
-  }
-
-  const { id } = req.params;
   try {
-    const central = getCentralDb();
-    const areas = getAllActiveAreas();
-    let totalProds = 0;
-    for (const a of areas) {
-      try {
-        const aDb = getAreaDb(a.sigla);
-        const c = (aDb.prepare('SELECT COUNT(*) as c FROM produtos WHERE grupo_id = ?').get(Number(id)) as any)?.c || 0;
-        totalProds += c;
-      } catch {}
-    }
-
-    if (totalProds > 0) {
-      // Soft-delete se houver produtos vinculados em qualquer área
-      central.prepare('UPDATE grupos_produtos SET ativo = 0 WHERE id = ?').run(Number(id));
-      syncMirrorsToAllAreas();
-      res.json({ message: `Grupo desativado pois contém ${totalProds} produto(s) associado(s) em uso.` });
-      return;
-    }
-
-    central.prepare('DELETE FROM subgrupos_produtos WHERE grupo_id = ?').run(Number(id));
-    central.prepare('DELETE FROM grupos_produtos WHERE id = ?').run(Number(id));
-    syncMirrorsToAllAreas();
-    res.json({ message: 'Grupo excluído com sucesso.' });
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const result = deleteGrupoProduto({
+      user,
+      ip: req.ip || '127.0.0.1',
+      activeAreaSigla,
+      id: Number(req.params.id),
+    });
+    res.json(result);
   } catch (err: any) {
-    res.status(500).json({ error: 'Erro ao excluir grupo: ' + err.message });
+    handleCatalogRouteError(res, err, 'Erro ao excluir grupo de produtos');
   }
 });
 
@@ -4399,163 +4474,146 @@ apiRouter.delete('/grupos-produtos/:id', (req, res) => {
 // ============================================================================
 
 apiRouter.get('/subgrupos-produtos', (req, res) => {
-  const { grupo_id } = req.query;
   try {
-    const central = getCentralDb();
-    const areaDb = (req as any).areaDb || db;
-    let sql = `
-      SELECT sg.*,
-             gp.nome as grupo_nome,
-             gp.codigo as grupo_codigo
-      FROM subgrupos_produtos sg
-      LEFT JOIN grupos_produtos gp ON sg.grupo_id = gp.id
-      WHERE sg.ativo = 1
-    `;
-    const params: any[] = [];
-    if (grupo_id && String(grupo_id).trim()) {
-      sql += ' AND sg.grupo_id = ?';
-      params.push(Number(grupo_id));
+    const user = authenticateRequest(req);
+    const explicitArea = (req.headers['x-area-sigla'] || req.query.area) as string | undefined;
+    if (user && explicitArea && !hasAreaAccess(user, explicitArea)) {
+      res.status(403).json({ error: `Acesso negado à área operacional ${String(explicitArea).toUpperCase()}.` });
+      return;
     }
-    sql += ' ORDER BY gp.nome ASC, sg.nome ASC';
-
-    const rows = central.prepare(sql).all(...params) as any[];
-
-    for (const r of rows) {
-      try {
-        const pRow = areaDb.prepare('SELECT COUNT(*) as c FROM produtos WHERE (subgrupo_id = ? OR UPPER(subgrupo_nome) = UPPER(?)) AND ativo = 1').get(r.id, r.nome) as any;
-        r.total_produtos = pRow ? pRow.c : 0;
-      } catch {
-        r.total_produtos = 0;
-      }
-    }
-
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const grupoIdParam =
+      req.query.grupo_id && String(req.query.grupo_id).trim() !== '' ? Number(req.query.grupo_id) : null;
+    const rows = listSubgruposProdutos(activeAreaSigla, grupoIdParam);
     res.json(rows);
   } catch (err: any) {
-    res.status(500).json({ error: 'Erro ao buscar subgrupos de produtos: ' + err.message });
+    handleCatalogRouteError(res, err, 'Erro ao buscar subgrupos de produtos');
+  }
+});
+
+apiRouter.get('/subgrupos-produtos/:id/produtos', (req, res) => {
+  try {
+    const user = authenticateRequest(req);
+    const targetAreaSigla = String(req.query.area || (req as any).areaSigla || user?.area_sigla || 'ALM')
+      .toUpperCase()
+      .trim();
+
+    const data = listProdutosVinculadosCatalogo({
+      user,
+      areaSigla: targetAreaSigla,
+      subgrupoOriginId: Number(req.params.id),
+      buscaCodigo: req.query.busca_codigo as string | undefined,
+      buscaNome: req.query.busca_nome as string | undefined,
+      filtroAtivo: req.query.ativo as string | undefined,
+      sortBy: req.query.sort_by as string | undefined,
+      sortDir: req.query.sort_dir as string | undefined,
+      page: req.query.page ? Number(req.query.page) : 1,
+      pageSize: req.query.page_size ? Number(req.query.page_size) : 25,
+      selectionMode: req.query.selection_mode as string | undefined,
+    });
+    res.json(data);
+  } catch (err: any) {
+    handleCatalogRouteError(res, err, 'Erro ao listar produtos vinculados ao subgrupo');
+  }
+});
+
+apiRouter.get('/subgrupos-produtos/:id/preview-transferencia', (req, res) => {
+  try {
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const grupoDestinoId =
+      req.query.grupo_destino_id && String(req.query.grupo_destino_id).trim() !== ''
+        ? Number(req.query.grupo_destino_id)
+        : null;
+
+    const preview = previewTransferenciaSubgrupo({
+      user,
+      activeAreaSigla,
+      subgrupoId: Number(req.params.id),
+      grupoDestinoId,
+    });
+    res.json(preview);
+  } catch (err: any) {
+    handleCatalogRouteError(res, err, 'Erro ao gerar prévia de transferência do subgrupo');
+  }
+});
+
+apiRouter.post('/subgrupos-produtos/:id/transferir', (req, res) => {
+  try {
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const body = req.body || {};
+
+    const result = transferirSubgrupo({
+      user,
+      ip: req.ip || '127.0.0.1',
+      activeAreaSigla,
+      subgrupoId: Number(req.params.id),
+      grupo_destino_id: Number(body.grupo_destino_id),
+      confirmado: body.confirmado === true,
+      idempotency_key: body.idempotency_key,
+    });
+    res.json(result);
+  } catch (err: any) {
+    handleCatalogRouteError(res, err, 'Erro ao transferir subgrupo entre grupos');
   }
 });
 
 apiRouter.post('/subgrupos-produtos', (req, res) => {
-  const user = authenticateRequest(req);
-  if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
-    res.status(403).json({ error: 'Apenas Administradores e Almoxarifes podem cadastrar subgrupos' });
-    return;
-  }
-
-  const { grupo_id, codigo, nome } = req.body || {};
-  if (!nome || !String(nome).trim()) {
-    res.status(400).json({ error: 'O nome do subgrupo é obrigatório' });
-    return;
-  }
-
-  const nomeNorm = String(nome).trim().toUpperCase();
-  const central = getCentralDb();
-  let codNorm = codigo && String(codigo).trim() ? String(codigo).trim().toUpperCase() : '';
-  if (!codNorm) {
-    const count = (central.prepare('SELECT COUNT(*) as c FROM subgrupos_produtos').get() as any)?.c || 0;
-    codNorm = `SGRP-${String(count + 1).padStart(3, '0')}`;
-  }
-
   try {
-    const info = central.prepare(`
-      INSERT INTO subgrupos_produtos (grupo_id, codigo, nome, ativo)
-      VALUES (?, ?, ?, 1)
-    `).run(grupo_id ? Number(grupo_id) : null, codNorm, nomeNorm);
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const { grupo_id, codigo, nome } = req.body || {};
 
-    // Propaga imediatamente para todas as áreas
-    syncMirrorsToAllAreas();
-
-    const novo = central.prepare(`
-      SELECT sg.*, gp.nome as grupo_nome
-      FROM subgrupos_produtos sg
-      LEFT JOIN grupos_produtos gp ON sg.grupo_id = gp.id
-      WHERE sg.id = ?
-    `).get(info.lastInsertRowid);
+    const novo = createSubgrupoProduto({
+      user,
+      ip: req.ip || '127.0.0.1',
+      activeAreaSigla,
+      grupo_id: grupo_id !== undefined && grupo_id !== null && String(grupo_id).trim() !== '' ? Number(grupo_id) : null,
+      codigo,
+      nome,
+    });
     res.status(201).json(novo);
   } catch (err: any) {
-    res.status(500).json({ error: 'Erro ao cadastrar subgrupo: ' + err.message });
+    handleCatalogRouteError(res, err, 'Erro ao cadastrar subgrupo');
   }
 });
 
 apiRouter.put('/subgrupos-produtos/:id', (req, res) => {
-  const user = authenticateRequest(req);
-  if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
-    res.status(403).json({ error: 'Apenas Administradores e Almoxarifes podem editar subgrupos' });
-    return;
-  }
-
-  const { id } = req.params;
-  const { grupo_id, codigo, nome, ativo } = req.body || {};
-
-  if (!nome || !String(nome).trim()) {
-    res.status(400).json({ error: 'O nome do subgrupo é obrigatório' });
-    return;
-  }
-
   try {
-    const central = getCentralDb();
-    central.prepare(`
-      UPDATE subgrupos_produtos
-      SET grupo_id = ?,
-          codigo = COALESCE(?, codigo),
-          nome = ?,
-          ativo = COALESCE(?, ativo)
-      WHERE id = ?
-    `).run(
-      grupo_id ? Number(grupo_id) : null,
-      codigo ? String(codigo).trim().toUpperCase() : null,
-      String(nome).trim().toUpperCase(),
-      ativo !== undefined ? (ativo ? 1 : 0) : null,
-      Number(id)
-    );
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const { grupo_id, codigo, nome, idempotency_key } = req.body || {};
 
-    // Propaga imediatamente para todas as áreas
-    syncMirrorsToAllAreas();
-
-    const updated = central.prepare(`
-      SELECT sg.*, gp.nome as grupo_nome
-      FROM subgrupos_produtos sg
-      LEFT JOIN grupos_produtos gp ON sg.grupo_id = gp.id
-      WHERE sg.id = ?
-    `).get(Number(id));
+    const updated = updateSubgrupoProduto({
+      user,
+      ip: req.ip || '127.0.0.1',
+      activeAreaSigla,
+      id: Number(req.params.id),
+      grupo_id,
+      codigo,
+      nome,
+      idempotency_key,
+    });
     res.json(updated);
   } catch (err: any) {
-    res.status(500).json({ error: 'Erro ao atualizar subgrupo: ' + err.message });
+    handleCatalogRouteError(res, err, 'Erro ao atualizar subgrupo');
   }
 });
 
 apiRouter.delete('/subgrupos-produtos/:id', (req, res) => {
-  const user = authenticateRequest(req);
-  if (!user || user.perfil !== 'admin') {
-    res.status(403).json({ error: 'Apenas Administradores podem excluir subgrupos' });
-    return;
-  }
-
-  const { id } = req.params;
   try {
-    const central = getCentralDb();
-    const areas = getAllActiveAreas();
-    let prodsCount = 0;
-    for (const a of areas) {
-      try {
-        const aDb = getAreaDb(a.sigla);
-        const c = (aDb.prepare('SELECT COUNT(*) as c FROM produtos WHERE subgrupo_id = ?').get(Number(id)) as any)?.c || 0;
-        prodsCount += c;
-      } catch {}
-    }
-
-    if (prodsCount > 0) {
-      central.prepare('UPDATE subgrupos_produtos SET ativo = 0 WHERE id = ?').run(Number(id));
-      syncMirrorsToAllAreas();
-      res.json({ message: `Subgrupo desativado pois contém ${prodsCount} produto(s) associado(s).` });
-      return;
-    }
-
-    central.prepare('DELETE FROM subgrupos_produtos WHERE id = ?').run(Number(id));
-    syncMirrorsToAllAreas();
-    res.json({ message: 'Subgrupo excluído com sucesso.' });
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const result = deleteSubgrupoProduto({
+      user,
+      ip: req.ip || '127.0.0.1',
+      activeAreaSigla,
+      id: Number(req.params.id),
+    });
+    res.json(result);
   } catch (err: any) {
-    res.status(500).json({ error: 'Erro ao excluir subgrupo: ' + err.message });
+    handleCatalogRouteError(res, err, 'Erro ao excluir subgrupo');
   }
 });
 
@@ -4880,18 +4938,30 @@ apiRouter.post('/produtos', (req, res) => {
     ? parseDecimal(valor_unitario)
     : custoFinal;
 
+  const parsedGrupoId = grupo_id ? Number(grupo_id) : null;
   let finalSubgrupoId = subgrupo_id ? Number(subgrupo_id) : null;
   let finalSubgrupoNome = subgrupo_nome ? String(subgrupo_nome).trim().toUpperCase() : null;
 
-  if (finalSubgrupoId && !finalSubgrupoNome) {
-    try {
-      const sgRow = db.prepare('SELECT nome FROM subgrupos_produtos WHERE id = ?').get(finalSubgrupoId) as any;
-      if (sgRow) finalSubgrupoNome = sgRow.nome;
-    } catch {}
+  if (finalSubgrupoId) {
+    const sgRow = db.prepare('SELECT id, nome, grupo_id FROM subgrupos_produtos WHERE id = ?').get(finalSubgrupoId) as any;
+    if (!sgRow) {
+      res.status(400).json({ error: 'O subgrupo selecionado não existe.' });
+      return;
+    }
+    if (sgRow.grupo_id !== null && sgRow.grupo_id !== undefined && Number(sgRow.grupo_id) !== Number(parsedGrupoId || 0)) {
+      res.status(400).json({ error: 'Subgrupo incompatível: o subgrupo selecionado não pertence ao grupo de produtos informado.' });
+      return;
+    }
+    finalSubgrupoNome = sgRow.nome;
   } else if (!finalSubgrupoId && finalSubgrupoNome) {
     try {
-      const sgRow = db.prepare('SELECT id FROM subgrupos_produtos WHERE UPPER(nome) = ? LIMIT 1').get(finalSubgrupoNome) as any;
-      if (sgRow) finalSubgrupoId = Number(sgRow.id);
+      const sgRow = parsedGrupoId
+        ? (db.prepare('SELECT id, nome FROM subgrupos_produtos WHERE UPPER(nome) = ? AND grupo_id = ? LIMIT 1').get(finalSubgrupoNome, parsedGrupoId) as any)
+        : (db.prepare('SELECT id, nome FROM subgrupos_produtos WHERE UPPER(nome) = ? AND grupo_id IS NULL LIMIT 1').get(finalSubgrupoNome) as any);
+      if (sgRow) {
+        finalSubgrupoId = Number(sgRow.id);
+        finalSubgrupoNome = sgRow.nome;
+      }
     } catch {}
   }
 
@@ -4955,7 +5025,9 @@ apiRouter.put('/produtos/:id', (req, res) => {
   }
 
   const { id } = req.params;
-  const prodExistente = db.prepare('SELECT id FROM produtos WHERE id = ? AND COALESCE(excluido, 0) = 0').get(Number(id));
+  const prodExistente = db
+    .prepare('SELECT id, grupo_id, subgrupo_id FROM produtos WHERE id = ? AND COALESCE(excluido, 0) = 0')
+    .get(Number(id)) as any;
   if (!prodExistente) {
     res.status(404).json({ error: 'Produto não encontrado no catálogo desta área operacional.' });
     return;
@@ -4985,18 +5057,37 @@ apiRouter.put('/produtos/:id', (req, res) => {
     ? parseDecimal(valor_unitario)
     : custoFinal;
 
+  const targetGrupoId = grupo_id !== undefined ? (grupo_id ? Number(grupo_id) : null) : null;
   let finalSubgrupoId = subgrupo_id !== undefined ? (subgrupo_id ? Number(subgrupo_id) : null) : undefined;
   let finalSubgrupoNome = subgrupo_nome !== undefined ? (subgrupo_nome ? String(subgrupo_nome).trim().toUpperCase() : null) : undefined;
 
-  if (finalSubgrupoId && !finalSubgrupoNome) {
-    try {
-      const sgRow = db.prepare('SELECT nome FROM subgrupos_produtos WHERE id = ?').get(finalSubgrupoId) as any;
-      if (sgRow) finalSubgrupoNome = sgRow.nome;
-    } catch {}
+  // Se o grupo foi alterado sem envio explícito de subgrupo_id, valida se o subgrupo atual ainda pertence ao novo grupo
+  const effectiveSubgrupoId = finalSubgrupoId !== undefined ? finalSubgrupoId : (prodExistente.subgrupo_id ? Number(prodExistente.subgrupo_id) : null);
+  if (effectiveSubgrupoId) {
+    const sgRow = db.prepare('SELECT id, nome, grupo_id FROM subgrupos_produtos WHERE id = ?').get(effectiveSubgrupoId) as any;
+    if (!sgRow) {
+      res.status(400).json({ error: 'O subgrupo selecionado não existe.' });
+      return;
+    }
+    if (sgRow.grupo_id !== null && sgRow.grupo_id !== undefined && Number(sgRow.grupo_id) !== Number(targetGrupoId || 0)) {
+      res.status(400).json({
+        error: 'Subgrupo incompatível: não é permitido manter um produto vinculado a um subgrupo pertencente a outro grupo.',
+      });
+      return;
+    }
+    finalSubgrupoId = Number(sgRow.id);
+    finalSubgrupoNome = sgRow.nome;
+  } else if (finalSubgrupoId === null) {
+    finalSubgrupoNome = null;
   } else if (!finalSubgrupoId && finalSubgrupoNome) {
     try {
-      const sgRow = db.prepare('SELECT id FROM subgrupos_produtos WHERE UPPER(nome) = ? LIMIT 1').get(finalSubgrupoNome) as any;
-      if (sgRow) finalSubgrupoId = Number(sgRow.id);
+      const sgRow = targetGrupoId
+        ? (db.prepare('SELECT id, nome FROM subgrupos_produtos WHERE UPPER(nome) = ? AND grupo_id = ? LIMIT 1').get(finalSubgrupoNome, targetGrupoId) as any)
+        : (db.prepare('SELECT id, nome FROM subgrupos_produtos WHERE UPPER(nome) = ? AND grupo_id IS NULL LIMIT 1').get(finalSubgrupoNome) as any);
+      if (sgRow) {
+        finalSubgrupoId = Number(sgRow.id);
+        finalSubgrupoNome = sgRow.nome;
+      }
     } catch {}
   }
 
