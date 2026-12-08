@@ -20,6 +20,10 @@ import {
   RotateCcw,
   ShieldAlert,
   Info,
+  Activity,
+  ChevronLeft,
+  ChevronRight,
+  Lock,
 } from 'lucide-react';
 import type { GrupoProduto, SubgrupoProduto, Usuario, TipoProduto } from '../types/index.ts';
 import { getAuthHeaders } from '../utils/apiUtils.ts';
@@ -131,9 +135,48 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
   const [unificarModalOpen, setUnificarModalOpen] = useState(false);
   const [unificarInitialOrigemId, setUnificarInitialOrigemId] = useState<number | null>(null);
 
+  // Modal de Diagnóstico Somente Leitura (Acesso Administrativo — Etapa 03 §4)
+  const [diagnosticoModalOpen, setDiagnosticoModalOpen] = useState(false);
+  const [diagnosticoData, setDiagnosticoData] = useState<any | null>(null);
+  const [diagnosticoLoading, setDiagnosticoLoading] = useState(false);
+  const [diagnosticoError, setDiagnosticoError] = useState<string | null>(null);
+  const [diagnosticoPage, setDiagnosticoPage] = useState(1);
+  const [diagnosticoAreaFilter, setDiagnosticoAreaFilter] = useState('todas');
+  const [diagnosticoTipoFilter, setDiagnosticoTipoFilter] = useState('todos');
+
   const isAdmin = Boolean(
     currentUser && (currentUser.perfil === 'admin' || currentUser.perfil === 'ti_dpo')
   );
+
+  // Carrega diagnóstico somente leitura ao abrir ou paginar/filtrar
+  useEffect(() => {
+    const loadDiagnostico = async () => {
+      if (!diagnosticoModalOpen || !isAdmin) return;
+      try {
+        setDiagnosticoLoading(true);
+        setDiagnosticoError(null);
+        const qs = new URLSearchParams({
+          page: String(diagnosticoPage),
+          page_size: '20',
+          area_filtro: diagnosticoAreaFilter,
+          tipo: diagnosticoTipoFilter,
+        });
+        const res = await fetch(`/api/grupos-produtos/diagnostico-divergencias?${qs.toString()}`, {
+          headers: getAuthHeaders(),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || 'Erro ao consultar diagnóstico do catálogo.');
+        }
+        setDiagnosticoData(data);
+      } catch (err: any) {
+        setDiagnosticoError(err.message || 'Falha ao carregar diagnóstico de divergências.');
+      } finally {
+        setDiagnosticoLoading(false);
+      }
+    };
+    loadDiagnostico();
+  }, [diagnosticoModalOpen, isAdmin, diagnosticoPage, diagnosticoAreaFilter, diagnosticoTipoFilter]);
 
   // Carrega impacto detalhado ao abrir modal de Edição de Grupo
   useEffect(() => {
@@ -639,6 +682,23 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDiagnosticoPage(1);
+                    setDiagnosticoAreaFilter('todas');
+                    setDiagnosticoTipoFilter('todos');
+                    setDiagnosticoModalOpen(true);
+                  }}
+                  className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  title="Diagnóstico administrativo somente leitura de divergências entre banco central e áreas"
+                >
+                  <Activity className="w-4 h-4 text-teal-400" />
+                  <span>DIAGNÓSTICO</span>
+                </button>
+              )}
+
               {canEdit && grupos.length >= 2 && (
                 <button
                   type="button"
@@ -1835,6 +1895,212 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
             onUpdated();
           }}
         />
+      )}
+
+      {/* ========================================================================
+          MODAL SOMENTE LEITURA: DIAGNÓSTICO DE DIVERGÊNCIAS DO CATÁLOGO
+      ======================================================================== */}
+      {diagnosticoModalOpen && isAdmin && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs">
+          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-5xl max-h-[88vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between border-b border-slate-800 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Activity className="w-5 h-5 text-teal-400 shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold truncate">
+                    Diagnóstico de Divergências do Catálogo (Somente Leitura)
+                  </h3>
+                  <p className="text-[11px] text-slate-300 truncate">
+                    Auditoria entre banco central e bancos das áreas operacionais — nenhuma alteração automática é executada
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiagnosticoModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                title="Fechar diagnóstico"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+              <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 flex items-center gap-2">
+                <Lock className="w-4 h-4 text-slate-600 shrink-0" />
+                <span>
+                  Modo exclusivamente <strong>somente leitura</strong>. As divergências listadas exigem análise administrativa e não sofrem correção automática.
+                </span>
+              </div>
+
+              {diagnosticoError && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{diagnosticoError}</span>
+                </div>
+              )}
+
+              {diagnosticoData && (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
+                    <div className="p-3 rounded-lg border border-slate-200 bg-white">
+                      <div className="text-[11px] text-slate-500">Total de Divergências</div>
+                      <div className="text-lg font-bold text-slate-900">
+                        {diagnosticoData.total_divergencias ?? 0}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg border border-slate-200 bg-white">
+                      <div className="text-[11px] text-slate-500">Áreas Analisadas</div>
+                      <div className="text-sm font-bold text-teal-800 mt-1">
+                        {(diagnosticoData.areas_analisadas || []).length > 0
+                          ? diagnosticoData.areas_analisadas.join(', ')
+                          : 'Nenhuma'}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg border border-slate-200 bg-white">
+                      <div className="text-[11px] text-slate-500">Áreas Indisponíveis</div>
+                      <div className="text-lg font-bold text-amber-700">
+                        {(diagnosticoData.areas_indisponiveis || []).length}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg border border-slate-200 bg-white">
+                      <div className="text-[11px] text-slate-500">Áreas Sem Permissão</div>
+                      <div className="text-lg font-bold text-slate-700">
+                        {(diagnosticoData.areas_sem_permissao || []).length}
+                      </div>
+                    </div>
+                  </div>
+
+                  {(diagnosticoData.areas_indisponiveis || []).length > 0 && (
+                    <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 space-y-1">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                        <span>Áreas indisponíveis no momento:</span>
+                      </div>
+                      {diagnosticoData.areas_indisponiveis.map((ai: any) => (
+                        <div key={ai.area_sigla} className="pl-5">
+                          <strong>{ai.area_sigla}</strong> ({ai.area_nome}): {ai.motivo}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <select
+                      value={diagnosticoAreaFilter}
+                      onChange={(e) => {
+                        setDiagnosticoAreaFilter(e.target.value);
+                        setDiagnosticoPage(1);
+                      }}
+                      className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800"
+                    >
+                      <option value="todas">Área: Todas permitidas</option>
+                      {(diagnosticoData.areas_analisadas || []).map((sigla: string) => (
+                        <option key={sigla} value={sigla}>
+                          {sigla}
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      value={diagnosticoTipoFilter}
+                      onChange={(e) => {
+                        setDiagnosticoTipoFilter(e.target.value);
+                        setDiagnosticoPage(1);
+                      }}
+                      className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800"
+                    >
+                      <option value="todos">Tipo: Todos</option>
+                      <option value="grupo_ausente_area">Grupo ausente na área</option>
+                      <option value="grupo_exclusivo_area">Grupo exclusivo da área</option>
+                      <option value="subgrupo_ausente_area">Subgrupo ausente na área</option>
+                      <option value="subgrupo_exclusivo_area">Subgrupo exclusivo da área</option>
+                      <option value="divergencia_codigo">Divergência de grupo/código</option>
+                      <option value="divergencia_subgrupo">Divergência de subgrupo</option>
+                      <option value="subgrupo_grupo_inconsistente">Subgrupo com grupo pai inconsistente</option>
+                      <option value="vinculo_produto_invalido">Vínculo de produto inválido</option>
+                    </select>
+                  </div>
+                </>
+              )}
+
+              {diagnosticoLoading ? (
+                <div className="py-10 flex items-center justify-center gap-2 text-slate-500">
+                  <Loader2 className="w-5 h-5 animate-spin text-teal-700" />
+                  <span>Analisando consistência do catálogo...</span>
+                </div>
+              ) : diagnosticoData && (diagnosticoData.divergencias || []).length > 0 ? (
+                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-100 text-slate-700 font-semibold border-b border-slate-200">
+                      <tr>
+                        <th className="py-2 px-3 w-20">Área</th>
+                        <th className="py-2 px-3 w-48">Tipo</th>
+                        <th className="py-2 px-3 w-36">Registro</th>
+                        <th className="py-2 px-3">Descrição</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {diagnosticoData.divergencias.map((d: any, idx: number) => (
+                        <tr key={`${d.area_sigla}-${d.tipo}-${d.entidade_id || idx}-${idx}`} className="hover:bg-slate-50">
+                          <td className="py-2 px-3 font-bold text-slate-800">{d.area_sigla}</td>
+                          <td className="py-2 px-3 font-mono text-[11px] text-slate-700">{d.tipo}</td>
+                          <td className="py-2 px-3 font-mono text-slate-700">
+                            {d.codigo || (d.entidade_id ? `#${d.entidade_id}` : '-')}
+                          </td>
+                          <td className="py-2 px-3 text-slate-700">{d.descricao}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : diagnosticoData ? (
+                <div className="py-8 text-center rounded-xl border border-emerald-200 bg-emerald-50/70 text-emerald-900 font-medium">
+                  Nenhuma divergência encontrada para os filtros selecionados.
+                </div>
+              ) : null}
+            </div>
+
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3 text-xs shrink-0">
+              <div className="text-slate-600 tabular-nums">
+                {diagnosticoData?.paginacao
+                  ? `Página ${diagnosticoData.paginacao.page} de ${diagnosticoData.paginacao.total_pages} · ${diagnosticoData.paginacao.total} ocorrência(s)`
+                  : ''}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={diagnosticoLoading || !diagnosticoData?.paginacao || diagnosticoData.paginacao.page <= 1}
+                  onClick={() => setDiagnosticoPage((p) => Math.max(1, p - 1))}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Anterior</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    diagnosticoLoading ||
+                    !diagnosticoData?.paginacao ||
+                    diagnosticoData.paginacao.page >= diagnosticoData.paginacao.total_pages
+                  }
+                  onClick={() => setDiagnosticoPage((p) => p + 1)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <span>Próxima</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDiagnosticoModalOpen(false)}
+                  className="px-4 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white font-semibold cursor-pointer"
+                >
+                  FECHAR
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </>
   );

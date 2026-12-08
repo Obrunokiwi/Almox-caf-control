@@ -165,6 +165,18 @@ export function getCentralDb(): DatabaseSync {
 function migrateCentralDb(db: DatabaseSync, dbFilePath: string) {
   let appliedMigrations = 0;
 
+  // Detecta ANTES de criar tabelas ou inserir seeds se trata-se de instalação comprovadamente nova
+  const tableCountBefore = Number(
+    (db.prepare("SELECT COUNT(*) as c FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get() as any)?.c || 0
+  );
+  const userVersionBefore = Number((db.prepare('PRAGMA user_version;').get() as any)?.user_version || 0);
+  const almPathCheck = resolveDbPath('almoxarifado.db');
+  const cafPathCheck = resolveDbPath('caf.db');
+  const hasExistingAreaDbFile =
+    (fs.existsSync(almPathCheck) && fs.statSync(almPathCheck).size > 0) ||
+    (fs.existsSync(cafPathCheck) && fs.statSync(cafPathCheck).size > 0);
+  const isBrandNewCentral = tableCountBefore === 0 && userVersionBefore === 0 && !hasExistingAreaDbFile;
+
   // 1. Garante tabelas base via schema_central.sql se presente
   const schemaPath = path.resolve(PROJECT_ROOT, 'schema_central.sql');
   if (fs.existsSync(schemaPath)) {
@@ -664,12 +676,14 @@ function migrateCentralDb(db: DatabaseSync, dbFilePath: string) {
     CREATE INDEX IF NOT EXISTS idx_subgrupos_produtos_ativo ON subgrupos_produtos (ativo);
   `);
 
-  // Unifica grupos e subgrupos de produtos de todas as áreas (Almoxarifado, CAF, etc.) no banco central
+  // Inicializa grupos e subgrupos padrão SOMENTE em instalações comprovadamente novas
   try {
-    consolidateUnifiedGruposCentral(db);
-    appliedMigrations++;
+    consolidateUnifiedGruposCentral(db, { isNewInstallation: isBrandNewCentral });
+    if (isBrandNewCentral) {
+      appliedMigrations++;
+    }
   } catch (err: any) {
-    console.warn('[DB Central] Aviso ao unificar grupos e subgrupos:', err.message);
+    console.warn('[DB Central] Aviso ao inicializar grupos e subgrupos padrão:', err.message);
   }
 
   // Atualiza user_version
@@ -687,13 +701,105 @@ function migrateCentralDb(db: DatabaseSync, dbFilePath: string) {
 }
 
 /**
- * Unifica os grupos e subgrupos de produtos no banco central (sistema.db)
- * garantindo catálogo unificado e compartilhado entre Almoxarifado, CAF e demais áreas operacionais.
+ * Verifica se um banco central corresponde a uma instalação comprovadamente nova.
+ * Banco existente com zero grupos NÃO é considerado novo.
  */
-export function consolidateUnifiedGruposCentral(centralDb: DatabaseSync) {
-  const existingCount = (centralDb.prepare('SELECT COUNT(*) as c FROM grupos_produtos').get() as any)?.c || 0;
-  if (existingCount > 0) {
-    return; // Instalação existente: não recria grupos padrão, exclui registros ou reclassifica produtos em bancos existentes.
+function isProvablyNewCentralInstallation(centralDb: DatabaseSync, explicitFlag?: boolean): boolean {
+  if (explicitFlag === false) {
+    return false;
+  }
+
+  // 1. Se já existem grupos ou subgrupos cadastrados, não é instalação nova
+  const gruposCount = Number((centralDb.prepare('SELECT COUNT(*) as c FROM grupos_produtos').get() as any)?.c || 0);
+  if (gruposCount > 0) return false;
+
+  const subgruposCount = Number((centralDb.prepare('SELECT COUNT(*) as c FROM subgrupos_produtos').get() as any)?.c || 0);
+  if (subgruposCount > 0) return false;
+
+  // 2. Se sqlite_sequence registra uso prévio de grupos ou subgrupos (ex: grupos foram excluídos), não é nova
+  try {
+    const seqUsed = centralDb
+      .prepare("SELECT COUNT(*) as c FROM sqlite_sequence WHERE name IN ('grupos_produtos', 'subgrupos_produtos') AND seq > 0")
+      .get() as any;
+    if (Number(seqUsed?.c || 0) > 0) {
+      return false;
+    }
+  } catch {}
+
+  // 3. Se chamado diretamente fora do bootstrap inicial de migrateCentralDb,
+  // verifica todos os sinais de banco já existente (user_version, usuários, áreas, centros de custo, logs, etc.)
+  if (explicitFlag !== true) {
+    const userVer = Number((centralDb.prepare('PRAGMA user_version;').get() as any)?.user_version || 0);
+    if (userVer > 0) return false;
+
+    const existingTablesToCheck = [
+      'usuarios',
+      'logs_acesso',
+      'fornecedores',
+      'centros_custo',
+      'empresas_unidades',
+      'areas',
+      'unidades_medida',
+    ];
+    for (const tbl of existingTablesToCheck) {
+      try {
+        const hasTbl = centralDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tbl);
+        if (hasTbl) {
+          const cnt = Number((centralDb.prepare(`SELECT COUNT(*) as c FROM ${tbl}`).get() as any)?.c || 0);
+          if (cnt > 0) return false;
+        }
+      } catch {}
+    }
+  }
+
+  // 4. Verifica se já existe algum banco de área operacional no disco com dados ou tabelas
+  const areaFiles = ['almoxarifado.db', 'caf.db'];
+  try {
+    const areas = centralDb.prepare('SELECT arquivo_db FROM areas').all() as any[];
+    for (const a of areas) {
+      if (a.arquivo_db && !areaFiles.includes(a.arquivo_db)) {
+        areaFiles.push(a.arquivo_db);
+      }
+    }
+  } catch {}
+
+  for (const fileName of areaFiles) {
+    const areaFilePath = resolveDbPath(fileName);
+    if (!fs.existsSync(areaFilePath)) continue;
+    try {
+      const stat = fs.statSync(areaFilePath);
+      if (stat.size === 0) continue;
+      const areaConn = new DatabaseSync(areaFilePath);
+      try {
+        const tblCount = Number(
+          (areaConn.prepare("SELECT COUNT(*) as c FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get() as any)?.c || 0
+        );
+        if (tblCount > 0) {
+          return false;
+        }
+      } finally {
+        try { areaConn.close(); } catch {}
+      }
+    } catch {
+      // Se não foi possível garantir que o arquivo existente está vazio, trata como existente por segurança
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Inicializa grupos e subgrupos padrão no banco central (sistema.db)
+ * EXCLUSIVAMENTE em instalações comprovadamente novas.
+ * Nunca recria grupos padrão, exclui registros ou reclassifica produtos em bancos existentes.
+ */
+export function consolidateUnifiedGruposCentral(
+  centralDb: DatabaseSync,
+  options?: { isNewInstallation?: boolean }
+) {
+  if (!isProvablyNewCentralInstallation(centralDb, options?.isNewInstallation)) {
+    return;
   }
 
   const standardGrupos = [
@@ -780,129 +886,29 @@ export function consolidateUnifiedGruposCentral(centralDb: DatabaseSync) {
     },
   ];
 
-  // 1. Garante que os grupos padrão e seus subgrupos existam no banco central
-  for (const sgDef of standardGrupos) {
-    let gRow = centralDb.prepare('SELECT id FROM grupos_produtos WHERE UPPER(nome) = ?').get(sgDef.nome.toUpperCase()) as any;
-    if (!gRow) {
-      const gCodeCheck = centralDb.prepare('SELECT id FROM grupos_produtos WHERE UPPER(codigo) = ?').get(sgDef.codigo.toUpperCase()) as any;
-      const codeToUse = gCodeCheck ? `GRP-${Math.floor(100 + Math.random() * 900)}` : sgDef.codigo;
-      const resG = centralDb.prepare(`
-        INSERT INTO grupos_produtos (codigo, nome, tipo_padrao, ativo)
-        VALUES (?, ?, ?, 1)
-      `).run(codeToUse, sgDef.nome.toUpperCase(), sgDef.tipo);
-      gRow = { id: Number(resG.lastInsertRowid) };
-    }
+  // Insere os grupos e subgrupos padrão apenas no banco central da instalação nova (sem tocar produtos ou áreas)
+  const insGrupo = centralDb.prepare(`
+    INSERT INTO grupos_produtos (codigo, nome, tipo_padrao, ativo)
+    VALUES (?, ?, ?, 1)
+  `);
+  const insSubgrupo = centralDb.prepare(`
+    INSERT INTO subgrupos_produtos (grupo_id, codigo, nome, ativo)
+    VALUES (?, ?, ?, 1)
+  `);
 
-    for (const sub of sgDef.subgrupos) {
-      const subExists = centralDb.prepare('SELECT id FROM subgrupos_produtos WHERE grupo_id = ? AND UPPER(nome) = ?').get(gRow.id, sub.nome.toUpperCase());
-      if (!subExists) {
-        centralDb.prepare(`
-          INSERT INTO subgrupos_produtos (grupo_id, codigo, nome, ativo)
-          VALUES (?, ?, ?, 1)
-        `).run(gRow.id, sub.codigo, sub.nome.toUpperCase());
-      }
-    }
-  }
-
-  // 2. Coleta grupos e subgrupos existentes em cada arquivo de área e importa qualquer um que não esteja no central
-  const areaFiles = ['almoxarifado.db', 'caf.db'];
+  centralDb.exec('BEGIN IMMEDIATE TRANSACTION;');
   try {
-    const areas = centralDb.prepare('SELECT arquivo_db FROM areas').all() as any[];
-    for (const a of areas) {
-      if (a.arquivo_db && !areaFiles.includes(a.arquivo_db)) {
-        areaFiles.push(a.arquivo_db);
+    for (const sgDef of standardGrupos) {
+      const resG = insGrupo.run(sgDef.codigo, sgDef.nome.toUpperCase(), sgDef.tipo);
+      const grupoId = Number(resG.lastInsertRowid);
+      for (const sub of sgDef.subgrupos) {
+        insSubgrupo.run(grupoId, sub.codigo, sub.nome.toUpperCase());
       }
     }
-  } catch {}
-
-  for (const fileName of areaFiles) {
-    const areaFilePath = resolveDbPath(fileName);
-    if (!fs.existsSync(areaFilePath)) continue;
-
-    try {
-      const areaConn = new DatabaseSync(areaFilePath);
-      try {
-        const checkTable = areaConn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='grupos_produtos'").get();
-        if (checkTable) {
-          const areaGrupos = areaConn.prepare('SELECT * FROM grupos_produtos').all() as any[];
-          for (const ag of areaGrupos) {
-            const agNomeNorm = String(ag.nome || '').trim().toUpperCase();
-            if (!agNomeNorm) continue;
-            let cGroup = centralDb.prepare('SELECT id FROM grupos_produtos WHERE UPPER(nome) = ?').get(agNomeNorm) as any;
-            if (!cGroup) {
-              const codeCheck = centralDb.prepare('SELECT id FROM grupos_produtos WHERE UPPER(codigo) = ?').get(String(ag.codigo || '').toUpperCase()) as any;
-              const finalCod = codeCheck || !ag.codigo ? `GRP-${Math.floor(100 + Math.random() * 900)}` : ag.codigo;
-              const resNew = centralDb.prepare(`
-                INSERT INTO grupos_produtos (codigo, nome, tipo_padrao, ativo)
-                VALUES (?, ?, ?, ?)
-              `).run(finalCod, agNomeNorm, ag.tipo_padrao || 'consumivel', ag.ativo ?? 1);
-              cGroup = { id: Number(resNew.lastInsertRowid) };
-            }
-
-            // Coleta subgrupos vinculados
-            try {
-              const checkSubTable = areaConn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='subgrupos_produtos'").get();
-              if (checkSubTable) {
-                const areaSubgrupos = areaConn.prepare('SELECT * FROM subgrupos_produtos WHERE grupo_id = ?').all(ag.id) as any[];
-                for (const asg of areaSubgrupos) {
-                  const asgNomeNorm = String(asg.nome || '').trim().toUpperCase();
-                  if (!asgNomeNorm) continue;
-                  const cSub = centralDb.prepare('SELECT id FROM subgrupos_produtos WHERE grupo_id = ? AND UPPER(nome) = ?').get(cGroup.id, asgNomeNorm) as any;
-                  if (!cSub) {
-                    centralDb.prepare(`
-                      INSERT INTO subgrupos_produtos (grupo_id, codigo, nome, ativo)
-                      VALUES (?, ?, ?, ?)
-                    `).run(cGroup.id, asg.codigo || `SGRP-${Math.floor(100 + Math.random() * 900)}`, asgNomeNorm, asg.ativo ?? 1);
-                  }
-                }
-              }
-            } catch {}
-          }
-        }
-      } finally {
-        try { areaConn.close(); } catch {}
-      }
-    } catch (e: any) {
-      console.warn(`[DB Central] Aviso ao ler grupos de ${fileName}:`, e.message);
-    }
-  }
-
-  // 3. Atualiza os produtos em cada banco de área para apontarem para os novos IDs unificados
-  for (const fileName of areaFiles) {
-    const areaFilePath = resolveDbPath(fileName);
-    if (!fs.existsSync(areaFilePath)) continue;
-
-    try {
-      const areaConn = new DatabaseSync(areaFilePath);
-      try {
-        const checkProdTable = areaConn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='produtos'").get();
-        const checkGrpTable = areaConn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='grupos_produtos'").get();
-        if (checkProdTable && checkGrpTable) {
-          const oldGroups = areaConn.prepare('SELECT id, UPPER(nome) as nome_upper FROM grupos_produtos').all() as any[];
-          for (const og of oldGroups) {
-            const centralMatch = centralDb.prepare('SELECT id FROM grupos_produtos WHERE UPPER(nome) = ?').get(og.nome_upper) as any;
-            if (centralMatch && centralMatch.id !== og.id) {
-              areaConn.prepare('UPDATE produtos SET grupo_id = ? WHERE grupo_id = ?').run(centralMatch.id, og.id);
-            }
-          }
-
-          const checkSgTable = areaConn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='subgrupos_produtos'").get();
-          if (checkSgTable) {
-            const oldSubgroups = areaConn.prepare('SELECT id, UPPER(nome) as nome_upper FROM subgrupos_produtos').all() as any[];
-            for (const osg of oldSubgroups) {
-              const centralSgMatch = centralDb.prepare('SELECT id FROM subgrupos_produtos WHERE UPPER(nome) = ?').get(osg.nome_upper) as any;
-              if (centralSgMatch && centralSgMatch.id !== osg.id) {
-                areaConn.prepare('UPDATE produtos SET subgrupo_id = ? WHERE subgrupo_id = ?').run(centralSgMatch.id, osg.id);
-              }
-            }
-          }
-        }
-      } finally {
-        try { areaConn.close(); } catch {}
-      }
-    } catch (e: any) {
-      console.warn(`[DB Central] Aviso ao remapear produtos em ${fileName}:`, e.message);
-    }
+    centralDb.exec('COMMIT;');
+  } catch (err) {
+    try { centralDb.exec('ROLLBACK;'); } catch {}
+    throw err;
   }
 }
 
@@ -941,6 +947,17 @@ export function getAreaBySiglaOrId(siglaOrId: string | number): {
     row = central.prepare('SELECT * FROM areas WHERE UPPER(sigla) = UPPER(?)').get(siglaOrId.trim());
   }
   return row || null;
+}
+
+/**
+ * Verifica se o arquivo de banco de uma área já existe no disco ou possui conexão ativa
+ * sem disparar criação automática de arquivo vazio.
+ */
+export function isAreaDbFileAvailable(arquivoDb: string): boolean {
+  if (!arquivoDb) return false;
+  if (areaDbConnections.has(arquivoDb)) return true;
+  const dbFilePath = resolveDbPath(arquivoDb);
+  return fs.existsSync(dbFilePath);
 }
 
 /**
@@ -1493,7 +1510,24 @@ function migrateAreaDb(areaDb: DatabaseSync, areaSigla: string, dbFilePath: stri
 /**
  * Sincroniza os espelhos de usuários, centros de custo e empresas/unidades do banco central para um banco de área
  */
-export function syncMirrorsToArea(areaDb: DatabaseSync) {
+function normalizeMirrorKey(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  return String(val).trim().replace(/\s+/g, ' ').toUpperCase();
+}
+
+export interface MirrorSyncConflict {
+  entidade: 'grupo' | 'subgrupo';
+  id: number;
+  codigo?: string | null;
+  nome?: string | null;
+  motivo: string;
+}
+
+/**
+ * Sincroniza os espelhos de usuários, centros de custo e empresas/unidades do banco central para um banco de área
+ */
+export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSyncConflict[] } {
+  const conflicts: MirrorSyncConflict[] = [];
   try {
     const central = getCentralDb();
 
@@ -1531,34 +1565,245 @@ export function syncMirrorsToArea(areaDb: DatabaseSync) {
       );
     }
 
-    // 3. Grupos de produtos (UPSERT in-place sem disparar DELETE / ON DELETE CASCADE ou SET NULL)
+    // 3. Grupos e Subgrupos de produtos (pré-validação estrita de identidade e vínculos; sem ON CONFLICT DO UPDATE)
     const grupos = central.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos').all() as any[];
-    const upsertG = areaDb.prepare(`
-      INSERT INTO grupos_produtos (id, codigo, nome, tipo_padrao, ativo)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        codigo = excluded.codigo,
-        nome = excluded.nome,
-        tipo_padrao = excluded.tipo_padrao,
-        ativo = excluded.ativo
-    `);
+    const subgrupos = central.prepare('SELECT id, grupo_id, codigo, nome, ativo, criado_em FROM subgrupos_produtos').all() as any[];
+
+    const localGrupos = areaDb.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos').all() as any[];
+    const localSubgrupos = areaDb.prepare('SELECT id, grupo_id, codigo, nome, ativo, criado_em FROM subgrupos_produtos').all() as any[];
+
+    const localGrupoById = new Map<number, any>(localGrupos.map((g) => [Number(g.id), g]));
+    const localSgById = new Map<number, any>(localSubgrupos.map((s) => [Number(s.id), s]));
+
+    const centralGrupoById = new Map<number, any>(grupos.map((g) => [Number(g.id), g]));
+    const conflictedGroupIds = new Set<number>();
+    const validGroupIdsAfterSync = new Set<number>(localGrupos.map((g) => Number(g.id)));
+
+    const groupsToInsert: any[] = [];
+    const groupsToUpdateSafe: any[] = [];
+
     for (const g of grupos) {
-      upsertG.run(g.id, g.codigo, g.nome, g.tipo_padrao, g.ativo ?? 1);
+      const gid = Number(g.id);
+      const gNomeKey = normalizeMirrorKey(g.nome);
+      const gCodKey = normalizeMirrorKey(g.codigo);
+      const localExisting = localGrupoById.get(gid);
+
+      if (localExisting) {
+        const localNomeKey = normalizeMirrorKey(localExisting.nome);
+        const localCodKey = normalizeMirrorKey(localExisting.codigo);
+        if (localNomeKey !== gNomeKey || localCodKey !== gCodKey) {
+          conflictedGroupIds.add(gid);
+          conflicts.push({
+            entidade: 'grupo',
+            id: gid,
+            codigo: g.codigo,
+            nome: g.nome,
+            motivo: `Identidade divergente no ID ${gid}: local (${localExisting.codigo || '-'} / ${localExisting.nome}) vs central (${g.codigo || '-'} / ${g.nome}). Registro local preservado sem sobrescrita.`,
+          });
+          continue;
+        }
+
+        const localAtivo = Number(localExisting.ativo ?? 1);
+        const centralAtivo = Number(g.ativo ?? 1);
+        if (localExisting.tipo_padrao !== g.tipo_padrao || localAtivo !== centralAtivo) {
+          groupsToUpdateSafe.push(g);
+        }
+      } else {
+        const dupCodigo = gCodKey
+          ? localGrupos.find((lg) => Number(lg.id) !== gid && normalizeMirrorKey(lg.codigo) === gCodKey)
+          : null;
+        const dupNome = localGrupos.find((lg) => Number(lg.id) !== gid && normalizeMirrorKey(lg.nome) === gNomeKey);
+
+        if (dupCodigo || dupNome) {
+          conflictedGroupIds.add(gid);
+          conflicts.push({
+            entidade: 'grupo',
+            id: gid,
+            codigo: g.codigo,
+            nome: g.nome,
+            motivo: dupCodigo
+              ? `Conflito de código "${g.codigo}" com o grupo local ID ${dupCodigo.id} (${dupCodigo.nome}). Sincronização bloqueada.`
+              : `Conflito de nome "${g.nome}" com o grupo local ID ${dupNome.id} (${dupNome.codigo || '-'}). Sincronização bloqueada.`,
+          });
+          continue;
+        }
+
+        groupsToInsert.push(g);
+        validGroupIdsAfterSync.add(gid);
+      }
     }
 
-    // 4. Subgrupos de produtos (UPSERT in-place preservando vínculos de produtos)
-    const subgrupos = central.prepare('SELECT id, grupo_id, codigo, nome, ativo, criado_em FROM subgrupos_produtos').all() as any[];
-    const upsertSg = areaDb.prepare(`
-      INSERT INTO subgrupos_produtos (id, grupo_id, codigo, nome, ativo, criado_em)
-      VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        grupo_id = excluded.grupo_id,
-        codigo = excluded.codigo,
-        nome = excluded.nome,
-        ativo = excluded.ativo
-    `);
+    const subgroupsToInsert: any[] = [];
+    const subgroupsToUpdateSafe: any[] = [];
+
     for (const sg of subgrupos) {
-      upsertSg.run(sg.id, sg.grupo_id, sg.codigo, sg.nome, sg.ativo ?? 1, sg.criado_em || new Date().toISOString());
+      const sgId = Number(sg.id);
+      const sgParentId = sg.grupo_id !== null && sg.grupo_id !== undefined ? Number(sg.grupo_id) : null;
+      const sgNomeKey = normalizeMirrorKey(sg.nome);
+      const sgCodKey = normalizeMirrorKey(sg.codigo);
+
+      // Valida o vínculo com o grupo pai ANTES de gravar
+      if (sgParentId !== null) {
+        if (conflictedGroupIds.has(sgParentId)) {
+          conflicts.push({
+            entidade: 'subgrupo',
+            id: sgId,
+            codigo: sg.codigo,
+            nome: sg.nome,
+            motivo: `Grupo pai ID ${sgParentId} possui conflito de identidade na área. Subgrupo não sincronizado.`,
+          });
+          continue;
+        }
+        if (!validGroupIdsAfterSync.has(sgParentId)) {
+          conflicts.push({
+            entidade: 'subgrupo',
+            id: sgId,
+            codigo: sg.codigo,
+            nome: sg.nome,
+            motivo: `Grupo pai ID ${sgParentId} inexistente no banco local. Vínculo bloqueado.`,
+          });
+          continue;
+        }
+        const localParent = localGrupoById.get(sgParentId);
+        const centralParent = centralGrupoById.get(sgParentId);
+        if (
+          localParent &&
+          centralParent &&
+          (normalizeMirrorKey(localParent.nome) !== normalizeMirrorKey(centralParent.nome) ||
+            normalizeMirrorKey(localParent.codigo) !== normalizeMirrorKey(centralParent.codigo))
+        ) {
+          conflicts.push({
+            entidade: 'subgrupo',
+            id: sgId,
+            codigo: sg.codigo,
+            nome: sg.nome,
+            motivo: `Grupo pai ID ${sgParentId} diverge entre central e área. Vínculo bloqueado.`,
+          });
+          continue;
+        }
+      }
+
+      // Verifica se há produtos locais apontando para este subgrupo com grupo_id incompatível
+      try {
+        const incompatibleProd = areaDb
+          .prepare(`
+            SELECT id, codigo, grupo_id
+            FROM produtos
+            WHERE subgrupo_id = ?
+              AND COALESCE(grupo_id, -1) != COALESCE(?, -2)
+            LIMIT 1
+          `)
+          .get(sgId, sgParentId) as any;
+        if (incompatibleProd) {
+          conflicts.push({
+            entidade: 'subgrupo',
+            id: sgId,
+            codigo: sg.codigo,
+            nome: sg.nome,
+            motivo: `Produto local ${incompatibleProd.codigo} aponta para subgrupo ${sgId} no grupo ${incompatibleProd.grupo_id}, divergente do grupo pai ${sgParentId}. Registro preservado sem alteração.`,
+          });
+          continue;
+        }
+      } catch {}
+
+      const localExistingSg = localSgById.get(sgId);
+      if (localExistingSg) {
+        const localSgParent =
+          localExistingSg.grupo_id !== null && localExistingSg.grupo_id !== undefined
+            ? Number(localExistingSg.grupo_id)
+            : null;
+        if (
+          localSgParent !== sgParentId ||
+          normalizeMirrorKey(localExistingSg.nome) !== sgNomeKey ||
+          normalizeMirrorKey(localExistingSg.codigo) !== sgCodKey
+        ) {
+          conflicts.push({
+            entidade: 'subgrupo',
+            id: sgId,
+            codigo: sg.codigo,
+            nome: sg.nome,
+            motivo: `Identidade divergente no subgrupo ID ${sgId}: local (grupo=${localSgParent}, ${localExistingSg.codigo || '-'} / ${localExistingSg.nome}) vs central (grupo=${sgParentId}, ${sg.codigo || '-'} / ${sg.nome}). Registro local preservado sem sobrescrita.`,
+          });
+          continue;
+        }
+
+        if (Number(localExistingSg.ativo ?? 1) !== Number(sg.ativo ?? 1)) {
+          subgroupsToUpdateSafe.push(sg);
+        }
+      } else {
+        const dupSgCodigo = sgCodKey
+          ? localSubgrupos.find((ls) => Number(ls.id) !== sgId && normalizeMirrorKey(ls.codigo) === sgCodKey)
+          : null;
+        const dupSgNome = localSubgrupos.find(
+          (ls) =>
+            Number(ls.id) !== sgId &&
+            Number(ls.grupo_id ?? 0) === Number(sgParentId ?? 0) &&
+            normalizeMirrorKey(ls.nome) === sgNomeKey
+        );
+
+        if (dupSgCodigo || dupSgNome) {
+          conflicts.push({
+            entidade: 'subgrupo',
+            id: sgId,
+            codigo: sg.codigo,
+            nome: sg.nome,
+            motivo: dupSgCodigo
+              ? `Conflito de código "${sg.codigo}" com subgrupo local ID ${dupSgCodigo.id} (${dupSgCodigo.nome}). Sincronização bloqueada.`
+              : `Conflito de nome "${sg.nome}" no grupo ID ${sgParentId} com subgrupo local ID ${dupSgNome.id}. Sincronização bloqueada.`,
+          });
+          continue;
+        }
+
+        subgroupsToInsert.push(sg);
+      }
+    }
+
+    if (conflicts.length > 0) {
+      for (const c of conflicts) {
+        console.warn(`[DB Mirror] Conflito de sincronização (${c.entidade} #${c.id}): ${c.motivo}`);
+      }
+    }
+
+    if (
+      groupsToInsert.length > 0 ||
+      groupsToUpdateSafe.length > 0 ||
+      subgroupsToInsert.length > 0 ||
+      subgroupsToUpdateSafe.length > 0
+    ) {
+      areaDb.exec('SAVEPOINT mirror_grupos_sync;');
+      try {
+        const insG = areaDb.prepare(
+          'INSERT INTO grupos_produtos (id, codigo, nome, tipo_padrao, ativo) VALUES (?, ?, ?, ?, ?)'
+        );
+        const updGSafe = areaDb.prepare(
+          'UPDATE grupos_produtos SET tipo_padrao = ?, ativo = ? WHERE id = ?'
+        );
+        const insSg = areaDb.prepare(
+          'INSERT INTO subgrupos_produtos (id, grupo_id, codigo, nome, ativo, criado_em) VALUES (?, ?, ?, ?, ?, ?)'
+        );
+        const updSgSafe = areaDb.prepare(
+          'UPDATE subgrupos_produtos SET ativo = ? WHERE id = ?'
+        );
+
+        for (const g of groupsToInsert) {
+          insG.run(g.id, g.codigo, g.nome, g.tipo_padrao, g.ativo ?? 1);
+        }
+        for (const g of groupsToUpdateSafe) {
+          updGSafe.run(g.tipo_padrao, g.ativo ?? 1, g.id);
+        }
+        for (const sg of subgroupsToInsert) {
+          insSg.run(sg.id, sg.grupo_id, sg.codigo, sg.nome, sg.ativo ?? 1, sg.criado_em || new Date().toISOString());
+        }
+        for (const sg of subgroupsToUpdateSafe) {
+          updSgSafe.run(sg.ativo ?? 1, sg.id);
+        }
+        areaDb.exec('RELEASE SAVEPOINT mirror_grupos_sync;');
+      } catch (saveErr) {
+        try {
+          areaDb.exec('ROLLBACK TO SAVEPOINT mirror_grupos_sync; RELEASE SAVEPOINT mirror_grupos_sync;');
+        } catch {}
+        throw saveErr;
+      }
     }
 
     // 4.1 Unidades de Medida
@@ -1675,21 +1920,33 @@ export function syncMirrorsToArea(areaDb: DatabaseSync) {
     const dbPath = (areaDb as any).__dbPath || 'area.db';
     diagnoseDbWriteError('syncMirrorsToArea', dbPath, err);
   }
+  return { conflicts };
 }
 
 /**
- * Sincroniza espelhos para todos os bancos de áreas ativas
+ * Sincroniza espelhos para todos os bancos de áreas ativas já disponíveis no disco.
+ * Não cria arquivos de banco vazios para áreas indisponíveis.
  */
-export function syncMirrorsToAllAreas() {
+export function syncMirrorsToAllAreas(): { conflicts: Array<MirrorSyncConflict & { area_sigla: string }> } {
   const areas = getAllActiveAreas();
+  const allConflicts: Array<MirrorSyncConflict & { area_sigla: string }> = [];
   for (const a of areas) {
     try {
+      if (!isAreaDbFileAvailable(a.arquivo_db)) {
+        continue;
+      }
       const areaDb = getAreaDb(a.sigla);
-      syncMirrorsToArea(areaDb);
+      const res = syncMirrorsToArea(areaDb);
+      if (res?.conflicts?.length) {
+        for (const c of res.conflicts) {
+          allConflicts.push({ ...c, area_sigla: a.sigla.toUpperCase() });
+        }
+      }
     } catch (e: any) {
       console.error(`[DB Mirror] Falha ao sincronizar espelhos para área ${a.sigla}:`, e.message);
     }
   }
+  return { conflicts: allConflicts };
 }
 
 /**

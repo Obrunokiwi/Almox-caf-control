@@ -4288,7 +4288,7 @@ apiRouter.get('/grupos-produtos', (req, res) => {
       return;
     }
     const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
-    const rows = listGruposProdutos(activeAreaSigla);
+    const rows = listGruposProdutos(activeAreaSigla, user);
     res.json(rows);
   } catch (err: any) {
     handleCatalogRouteError(res, err, 'Erro ao buscar grupos de produtos');
@@ -4299,7 +4299,13 @@ apiRouter.get('/grupos-produtos/diagnostico-divergencias', (req, res) => {
   try {
     const user = authenticateRequest(req);
     const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
-    const report = getCatalogDiagnostics(user, activeAreaSigla);
+    const areaFilter = (req.query.area_filtro || req.query.area) as string | undefined;
+    const report = getCatalogDiagnostics(user, activeAreaSigla, {
+      page: req.query.page ? Number(req.query.page) : 1,
+      pageSize: req.query.page_size ? Number(req.query.page_size) : 25,
+      areaSigla: areaFilter && areaFilter !== 'todas' ? String(areaFilter) : null,
+      tipo: req.query.tipo ? String(req.query.tipo) : null,
+    });
     res.json(report);
   } catch (err: any) {
     handleCatalogRouteError(res, err, 'Erro ao gerar diagnóstico de divergências do catálogo');
@@ -4389,7 +4395,7 @@ apiRouter.get('/grupos-produtos/:id/impacto', (req, res) => {
       res.status(403).json({ error: `Acesso negado à área operacional ${activeAreaSigla}.` });
       return;
     }
-    const impacto = getGrupoImpacto(Number(req.params.id), activeAreaSigla);
+    const impacto = getGrupoImpacto(Number(req.params.id), activeAreaSigla, user);
     res.json(impacto);
   } catch (err: any) {
     handleCatalogRouteError(res, err, 'Erro ao consultar impacto do grupo');
@@ -4496,7 +4502,7 @@ apiRouter.get('/subgrupos-produtos', (req, res) => {
     const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
     const grupoIdParam =
       req.query.grupo_id && String(req.query.grupo_id).trim() !== '' ? Number(req.query.grupo_id) : null;
-    const rows = listSubgruposProdutos(activeAreaSigla, grupoIdParam);
+    const rows = listSubgruposProdutos(activeAreaSigla, grupoIdParam, user);
     res.json(rows);
   } catch (err: any) {
     handleCatalogRouteError(res, err, 'Erro ao buscar subgrupos de produtos');

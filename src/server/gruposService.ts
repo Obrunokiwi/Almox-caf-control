@@ -3,6 +3,7 @@ import {
   getCentralDb,
   getAreaDb,
   getAllActiveAreas,
+  isAreaDbFileAvailable,
   syncMirrorsToAllAreas,
   registrarLogAcesso,
 } from './db.ts';
@@ -116,11 +117,13 @@ function runSerializedCatalogMutation<T>(
 }
 
 /**
- * Executa uma transação coordenada (BEGIN IMMEDIATE ... COMMIT / ROLLBACK)
- * sobre múltiplos bancos SQLite (banco central + bancos de áreas operacionais).
- * Caso ocorra qualquer exceção em qualquer etapa, todos os bancos abertos sofrem ROLLBACK integral.
+ * Executa uma transação atômica SQLite (BEGIN IMMEDIATE ... COMMIT / ROLLBACK).
+ * Limitação arquitetural do SQLite em modo WAL com múltiplos arquivos:
+ * commits independentes entre bancos separados NÃO garantem atomicidade nem rollback integral.
+ * Portanto, operações multibanco (> 1 banco distinto) são bloqueadas ANTES de qualquer gravação,
+ * preservando exclusivamente transações seguras em banco único.
  */
-function executeMultiDbTransaction<T>(dbs: DatabaseSync[], fn: () => T): T {
+export function executeMultiDbTransaction<T>(dbs: DatabaseSync[], fn: () => T): T {
   const uniqueDbs: DatabaseSync[] = [];
   const seen = new Set<DatabaseSync>();
   for (const conn of dbs) {
@@ -130,25 +133,28 @@ function executeMultiDbTransaction<T>(dbs: DatabaseSync[], fn: () => T): T {
     }
   }
 
-  const opened: DatabaseSync[] = [];
+  if (uniqueDbs.length === 0) {
+    throw new CatalogDomainError(400, 'Nenhum banco de dados informado para execução transacional.');
+  }
+
+  if (uniqueDbs.length > 1) {
+    throw new CatalogDomainError(
+      409,
+      'Operação multibanco bloqueada antes de qualquer gravação: na arquitetura SQLite em modo WAL com múltiplos arquivos independentes, não é possível garantir atomicidade nem rollback integral entre bancos distintos. Apenas operações em banco único são permitidas.'
+    );
+  }
+
+  const singleDb = uniqueDbs[0];
+  singleDb.exec('BEGIN IMMEDIATE TRANSACTION;');
   try {
-    for (const conn of uniqueDbs) {
-      conn.exec('BEGIN IMMEDIATE TRANSACTION;');
-      opened.push(conn);
-    }
     const result = fn();
-    // Commit na ordem inversa (áreas primeiro, central por último ou vice-versa; todas já com lock IMMEDIATE)
-    for (let i = opened.length - 1; i >= 0; i--) {
-      opened[i].exec('COMMIT;');
-    }
+    singleDb.exec('COMMIT;');
     return result;
   } catch (err) {
-    for (let i = opened.length - 1; i >= 0; i--) {
-      try {
-        opened[i].exec('ROLLBACK;');
-      } catch {
-        // ignora se a conexão já reverteu automaticamente
-      }
+    try {
+      singleDb.exec('ROLLBACK;');
+    } catch {
+      // ignora se a conexão já reverteu automaticamente
     }
     throw err;
   }
@@ -156,12 +162,42 @@ function executeMultiDbTransaction<T>(dbs: DatabaseSync[], fn: () => T): T {
 
 /**
  * Propaga cirurgicamente um grupo para uma conexão de área dentro de uma transação já aberta,
- * usando UPSERT in-place (sem disparar DELETE / ON DELETE CASCADE).
+ * validando estritamente identidade (id, codigo, nome) e conflitos antes de qualquer gravação.
+ * Nunca utiliza ON CONFLICT(id) DO UPDATE para sobrescrever identidades divergentes.
  */
 function upsertGrupoInAreaTx(
   areaDb: DatabaseSync,
   grupo: { id: number; codigo: string | null; nome: string; tipo_padrao: string; ativo: number }
 ) {
+  const nomeKey = canonicalCompareKey(grupo.nome);
+  const codKey = canonicalCompareKey(grupo.codigo);
+
+  const localById = areaDb
+    .prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos WHERE id = ?')
+    .get(grupo.id) as any;
+
+  if (localById) {
+    if (
+      canonicalCompareKey(localById.nome) !== nomeKey ||
+      canonicalCompareKey(localById.codigo) !== codKey
+    ) {
+      throw new CatalogDomainError(
+        409,
+        `Conflito de identidade no espelho da área para o grupo ID ${grupo.id}: local (${localById.codigo || '-'} / ${localById.nome}) diverge do catálogo central (${grupo.codigo || '-'} / ${grupo.nome}). Registro preservado sem sobrescrita.`
+      );
+    }
+
+    if (
+      localById.tipo_padrao !== grupo.tipo_padrao ||
+      Number(localById.ativo ?? 1) !== Number(grupo.ativo ?? 1)
+    ) {
+      areaDb
+        .prepare('UPDATE grupos_produtos SET tipo_padrao = ?, ativo = ? WHERE id = ?')
+        .run(grupo.tipo_padrao, grupo.ativo ?? 1, grupo.id);
+    }
+    return;
+  }
+
   if (grupo.codigo) {
     const existingCode = areaDb
       .prepare("SELECT id, nome FROM grupos_produtos WHERE UPPER(COALESCE(codigo, '')) = UPPER(?) AND id != ?")
@@ -169,44 +205,145 @@ function upsertGrupoInAreaTx(
     if (existingCode) {
       throw new CatalogDomainError(
         409,
-        `Conflito de código no espelho da área: o código "${grupo.codigo}" já está em uso pelo grupo "${existingCode.nome}". Operação bloqueada.`
+        `Conflito de código no espelho da área: o código "${grupo.codigo}" já está em uso pelo grupo "${existingCode.nome}" (ID ${existingCode.id}). Operação bloqueada.`
       );
     }
   }
+
+  const allLocalGroups = areaDb.prepare('SELECT id, codigo, nome FROM grupos_produtos WHERE id != ?').all(grupo.id) as any[];
+  const existingNome = allLocalGroups.find((g) => canonicalCompareKey(g.nome) === nomeKey);
+  if (existingNome) {
+    throw new CatalogDomainError(
+      409,
+      `Conflito de nome no espelho da área: já existe o grupo "${existingNome.nome}" com outro identificador (ID ${existingNome.id}). Operação bloqueada.`
+    );
+  }
+
   areaDb
     .prepare(`
       INSERT INTO grupos_produtos (id, codigo, nome, tipo_padrao, ativo)
       VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        codigo = excluded.codigo,
-        nome = excluded.nome,
-        tipo_padrao = excluded.tipo_padrao,
-        ativo = excluded.ativo
     `)
     .run(grupo.id, grupo.codigo, grupo.nome, grupo.tipo_padrao, grupo.ativo ?? 1);
 }
 
 /**
  * Propaga cirurgicamente um subgrupo para uma conexão de área dentro de uma transação já aberta,
- * usando UPSERT in-place (sem disparar DELETE).
+ * validando vínculo de grupo pai, identidade e consistência com produtos antes de gravar.
+ * Nunca utiliza ON CONFLICT(id) DO UPDATE para sobrescrever identidades divergentes.
  */
 function upsertSubgrupoInAreaTx(
   areaDb: DatabaseSync,
-  subgrupo: { id: number; grupo_id: number | null; codigo: string | null; nome: string; ativo: number; criado_em?: string | null }
+  subgrupo: { id: number; grupo_id: number | null; codigo: string | null; nome: string; ativo: number; criado_em?: string | null },
+  expectedParentGroup?: { id: number; codigo?: string | null; nome?: string | null } | null
 ) {
+  const sgParentId =
+    subgrupo.grupo_id !== null && subgrupo.grupo_id !== undefined ? Number(subgrupo.grupo_id) : null;
+  const nomeKey = canonicalCompareKey(subgrupo.nome);
+  const codKey = canonicalCompareKey(subgrupo.codigo);
+
+  // 1. Valida o vínculo do grupo pai no banco da área antes de gravar
+  if (sgParentId !== null) {
+    const localParent = areaDb
+      .prepare('SELECT id, codigo, nome, ativo FROM grupos_produtos WHERE id = ?')
+      .get(sgParentId) as any;
+    if (!localParent) {
+      throw new CatalogDomainError(
+        409,
+        `Vínculo inválido no espelho da área: o grupo pai ID ${sgParentId} do subgrupo "${subgrupo.nome}" não existe localmente.`
+      );
+    }
+    if (
+      expectedParentGroup &&
+      (canonicalCompareKey(localParent.nome) !== canonicalCompareKey(expectedParentGroup.nome) ||
+        canonicalCompareKey(localParent.codigo) !== canonicalCompareKey(expectedParentGroup.codigo))
+    ) {
+      throw new CatalogDomainError(
+        409,
+        `Conflito no grupo pai ID ${sgParentId}: o grupo local "${localParent.nome}" (${localParent.codigo || '-'}) diverge do catálogo central "${expectedParentGroup.nome}". Operação bloqueada.`
+      );
+    }
+  }
+
+  // 2. Valida que nenhum produto existente neste banco aponta para este subgrupo com grupo_id incompatível
+  const incompatibleProd = areaDb
+    .prepare(`
+      SELECT id, codigo, grupo_id
+      FROM produtos
+      WHERE subgrupo_id = ?
+        AND COALESCE(grupo_id, -1) != COALESCE(?, -2)
+      LIMIT 1
+    `)
+    .get(subgrupo.id, sgParentId) as any;
+  if (incompatibleProd) {
+    throw new CatalogDomainError(
+      409,
+      `Vínculo incompatível: o produto ${incompatibleProd.codigo} já referencia o subgrupo ID ${subgrupo.id} com grupo_id=${incompatibleProd.grupo_id}. Operação bloqueada.`
+    );
+  }
+
+  // 3. Verifica identidade por ID caso o registro já exista localmente
+  const localById = areaDb
+    .prepare('SELECT id, grupo_id, codigo, nome, ativo FROM subgrupos_produtos WHERE id = ?')
+    .get(subgrupo.id) as any;
+
+  if (localById) {
+    const localParent =
+      localById.grupo_id !== null && localById.grupo_id !== undefined ? Number(localById.grupo_id) : null;
+    if (
+      localParent !== sgParentId ||
+      canonicalCompareKey(localById.nome) !== nomeKey ||
+      canonicalCompareKey(localById.codigo) !== codKey
+    ) {
+      throw new CatalogDomainError(
+        409,
+        `Conflito de identidade no espelho da área para o subgrupo ID ${subgrupo.id}: local (grupo=${localParent}, ${localById.codigo || '-'} / ${localById.nome}) diverge do catálogo central (grupo=${sgParentId}, ${subgrupo.codigo || '-'} / ${subgrupo.nome}). Registro preservado sem sobrescrita.`
+      );
+    }
+
+    if (Number(localById.ativo ?? 1) !== Number(subgrupo.ativo ?? 1)) {
+      areaDb
+        .prepare('UPDATE subgrupos_produtos SET ativo = ? WHERE id = ?')
+        .run(subgrupo.ativo ?? 1, subgrupo.id);
+    }
+    return;
+  }
+
+  // 4. Verifica colisão de código ou nome no mesmo grupo com outro ID
+  const otherSubgroups = areaDb
+    .prepare('SELECT id, grupo_id, codigo, nome FROM subgrupos_produtos WHERE id != ?')
+    .all(subgrupo.id) as any[];
+
+  if (codKey) {
+    const dupCod = otherSubgroups.find((s) => canonicalCompareKey(s.codigo) === codKey);
+    if (dupCod) {
+      throw new CatalogDomainError(
+        409,
+        `Conflito de código no espelho da área: o código de subgrupo "${subgrupo.codigo}" já pertence a "${dupCod.nome}" (ID ${dupCod.id}). Operação bloqueada.`
+      );
+    }
+  }
+
+  const dupNome = otherSubgroups.find(
+    (s) =>
+      Number(s.grupo_id ?? 0) === Number(sgParentId ?? 0) &&
+      canonicalCompareKey(s.nome) === nomeKey
+  );
+  if (dupNome) {
+    throw new CatalogDomainError(
+      409,
+      `Conflito de nome no espelho da área: o subgrupo "${dupNome.nome}" (ID ${dupNome.id}) já existe neste grupo. Operação bloqueada.`
+    );
+  }
+
   areaDb
     .prepare(`
       INSERT INTO subgrupos_produtos (id, grupo_id, codigo, nome, ativo, criado_em)
       VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        grupo_id = excluded.grupo_id,
-        codigo = excluded.codigo,
-        nome = excluded.nome,
-        ativo = excluded.ativo
     `)
     .run(
       subgrupo.id,
-      subgrupo.grupo_id ?? null,
+      sgParentId,
       subgrupo.codigo ?? null,
       subgrupo.nome,
       subgrupo.ativo ?? 1,
@@ -330,12 +467,26 @@ interface AreaGroupStats {
   listas_reposicao: number;
 }
 
-function collectGroupStatsAcrossAreas(): Map<string, Map<number, AreaGroupStats>> {
+function collectGroupStatsAcrossAreas(user?: UserSession | null): {
+  stats: Map<string, Map<number, AreaGroupStats>>;
+  unavailableAreas: string[];
+} {
   const areas = getAllActiveAreas();
-  const result = new Map<string, Map<number, AreaGroupStats>>();
+  const stats = new Map<string, Map<number, AreaGroupStats>>();
+  const unavailableAreas: string[] = [];
 
   for (const area of areas) {
+    const sigla = area.sigla.toUpperCase();
+    if (user && !hasAreaAccess(user, sigla)) {
+      continue;
+    }
     const areaMap = new Map<number, AreaGroupStats>();
+    if (!isAreaDbFileAvailable(area.arquivo_db)) {
+      unavailableAreas.push(sigla);
+      stats.set(sigla, areaMap);
+      continue;
+    }
+
     try {
       const aDb = getAreaDb(area.sigla);
       const prodRows = aDb
@@ -380,12 +531,12 @@ function collectGroupStatsAcrossAreas(): Map<string, Map<number, AreaGroupStats>
         // tabela listas_reposicao pode não ter registros
       }
     } catch {
-      // ignora erro isolado de leitura de área inativa/inacessível
+      unavailableAreas.push(sigla);
     }
-    result.set(area.sigla.toUpperCase(), areaMap);
+    stats.set(sigla, areaMap);
   }
 
-  return result;
+  return { stats, unavailableAreas };
 }
 
 interface AreaSubgroupStats {
@@ -394,12 +545,26 @@ interface AreaSubgroupStats {
   historicos_excluidos: number;
 }
 
-function collectSubgroupStatsAcrossAreas(): Map<string, Map<number, AreaSubgroupStats>> {
+function collectSubgroupStatsAcrossAreas(user?: UserSession | null): {
+  stats: Map<string, Map<number, AreaSubgroupStats>>;
+  unavailableAreas: string[];
+} {
   const areas = getAllActiveAreas();
-  const result = new Map<string, Map<number, AreaSubgroupStats>>();
+  const stats = new Map<string, Map<number, AreaSubgroupStats>>();
+  const unavailableAreas: string[] = [];
 
   for (const area of areas) {
+    const sigla = area.sigla.toUpperCase();
+    if (user && !hasAreaAccess(user, sigla)) {
+      continue;
+    }
     const areaMap = new Map<number, AreaSubgroupStats>();
+    if (!isAreaDbFileAvailable(area.arquivo_db)) {
+      unavailableAreas.push(sigla);
+      stats.set(sigla, areaMap);
+      continue;
+    }
+
     try {
       const aDb = getAreaDb(area.sigla);
       const prodRows = aDb
@@ -424,19 +589,19 @@ function collectSubgroupStatsAcrossAreas(): Map<string, Map<number, AreaSubgroup
         });
       }
     } catch {
-      // ignora erro isolado
+      unavailableAreas.push(sigla);
     }
-    result.set(area.sigla.toUpperCase(), areaMap);
+    stats.set(sigla, areaMap);
   }
 
-  return result;
+  return { stats, unavailableAreas };
 }
 
-export function listGruposProdutos(activeAreaSigla = 'ALM'): GrupoProduto[] {
+export function listGruposProdutos(activeAreaSigla = 'ALM', user?: UserSession | null): GrupoProduto[] {
   const central = getCentralDb();
-  const areas = getAllActiveAreas();
+  const areas = getAllActiveAreas().filter((a) => !user || hasAreaAccess(user, a.sigla));
   const activeNorm = String(activeAreaSigla || 'ALM').toUpperCase().trim();
-  const statsByArea = collectGroupStatsAcrossAreas();
+  const { stats: statsByArea } = collectGroupStatsAcrossAreas(user);
 
   const rows = central
     .prepare(`
@@ -511,11 +676,15 @@ export function listGruposProdutos(activeAreaSigla = 'ALM'): GrupoProduto[] {
   });
 }
 
-export function listSubgruposProdutos(activeAreaSigla = 'ALM', grupoIdFilter?: number | null): SubgrupoProduto[] {
+export function listSubgruposProdutos(
+  activeAreaSigla = 'ALM',
+  grupoIdFilter?: number | null,
+  user?: UserSession | null
+): SubgrupoProduto[] {
   const central = getCentralDb();
-  const areas = getAllActiveAreas();
+  const areas = getAllActiveAreas().filter((a) => !user || hasAreaAccess(user, a.sigla));
   const activeNorm = String(activeAreaSigla || 'ALM').toUpperCase().trim();
-  const statsByArea = collectSubgroupStatsAcrossAreas();
+  const { stats: statsByArea } = collectSubgroupStatsAcrossAreas(user);
 
   let sql = `
     SELECT
@@ -595,9 +764,12 @@ export function listSubgruposProdutos(activeAreaSigla = 'ALM', grupoIdFilter?: n
 
 /**
  * Consulta o impacto multiárea de um grupo (incluindo distribuição de tipos dos produtos vinculados
- * para avisos de alteração de tipo_padrao).
+ * para avisos de alteração de tipo_padrao). Respeita permissões por área e identifica áreas indisponíveis.
  */
-export function getGrupoImpacto(grupoId: number, activeAreaSigla = 'ALM') {
+export function getGrupoImpacto(grupoId: number, activeAreaSigla = 'ALM', user?: UserSession | null) {
+  if (user) {
+    assertCatalogEditorRole(user, activeAreaSigla);
+  }
   const central = getCentralDb();
   const grupo = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(grupoId) as any;
   if (!grupo) {
@@ -621,8 +793,18 @@ export function getGrupoImpacto(grupoId: number, activeAreaSigla = 'ALM') {
   let totalNaoConsumiveis = 0;
   let totalProdutosGlobal = 0;
   const areasAfetadas: string[] = [];
+  const areasIndisponiveis: string[] = [];
+  const areasSemPermissao: string[] = [];
 
   for (const area of areas) {
+    const sigla = area.sigla.toUpperCase();
+    const userAllowed = !user || hasAreaAccess(user, sigla);
+
+    if (!isAreaDbFileAvailable(area.arquivo_db)) {
+      areasIndisponiveis.push(sigla);
+      continue;
+    }
+
     try {
       const aDb = getAreaDb(area.sigla);
       const row = aDb
@@ -652,26 +834,32 @@ export function getGrupoImpacto(grupoId: number, activeAreaSigla = 'ALM') {
       const historicos = Number(row?.historicos_excluidos || 0);
       const total = ativos + inativos;
 
-      totalConsumiveis += consumiveis;
-      totalNaoConsumiveis += naoConsumiveis;
-      totalProdutosGlobal += total;
-
       if (total > 0 || historicos > 0 || lrCount > 0) {
-        areasAfetadas.push(area.sigla.toUpperCase());
+        areasAfetadas.push(sigla);
+        if (!userAllowed) {
+          areasSemPermissao.push(sigla);
+        }
       }
 
-      porArea.push({
-        area_sigla: area.sigla.toUpperCase(),
-        area_nome: area.nome,
-        ativos,
-        inativos,
-        total,
-        consumiveis,
-        nao_consumiveis: naoConsumiveis,
-        historicos_excluidos: historicos,
-        listas_reposicao: lrCount,
-      });
-    } catch {}
+      if (userAllowed) {
+        totalConsumiveis += consumiveis;
+        totalNaoConsumiveis += naoConsumiveis;
+        totalProdutosGlobal += total;
+        porArea.push({
+          area_sigla: sigla,
+          area_nome: area.nome,
+          ativos,
+          inativos,
+          total,
+          consumiveis,
+          nao_consumiveis: naoConsumiveis,
+          historicos_excluidos: historicos,
+          listas_reposicao: lrCount,
+        });
+      }
+    } catch {
+      areasIndisponiveis.push(sigla);
+    }
   }
 
   const subgruposCount = Number(
@@ -691,7 +879,10 @@ export function getGrupoImpacto(grupoId: number, activeAreaSigla = 'ALM') {
     total_produtos_global: totalProdutosGlobal,
     total_consumiveis: totalConsumiveis,
     total_nao_consumiveis: totalNaoConsumiveis,
-    areas_afetadas: areasAfetadas,
+    areas_afetadas: user ? areasAfetadas.filter((s) => hasAreaAccess(user, s)) : areasAfetadas,
+    areas_indisponiveis: areasIndisponiveis,
+    areas_sem_permissao: areasSemPermissao,
+    autorizado: areasSemPermissao.length === 0 && areasIndisponiveis.length === 0,
     por_area: porArea,
   };
 }
@@ -750,6 +941,27 @@ export function createGrupoProduto(params: {
     }
   } else {
     codNorm = generateNextGroupCode(central, allGroups);
+  }
+
+  // Pré-validação em bancos de área disponíveis para impedir inserção central conflitante
+  for (const area of getAllActiveAreas()) {
+    if (!isAreaDbFileAvailable(area.arquivo_db)) continue;
+    const aDb = getAreaDb(area.sigla);
+    const localGroups = aDb.prepare('SELECT id, codigo, nome FROM grupos_produtos').all() as any[];
+    const localDupNome = localGroups.find((g) => canonicalCompareKey(g.nome) === nomeNorm);
+    if (localDupNome) {
+      throw new CatalogDomainError(
+        409,
+        `Conflito na área ${area.sigla}: já existe o grupo local "${localDupNome.nome}" (ID ${localDupNome.id}). Operação bloqueada.`
+      );
+    }
+    const localDupCod = localGroups.find((g) => codNorm && canonicalCompareKey(g.codigo) === codNorm);
+    if (localDupCod) {
+      throw new CatalogDomainError(
+        409,
+        `Conflito na área ${area.sigla}: o código "${localDupCod.codigo}" já está em uso pelo grupo "${localDupCod.nome}" (ID ${localDupCod.id}). Operação bloqueada.`
+      );
+    }
   }
 
   const info = central
@@ -818,8 +1030,14 @@ export function updateGrupoProduto(params: {
       throw new CatalogDomainError(404, 'Grupo de produtos não encontrado.');
     }
 
-    // Verifica permissões multiárea caso o grupo possua produtos vinculados em outras áreas (§11)
+    // Verifica disponibilidade dos bancos e permissões multiárea (§11)
     const impacto = getGrupoImpacto(id, activeAreaSigla);
+    if (impacto.areas_indisponiveis.length > 0) {
+      throw new CatalogDomainError(
+        503,
+        `Edição bloqueada por segurança: não foi possível verificar vínculos na(s) área(s) indisponível(is) [${impacto.areas_indisponiveis.join(', ')}].`
+      );
+    }
     assertUserHasAccessToAffectedAreas(user!, impacto.areas_afetadas, 'edição de grupo compartilhado');
 
     const codInput = params.codigo !== undefined ? normalizeCatalogText(params.codigo) : normalizeCatalogText(existing.codigo);
@@ -948,6 +1166,12 @@ export function deleteGrupoProduto(params: {
     const detalhesAreas: string[] = [];
 
     for (const area of areas) {
+      if (!isAreaDbFileAvailable(area.arquivo_db)) {
+        throw new CatalogDomainError(
+          503,
+          `Exclusão bloqueada por segurança: o banco de dados da área ${area.sigla} (${area.arquivo_db}) está indisponível para verificação integral de dependências.`
+        );
+      }
       const aDb = getAreaDb(area.sigla);
       const pStats = aDb
         .prepare(`
@@ -1114,6 +1338,38 @@ export function createSubgrupoProduto(params: {
     codNorm = generateNextSubgroupCode(allSubgroups);
   }
 
+  // Pré-validação em bancos de área disponíveis para impedir inserção central conflitante
+  for (const area of getAllActiveAreas()) {
+    if (!isAreaDbFileAvailable(area.arquivo_db)) continue;
+    const aDb = getAreaDb(area.sigla);
+    if (grupoId !== null) {
+      const localParent = aDb.prepare('SELECT id FROM grupos_produtos WHERE id = ?').get(grupoId) as any;
+      if (!localParent) {
+        throw new CatalogDomainError(
+          409,
+          `Conflito na área ${area.sigla}: o grupo pai ID ${grupoId} não existe localmente no espelho da área.`
+        );
+      }
+    }
+    const localSubgroups = aDb.prepare('SELECT id, grupo_id, codigo, nome FROM subgrupos_produtos').all() as any[];
+    const localDupNome = localSubgroups.find(
+      (s) => Number(s.grupo_id || 0) === Number(grupoId || 0) && canonicalCompareKey(s.nome) === nomeNorm
+    );
+    if (localDupNome) {
+      throw new CatalogDomainError(
+        409,
+        `Conflito na área ${area.sigla}: já existe o subgrupo "${localDupNome.nome}" (ID ${localDupNome.id}) neste grupo.`
+      );
+    }
+    const localDupCod = localSubgroups.find((s) => codNorm && canonicalCompareKey(s.codigo) === codNorm);
+    if (localDupCod) {
+      throw new CatalogDomainError(
+        409,
+        `Conflito na área ${area.sigla}: o código "${localDupCod.codigo}" já pertence ao subgrupo "${localDupCod.nome}" (ID ${localDupCod.id}).`
+      );
+    }
+  }
+
   const info = central
     .prepare(`
       INSERT INTO subgrupos_produtos (grupo_id, codigo, nome, ativo)
@@ -1207,6 +1463,12 @@ export function updateSubgrupoProduto(params: {
     let totalProdutosAfetados = 0;
 
     for (const area of areas) {
+      if (!isAreaDbFileAvailable(area.arquivo_db)) {
+        throw new CatalogDomainError(
+          503,
+          `Edição bloqueada por segurança: o banco de dados da área ${area.sigla} (${area.arquivo_db}) está indisponível para verificação de vínculos.`
+        );
+      }
       const aDb = getAreaDb(area.sigla);
       const count = Number(
         (aDb.prepare('SELECT COUNT(*) as c FROM produtos WHERE subgrupo_id = ?').get(id) as any)?.c || 0
@@ -1354,6 +1616,12 @@ export function deleteSubgrupoProduto(params: {
     const detalhesAreas: string[] = [];
 
     for (const area of areas) {
+      if (!isAreaDbFileAvailable(area.arquivo_db)) {
+        throw new CatalogDomainError(
+          503,
+          `Exclusão bloqueada por segurança: o banco de dados da área ${area.sigla} (${area.arquivo_db}) está indisponível para verificação integral de dependências.`
+        );
+      }
       const aDb = getAreaDb(area.sigla);
       const pStats = aDb
         .prepare(`
@@ -1806,33 +2074,66 @@ export function transferirProdutosGrupo(params: {
       }
     }
 
-    // Torna expected_versions obrigatório para controle rigoroso de concorrência (§5)
+    // Validação estrita e obrigatória de expected_versions para TODOS os produtos selecionados (§5 / Etapa 03)
+    const SIGNATURE_REGEX = /^(\d+):(null|\d+):(null|\d+)$/;
+
     if (
       !params.expected_versions ||
       (Array.isArray(params.expected_versions) && params.expected_versions.length === 0) ||
-      (typeof params.expected_versions === 'object' && Object.keys(params.expected_versions).length === 0)
+      (!Array.isArray(params.expected_versions) &&
+        typeof params.expected_versions === 'object' &&
+        Object.keys(params.expected_versions).length === 0)
     ) {
       throw new CatalogDomainError(
         400,
-        'O parâmetro expected_versions é obrigatório para transferências em massa, garantindo a validação atômica de concorrência e integridade.'
+        'O parâmetro expected_versions é obrigatório e deve conter assinaturas válidas para todos os produtos selecionados.'
       );
     }
 
     const expectedMap = new Map<number, string>();
     if (Array.isArray(params.expected_versions)) {
       for (const sig of params.expected_versions) {
-        const str = String(sig || '');
-        const pid = Number(str.split(':')[0]);
-        if (Number.isInteger(pid) && pid > 0) {
-          expectedMap.set(pid, str);
+        const str = String(sig || '').trim();
+        const match = SIGNATURE_REGEX.exec(str);
+        if (!match) {
+          throw new CatalogDomainError(
+            400,
+            `Assinatura de concorrência inválida ("${str}"). Formato esperado: "<id>:<grupo_id|null>:<subgrupo_id|null>".`
+          );
         }
+        const pid = Number(match[1]);
+        if (expectedMap.has(pid) && expectedMap.get(pid) !== str) {
+          throw new CatalogDomainError(
+            409,
+            `Assinaturas conflitantes enviadas para o produto ID ${pid}. Operação cancelada.`
+          );
+        }
+        expectedMap.set(pid, str);
       }
-    } else if (params.expected_versions && typeof params.expected_versions === 'object') {
+    } else if (typeof params.expected_versions === 'object') {
       for (const [k, v] of Object.entries(params.expected_versions)) {
         const pid = Number(k);
-        if (Number.isInteger(pid) && pid > 0 && v) {
-          expectedMap.set(pid, String(v));
+        const str = String(v || '').trim();
+        const match = SIGNATURE_REGEX.exec(str);
+        if (!Number.isInteger(pid) || pid <= 0 || !match || Number(match[1]) !== pid) {
+          throw new CatalogDomainError(
+            400,
+            `Assinatura de concorrência inválida para o produto "${k}": "${str}".`
+          );
         }
+        expectedMap.set(pid, str);
+      }
+    } else {
+      throw new CatalogDomainError(400, 'Formato inválido para expected_versions.');
+    }
+
+    // Garante que TODOS os produtos selecionados possuem assinatura antes mesmo de iniciar gravações
+    for (const pid of uniqueProductIds) {
+      if (!expectedMap.has(pid)) {
+        throw new CatalogDomainError(
+          409,
+          `Assinatura de concorrência ausente para o produto ID ${pid}. Todos os produtos selecionados exigem assinatura válida.`
+        );
       }
     }
 
@@ -1851,7 +2152,7 @@ export function transferirProdutosGrupo(params: {
         : null;
 
     executeMultiDbTransaction([areaDb], () => {
-      // Garante que o espelho local do grupo e subgrupo de destino estejam sincronizados
+      // Garante que o espelho local do grupo e subgrupo de destino estejam íntegros (bloqueia divergências)
       upsertGrupoInAreaTx(areaDb, {
         id: Number(grupoDestino.id),
         codigo: grupoDestino.codigo,
@@ -1861,14 +2162,22 @@ export function transferirProdutosGrupo(params: {
       });
 
       if (subgrupoDestino) {
-        upsertSubgrupoInAreaTx(areaDb, {
-          id: Number(subgrupoDestino.id),
-          grupo_id: Number(subgrupoDestino.grupo_id),
-          codigo: subgrupoDestino.codigo,
-          nome: subgrupoDestino.nome,
-          ativo: Number(subgrupoDestino.ativo ?? 1),
-          criado_em: subgrupoDestino.criado_em,
-        });
+        upsertSubgrupoInAreaTx(
+          areaDb,
+          {
+            id: Number(subgrupoDestino.id),
+            grupo_id: Number(subgrupoDestino.grupo_id),
+            codigo: subgrupoDestino.codigo,
+            nome: subgrupoDestino.nome,
+            ativo: Number(subgrupoDestino.ativo ?? 1),
+            criado_em: subgrupoDestino.criado_em,
+          },
+          {
+            id: Number(grupoDestino.id),
+            codigo: grupoDestino.codigo,
+            nome: grupoDestino.nome,
+          }
+        );
       }
 
       // 1. Validação integral pré-atualização em blocos (compatível com milhares de produtos)
@@ -1929,10 +2238,12 @@ export function transferirProdutosGrupo(params: {
 
         const expectedSig = expectedMap.get(prod.id);
         const currentSig = `${prod.id}:${prod.grupo_id ?? 'null'}:${prod.subgrupo_id ?? 'null'}`;
-        if (expectedSig && expectedSig !== currentSig) {
+        if (!expectedSig || expectedSig !== currentSig) {
           throw new CatalogDomainError(
             409,
-            `Conflito de concorrência detectado no produto ${prod.codigo} (${prod.nome}): sua classificação foi alterada por outro usuário antes da confirmação. Operação abortada integralmente.`
+            !expectedSig
+              ? `Assinatura de concorrência ausente para o produto ${prod.codigo} (${prod.nome}). Operação abortada integralmente.`
+              : `Conflito de concorrência detectado no produto ${prod.codigo} (${prod.nome}): sua classificação foi alterada por outro usuário antes da confirmação. Operação abortada integralmente.`
           );
         }
 
@@ -2049,45 +2360,66 @@ export function previewTransferenciaSubgrupo(params: {
   const areas = getAllActiveAreas();
   const porArea: GrupoAreaResumo[] = [];
   const areasAfetadas: string[] = [];
+  const areasIndisponiveis: string[] = [];
   let totalProdutosGlobal = 0;
 
   for (const area of areas) {
-    const aDb = getAreaDb(area.sigla);
-    const st = aDb
-      .prepare(`
-        SELECT
-          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND ativo = 1 THEN 1 ELSE 0 END) as ativos,
-          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND COALESCE(ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
-          SUM(CASE WHEN COALESCE(excluido, 0) = 1 THEN 1 ELSE 0 END) as historicos
-        FROM produtos
-        WHERE subgrupo_id = ?
-      `)
-      .get(subgrupoId) as any;
+    const sigla = area.sigla.toUpperCase();
+    const userAllowed = hasAreaAccess(user, sigla);
 
-    const ativos = Number(st?.ativos || 0);
-    const inativos = Number(st?.inativos || 0);
-    const historicos = Number(st?.historicos || 0);
-    const total = ativos + inativos;
-    totalProdutosGlobal += total;
-
-    if (total > 0 || historicos > 0) {
-      areasAfetadas.push(area.sigla.toUpperCase());
+    if (!isAreaDbFileAvailable(area.arquivo_db)) {
+      areasIndisponiveis.push(sigla);
+      continue;
     }
 
-    porArea.push({
-      area_sigla: area.sigla.toUpperCase(),
-      area_nome: area.nome,
-      ativos,
-      inativos,
-      total,
-      historicos_excluidos: historicos,
-    });
+    try {
+      const aDb = getAreaDb(area.sigla);
+      const st = aDb
+        .prepare(`
+          SELECT
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND ativo = 1 THEN 1 ELSE 0 END) as ativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND COALESCE(ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 1 THEN 1 ELSE 0 END) as historicos
+          FROM produtos
+          WHERE subgrupo_id = ?
+        `)
+        .get(subgrupoId) as any;
+
+      const ativos = Number(st?.ativos || 0);
+      const inativos = Number(st?.inativos || 0);
+      const historicos = Number(st?.historicos || 0);
+      const total = ativos + inativos;
+
+      if (total > 0 || historicos > 0) {
+        areasAfetadas.push(sigla);
+      }
+
+      if (userAllowed) {
+        totalProdutosGlobal += total;
+        porArea.push({
+          area_sigla: sigla,
+          area_nome: area.nome,
+          ativos,
+          inativos,
+          total,
+          historicos_excluidos: historicos,
+        });
+      }
+    } catch {
+      areasIndisponiveis.push(sigla);
+    }
   }
 
   let grupoDestino: any = null;
   let conflitoNome: any = null;
   let conflitoCodigo: any = null;
   const motivosBloqueio: string[] = [];
+
+  if (areasIndisponiveis.length > 0) {
+    motivosBloqueio.push(
+      `Banco(s) de dados indisponível(is) para verificação segura de dependências: [${areasIndisponiveis.join(', ')}].`
+    );
+  }
 
   const unauthorizedAreas =
     user!.perfil === 'admin' || user!.perfil === 'ti_dpo'
@@ -2152,7 +2484,9 @@ export function previewTransferenciaSubgrupo(params: {
         }
       : null,
     total_produtos_vinculados: totalProdutosGlobal,
-    areas_afetadas: areasAfetadas,
+    areas_afetadas: areasAfetadas.filter((s) => hasAreaAccess(user, s)),
+    areas_indisponiveis: areasIndisponiveis,
+    areas_sem_permissao: unauthorizedAreas,
     por_area: porArea,
     conflito_nome: conflitoNome,
     conflito_codigo: conflitoCodigo,
@@ -2193,7 +2527,18 @@ export function transferirSubgrupo(params: {
       grupoDestinoId,
     });
 
-    assertUserHasAccessToAffectedAreas(user!, preview.areas_afetadas, 'transferência de subgrupo');
+    if (preview.areas_indisponiveis.length > 0) {
+      throw new CatalogDomainError(
+        503,
+        `Transferência bloqueada por segurança: banco(s) de dados indisponível(is) [${preview.areas_indisponiveis.join(', ')}].`
+      );
+    }
+
+    assertUserHasAccessToAffectedAreas(
+      user!,
+      [...preview.areas_afetadas, ...preview.areas_sem_permissao],
+      'transferência de subgrupo'
+    );
 
     if (!preview.pode_transferir) {
       const msg = preview.motivos_bloqueio[0] || 'Não é possível transferir este subgrupo para o grupo selecionado.';
@@ -2333,7 +2678,7 @@ export function previewUnificacaoGrupos(params: {
     .all(grupoDestinoId) as any[];
 
   const areas = getAllActiveAreas();
-  const subgroupStats = collectSubgroupStatsAcrossAreas();
+  const { stats: subgroupStats } = collectSubgroupStatsAcrossAreas();
 
   const produtosOrigemPorArea: Array<{
     area_sigla: string;
@@ -2350,47 +2695,61 @@ export function previewUnificacaoGrupos(params: {
   let totalSemSubgrupoOrigem = 0;
   let totalHistoricosOrigem = 0;
   const areasAfetadas: string[] = [];
+  const areasIndisponiveis: string[] = [];
 
   for (const area of areas) {
-    const aDb = getAreaDb(area.sigla);
-    const st = aDb
-      .prepare(`
-        SELECT
-          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND ativo = 1 THEN 1 ELSE 0 END) as ativos,
-          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND COALESCE(ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
-          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND subgrupo_id IS NULL THEN 1 ELSE 0 END) as sem_subgrupo,
-          SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND subgrupo_id IS NOT NULL THEN 1 ELSE 0 END) as com_subgrupo,
-          SUM(CASE WHEN COALESCE(excluido, 0) = 1 THEN 1 ELSE 0 END) as historicos
-        FROM produtos
-        WHERE grupo_id = ?
-      `)
-      .get(grupoOrigemId) as any;
+    const sigla = area.sigla.toUpperCase();
+    const userAllowed = hasAreaAccess(user, sigla);
 
-    const ativos = Number(st?.ativos || 0);
-    const inativos = Number(st?.inativos || 0);
-    const semSg = Number(st?.sem_subgrupo || 0);
-    const comSg = Number(st?.com_subgrupo || 0);
-    const hist = Number(st?.historicos || 0);
-    const total = ativos + inativos;
-
-    totalProdutosOrigem += total;
-    totalSemSubgrupoOrigem += semSg;
-    totalHistoricosOrigem += hist;
-
-    if (total > 0 || hist > 0) {
-      areasAfetadas.push(area.sigla.toUpperCase());
+    if (!isAreaDbFileAvailable(area.arquivo_db)) {
+      areasIndisponiveis.push(sigla);
+      continue;
     }
 
-    produtosOrigemPorArea.push({
-      area_sigla: area.sigla.toUpperCase(),
-      area_nome: area.nome,
-      ativos,
-      inativos,
-      sem_subgrupo: semSg,
-      com_subgrupo: comSg,
-      historicos_excluidos: hist,
-      total_ativos_inativos: total,
-    });
+    try {
+      const aDb = getAreaDb(area.sigla);
+      const st = aDb
+        .prepare(`
+          SELECT
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND ativo = 1 THEN 1 ELSE 0 END) as ativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND COALESCE(ativo, 0) = 0 THEN 1 ELSE 0 END) as inativos,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND subgrupo_id IS NULL THEN 1 ELSE 0 END) as sem_subgrupo,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 0 AND subgrupo_id IS NOT NULL THEN 1 ELSE 0 END) as com_subgrupo,
+            SUM(CASE WHEN COALESCE(excluido, 0) = 1 THEN 1 ELSE 0 END) as historicos
+          FROM produtos
+          WHERE grupo_id = ?
+        `)
+        .get(grupoOrigemId) as any;
+
+      const ativos = Number(st?.ativos || 0);
+      const inativos = Number(st?.inativos || 0);
+      const semSg = Number(st?.sem_subgrupo || 0);
+      const comSg = Number(st?.com_subgrupo || 0);
+      const hist = Number(st?.historicos || 0);
+      const total = ativos + inativos;
+
+      if (total > 0 || hist > 0) {
+        areasAfetadas.push(sigla);
+      }
+
+      if (userAllowed) {
+        totalProdutosOrigem += total;
+        totalSemSubgrupoOrigem += semSg;
+        totalHistoricosOrigem += hist;
+        produtosOrigemPorArea.push({
+          area_sigla: sigla,
+          area_nome: area.nome,
+          ativos,
+          inativos,
+          sem_subgrupo: semSg,
+          com_subgrupo: comSg,
+          historicos_excluidos: hist,
+          total_ativos_inativos: total,
+        });
+      }
+    } catch {
+      areasIndisponiveis.push(sigla);
+    }
   }
 
   const subgruposOrigem = subgruposOrigemRaw.map((sg) => {
@@ -2402,7 +2761,9 @@ export function previewUnificacaoGrupos(params: {
       const st = subgroupStats.get(sigla)?.get(sgId);
       const count = (st?.ativos || 0) + (st?.inativos || 0);
       const hist = st?.historicos_excluidos || 0;
-      totalProdSg += count;
+      if (hasAreaAccess(user, sigla)) {
+        totalProdSg += count;
+      }
       if (count > 0 || hist > 0) areasSg.push(sigla);
     }
 
@@ -2419,7 +2780,7 @@ export function previewUnificacaoGrupos(params: {
       codigo: sg.codigo,
       nome: sg.nome,
       total_produtos: totalProdSg,
-      areas_afetadas: areasSg,
+      areas_afetadas: areasSg.filter((s) => hasAreaAccess(user, s)),
       tem_conflito: Boolean(conflitoNome || conflitoCodigo),
       conflito_nome_com: conflitoNome
         ? { id: Number(conflitoNome.id), codigo: conflitoNome.codigo, nome: conflitoNome.nome }
@@ -2455,7 +2816,8 @@ export function previewUnificacaoGrupos(params: {
       total_historicos_excluidos: totalHistoricosOrigem,
       total_subgrupos: subgruposOrigem.length,
       total_conflitos_subgrupos: subgruposOrigem.filter((s) => s.tem_conflito).length,
-      areas_afetadas: areasAfetadas,
+      areas_afetadas: areasAfetadas.filter((s) => hasAreaAccess(user, s)),
+      areas_indisponiveis: areasIndisponiveis,
       produtos_por_area: produtosOrigemPorArea,
     },
     subgrupos_origem: subgruposOrigem,
@@ -2465,8 +2827,9 @@ export function previewUnificacaoGrupos(params: {
       nome: d.nome,
     })),
     permissoes: {
-      autorizado: unauthorizedAreas.length === 0,
+      autorizado: unauthorizedAreas.length === 0 && areasIndisponiveis.length === 0,
       areas_sem_permissao: unauthorizedAreas,
+      areas_indisponiveis: areasIndisponiveis,
     },
     avisos: {
       divergencia_tipo_padrao: grupoOrigem.tipo_padrao !== grupoDestino.tipo_padrao,
@@ -2509,9 +2872,16 @@ export function unificarGrupos(params: {
         grupoDestinoId,
       });
 
+      if (preview.permissoes.areas_indisponiveis.length > 0) {
+        throw new CatalogDomainError(
+          503,
+          `Unificação bloqueada por segurança: banco(s) de dados indisponível(is) [${preview.permissoes.areas_indisponiveis.join(', ')}].`
+        );
+      }
+
       assertUserHasAccessToAffectedAreas(
         user!,
-        preview.resumo_origem.areas_afetadas,
+        [...preview.resumo_origem.areas_afetadas, ...preview.permissoes.areas_sem_permissao],
         'unificação de grupos do catálogo compartilhado'
       );
 
@@ -2719,14 +3089,56 @@ export function unificarGrupos(params: {
   );
 }
 
+export type CatalogDivergenceTipo =
+  | 'grupo_ausente_area'
+  | 'grupo_exclusivo_area'
+  | 'subgrupo_ausente_area'
+  | 'subgrupo_exclusivo_area'
+  | 'divergencia_codigo'
+  | 'divergencia_subgrupo'
+  | 'vinculo_produto_invalido'
+  | 'subgrupo_grupo_inconsistente';
+
+export interface CatalogDiagnosticsOptions {
+  page?: number;
+  pageSize?: number;
+  areaSigla?: string | null;
+  tipo?: string | null;
+}
+
 /**
- * Consulta somente leitura de diagnóstico de divergências entre o banco central
- * e os bancos de áreas operacionais (§7).
+ * Consulta exclusivamente somente leitura de diagnóstico de divergências entre o banco central
+ * e os bancos de áreas operacionais (Etapa 03 §4).
+ * - Respeita permissões por área.
+ * - Identifica registros exclusivos dos bancos locais.
+ * - Paginação real (sem LIMIT 100).
+ * - Informa separadamente áreas indisponíveis e áreas sem permissão.
  */
-export function getCatalogDiagnostics(user: UserSession | null, activeAreaSigla = 'ALM') {
+export function getCatalogDiagnostics(
+  user: UserSession | null,
+  activeAreaSigla = 'ALM',
+  options?: CatalogDiagnosticsOptions
+) {
   assertCatalogEditorRole(user, activeAreaSigla);
+
+  const requestedAreaFilter = options?.areaSigla ? String(options.areaSigla).toUpperCase().trim() : null;
+  if (requestedAreaFilter && !hasAreaAccess(user, requestedAreaFilter)) {
+    throw new CatalogDomainError(
+      403,
+      `Acesso negado ao diagnóstico da área operacional ${requestedAreaFilter}.`
+    );
+  }
+
   const central = getCentralDb();
-  const areas = getAllActiveAreas();
+  const allAreas = getAllActiveAreas();
+
+  const targetAreas = requestedAreaFilter
+    ? allAreas.filter((a) => a.sigla.toUpperCase() === requestedAreaFilter)
+    : allAreas;
+
+  if (requestedAreaFilter && targetAreas.length === 0) {
+    throw new CatalogDomainError(404, `Área operacional "${requestedAreaFilter}" não encontrada ou inativa.`);
+  }
 
   const centralGrupos = central.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos').all() as any[];
   const centralSubgrupos = central.prepare('SELECT id, grupo_id, codigo, nome, ativo FROM subgrupos_produtos').all() as any[];
@@ -2734,27 +3146,47 @@ export function getCatalogDiagnostics(user: UserSession | null, activeAreaSigla 
   const centralGruposMap = new Map(centralGrupos.map((g) => [Number(g.id), g]));
   const centralSubgruposMap = new Map(centralSubgrupos.map((s) => [Number(s.id), s]));
 
-  const divergencias: Array<{
-    tipo: 'grupo_ausente_area' | 'subgrupo_ausente_area' | 'divergencia_codigo' | 'vinculo_produto_invalido' | 'subgrupo_grupo_inconsistente';
+  const allDivergencias: Array<{
+    tipo: CatalogDivergenceTipo;
     area_sigla: string;
     entidade_id?: number;
-    codigo?: string;
-    nome?: string;
+    codigo?: string | null;
+    nome?: string | null;
     descricao: string;
   }> = [];
 
-  for (const area of areas) {
+  const areasAnalisadas: string[] = [];
+  const areasIndisponiveis: Array<{ area_sigla: string; area_nome: string; motivo: string }> = [];
+  const areasSemPermissao: string[] = [];
+
+  for (const area of targetAreas) {
     const sigla = area.sigla.toUpperCase();
+
+    if (!hasAreaAccess(user, sigla)) {
+      areasSemPermissao.push(sigla);
+      continue;
+    }
+
+    if (!isAreaDbFileAvailable(area.arquivo_db)) {
+      areasIndisponiveis.push({
+        area_sigla: sigla,
+        area_nome: area.nome,
+        motivo: `Arquivo de banco de dados (${area.arquivo_db}) não localizado no diretório configurado.`,
+      });
+      continue;
+    }
+
     try {
       const aDb = getAreaDb(sigla);
 
       const areaGrupos = aDb.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos').all() as any[];
       const areaGruposMap = new Map(areaGrupos.map((g) => [Number(g.id), g]));
 
+      // 1. Grupos do central vs espelho da área
       for (const cg of centralGrupos) {
         const ag = areaGruposMap.get(Number(cg.id));
         if (!ag) {
-          divergencias.push({
+          allDivergencias.push({
             tipo: 'grupo_ausente_area',
             area_sigla: sigla,
             entidade_id: Number(cg.id),
@@ -2762,14 +3194,31 @@ export function getCatalogDiagnostics(user: UserSession | null, activeAreaSigla 
             nome: cg.nome,
             descricao: `O grupo ID ${cg.id} (${cg.nome}) existe no banco central mas está ausente no espelho da área ${sigla}.`,
           });
-        } else if (canonicalCompareKey(ag.codigo) !== canonicalCompareKey(cg.codigo) || canonicalCompareKey(ag.nome) !== canonicalCompareKey(cg.nome)) {
-          divergencias.push({
+        } else if (
+          canonicalCompareKey(ag.codigo) !== canonicalCompareKey(cg.codigo) ||
+          canonicalCompareKey(ag.nome) !== canonicalCompareKey(cg.nome)
+        ) {
+          allDivergencias.push({
             tipo: 'divergencia_codigo',
             area_sigla: sigla,
             entidade_id: Number(cg.id),
             codigo: cg.codigo,
             nome: cg.nome,
-            descricao: `Divergência cadastral no grupo ID ${cg.id}: Central (${cg.codigo} - ${cg.nome}) vs Área ${sigla} (${ag.codigo} - ${ag.nome}).`,
+            descricao: `Divergência cadastral no grupo ID ${cg.id}: Central (${cg.codigo || '-'} - ${cg.nome}) vs Área ${sigla} (${ag.codigo || '-'} - ${ag.nome}).`,
+          });
+        }
+      }
+
+      // 2. Grupos exclusivos do banco local (existem na área mas não existem no central)
+      for (const ag of areaGrupos) {
+        if (!centralGruposMap.has(Number(ag.id))) {
+          allDivergencias.push({
+            tipo: 'grupo_exclusivo_area',
+            area_sigla: sigla,
+            entidade_id: Number(ag.id),
+            codigo: ag.codigo ?? null,
+            nome: ag.nome,
+            descricao: `Registro exclusivo do banco local ${sigla}: grupo ID ${ag.id} (${ag.codigo || '-'} - ${ag.nome}) não existe no banco central.`,
           });
         }
       }
@@ -2777,32 +3226,83 @@ export function getCatalogDiagnostics(user: UserSession | null, activeAreaSigla 
       const areaSubgrupos = aDb.prepare('SELECT id, grupo_id, codigo, nome, ativo FROM subgrupos_produtos').all() as any[];
       const areaSubgruposMap = new Map(areaSubgrupos.map((s) => [Number(s.id), s]));
 
+      // 3. Subgrupos do central vs espelho da área
       for (const csg of centralSubgrupos) {
         const asg = areaSubgruposMap.get(Number(csg.id));
         if (!asg) {
-          divergencias.push({
+          allDivergencias.push({
             tipo: 'subgrupo_ausente_area',
             area_sigla: sigla,
             entidade_id: Number(csg.id),
-            codigo: csg.codigo,
+            codigo: csg.codigo ?? null,
             nome: csg.nome,
             descricao: `O subgrupo ID ${csg.id} (${csg.nome}) existe no banco central mas está ausente no espelho da área ${sigla}.`,
           });
-        } else if (Number(asg.grupo_id) !== Number(csg.grupo_id)) {
-          divergencias.push({
+        } else {
+          if (Number(asg.grupo_id ?? 0) !== Number(csg.grupo_id ?? 0)) {
+            allDivergencias.push({
+              tipo: 'subgrupo_grupo_inconsistente',
+              area_sigla: sigla,
+              entidade_id: Number(csg.id),
+              codigo: csg.codigo ?? null,
+              nome: csg.nome,
+              descricao: `Divergência de grupo pai no subgrupo ID ${csg.id} (${csg.nome}): Central aponta para grupo ${csg.grupo_id} vs Área ${sigla} aponta para grupo ${asg.grupo_id}.`,
+            });
+          }
+          if (
+            canonicalCompareKey(asg.codigo) !== canonicalCompareKey(csg.codigo) ||
+            canonicalCompareKey(asg.nome) !== canonicalCompareKey(csg.nome)
+          ) {
+            allDivergencias.push({
+              tipo: 'divergencia_subgrupo',
+              area_sigla: sigla,
+              entidade_id: Number(csg.id),
+              codigo: csg.codigo ?? null,
+              nome: csg.nome,
+              descricao: `Divergência cadastral no subgrupo ID ${csg.id}: Central (${csg.codigo || '-'} - ${csg.nome}) vs Área ${sigla} (${asg.codigo || '-'} - ${asg.nome}).`,
+            });
+          }
+        }
+      }
+
+      // 4. Subgrupos exclusivos do banco local + vínculos com grupo inexistente na área
+      for (const asg of areaSubgrupos) {
+        if (!centralSubgruposMap.has(Number(asg.id))) {
+          allDivergencias.push({
+            tipo: 'subgrupo_exclusivo_area',
+            area_sigla: sigla,
+            entidade_id: Number(asg.id),
+            codigo: asg.codigo ?? null,
+            nome: asg.nome,
+            descricao: `Registro exclusivo do banco local ${sigla}: subgrupo ID ${asg.id} (${asg.codigo || '-'} - ${asg.nome}, grupo_id=${asg.grupo_id ?? 'null'}) não existe no banco central.`,
+          });
+        }
+        if (asg.grupo_id !== null && asg.grupo_id !== undefined && !areaGruposMap.has(Number(asg.grupo_id))) {
+          allDivergencias.push({
             tipo: 'subgrupo_grupo_inconsistente',
             area_sigla: sigla,
-            entidade_id: Number(csg.id),
-            codigo: csg.codigo,
-            nome: csg.nome,
-            descricao: `Divergência de grupo pai no subgrupo ID ${csg.id} (${csg.nome}): Central aponta para grupo ${csg.grupo_id} vs Área ${sigla} aponta para grupo ${asg.grupo_id}.`,
+            entidade_id: Number(asg.id),
+            codigo: asg.codigo ?? null,
+            nome: asg.nome,
+            descricao: `Subgrupo local ID ${asg.id} (${asg.nome}) na área ${sigla} aponta para o grupo pai ID ${asg.grupo_id} inexistente localmente.`,
           });
         }
       }
 
+      // 5. Vínculos inválidos em produtos (sem LIMIT 100 — cobertura integral para paginação)
       const invalidProducts = aDb
         .prepare(`
-          SELECT p.id, p.codigo, p.nome, p.grupo_id, p.subgrupo_id, sg.grupo_id as sg_grupo_id
+          SELECT
+            p.id,
+            p.codigo,
+            p.nome,
+            p.grupo_id,
+            p.subgrupo_id,
+            p.subgrupo_nome,
+            g.id as area_grupo_exists,
+            sg.id as area_sg_exists,
+            sg.grupo_id as sg_grupo_id,
+            sg.nome as sg_nome_real
           FROM produtos p
           LEFT JOIN grupos_produtos g ON p.grupo_id = g.id
           LEFT JOIN subgrupos_produtos sg ON p.subgrupo_id = sg.id
@@ -2811,8 +3311,9 @@ export function getCatalogDiagnostics(user: UserSession | null, activeAreaSigla 
               p.grupo_id IS NULL
               OR g.id IS NULL
               OR (p.subgrupo_id IS NOT NULL AND (sg.id IS NULL OR COALESCE(sg.grupo_id, -1) != COALESCE(p.grupo_id, -2)))
+              OR (p.subgrupo_id IS NOT NULL AND sg.id IS NOT NULL AND UPPER(TRIM(COALESCE(p.subgrupo_nome, ''))) != UPPER(TRIM(COALESCE(sg.nome, ''))))
             )
-          LIMIT 100
+          ORDER BY p.id ASC
         `)
         .all() as any[];
 
@@ -2820,15 +3321,21 @@ export function getCatalogDiagnostics(user: UserSession | null, activeAreaSigla 
         let motivo = '';
         if (iprod.grupo_id === null) {
           motivo = 'Produto sem grupo definido.';
+        } else if (!iprod.area_grupo_exists) {
+          motivo = `Produto aponta para grupo ID ${iprod.grupo_id} inexistente no banco da área ${sigla}.`;
         } else if (!centralGruposMap.has(Number(iprod.grupo_id))) {
-          motivo = `Produto aponta para grupo ID ${iprod.grupo_id} que não existe no catálogo.`;
-        } else if (iprod.subgrupo_id !== null && (iprod.sg_grupo_id === null || Number(iprod.sg_grupo_id) !== Number(iprod.grupo_id))) {
+          motivo = `Produto aponta para grupo ID ${iprod.grupo_id} ausente no catálogo central.`;
+        } else if (iprod.subgrupo_id !== null && !iprod.area_sg_exists) {
+          motivo = `Produto aponta para subgrupo ID ${iprod.subgrupo_id} inexistente no banco da área ${sigla}.`;
+        } else if (iprod.subgrupo_id !== null && Number(iprod.sg_grupo_id) !== Number(iprod.grupo_id)) {
           motivo = `Produto no grupo ${iprod.grupo_id} aponta para subgrupo ID ${iprod.subgrupo_id} que pertence a outro grupo (${iprod.sg_grupo_id}).`;
+        } else if (iprod.subgrupo_id !== null && iprod.sg_nome_real) {
+          motivo = `Nome desnormalizado divergente no produto: "${iprod.subgrupo_nome || ''}" vs subgrupo oficial "${iprod.sg_nome_real}".`;
         } else {
-          motivo = 'Vínculo de subgrupo inválido.';
+          motivo = 'Vínculo de grupo/subgrupo inválido.';
         }
 
-        divergencias.push({
+        allDivergencias.push({
           tipo: 'vinculo_produto_invalido',
           area_sigla: sigla,
           entidade_id: Number(iprod.id),
@@ -2837,16 +3344,50 @@ export function getCatalogDiagnostics(user: UserSession | null, activeAreaSigla 
           descricao: `Produto ${iprod.codigo} (${iprod.nome}) na área ${sigla}: ${motivo}`,
         });
       }
+
+      areasAnalisadas.push(sigla);
     } catch (err: any) {
-      console.warn(`[Diagnóstico] Erro ao inspecionar área ${sigla}:`, err.message);
+      areasIndisponiveis.push({
+        area_sigla: sigla,
+        area_nome: area.nome,
+        motivo: err?.message || 'Erro ao acessar ou consultar banco de dados da área.',
+      });
     }
   }
 
+  const resumoPorTipo: Record<string, number> = {};
+  for (const d of allDivergencias) {
+    resumoPorTipo[d.tipo] = (resumoPorTipo[d.tipo] || 0) + 1;
+  }
+
+  const tipoFilter = options?.tipo && options.tipo !== 'todos' ? String(options.tipo).trim() : null;
+  const filteredDivergencias = tipoFilter
+    ? allDivergencias.filter((d) => d.tipo === tipoFilter)
+    : allDivergencias;
+
+  const pageSize = Math.min(200, Math.max(1, Number(options?.pageSize) || 50));
+  const totalFiltered = filteredDivergencias.length;
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+  const page = Math.min(totalPages, Math.max(1, Number(options?.page) || 1));
+  const offset = (page - 1) * pageSize;
+  const pagedDivergencias = filteredDivergencias.slice(offset, offset + pageSize);
+
   return {
-    total_divergencias: divergencias.length,
+    somente_leitura: true,
+    total_divergencias: allDivergencias.length,
+    total_filtrado: totalFiltered,
     timestamp: new Date().toISOString(),
-    areas_analisadas: areas.map((a) => a.sigla),
-    divergencias,
+    areas_analisadas: areasAnalisadas,
+    areas_indisponiveis: areasIndisponiveis,
+    areas_sem_permissao: areasSemPermissao,
+    resumo_por_tipo: resumoPorTipo,
+    paginacao: {
+      total: totalFiltered,
+      page,
+      page_size: pageSize,
+      total_pages: totalPages,
+    },
+    divergencias: pagedDivergencias,
   };
 }
 
