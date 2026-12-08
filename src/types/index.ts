@@ -825,4 +825,31 @@ export interface DashboardBIData {
     quantidade_atual: number;
     valor_em_risco: number;
   }>;
+  qualidade_atendimento: {
+    total_avaliacoes: number;
+    total_pendentes: number;
+    media_agilidade: number;
+    media_qualidade: number;
+    media_entrega: number;
+    media_geral: number;
+    total_excelentes: number;
+    total_com_sugestao: number;
+    percentual_excelencia: number;
+    p1: { otimo: number; bom: number; ruim: number };
+    p2: { otimo: number; bom: number; ruim: number };
+    p3: { otimo: number; bom: number; ruim: number };
+    avaliacoes: Array<{
+      id: number;
+      numero_requisicao: string;
+      centro_custo_nome: string;
+      solicitante_nome: string;
+      data_atendimento: string;
+      avaliacao_agilidade: number;
+      avaliacao_qualidade: number;
+      avaliacao_entrega: number;
+      avaliacao_media: number;
+      avaliacao_sugestao?: string | null;
+      avaliacao_data: string;
+    }>;
+  };
 }

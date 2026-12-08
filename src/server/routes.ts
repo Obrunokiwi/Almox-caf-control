@@ -3359,6 +3359,53 @@ apiRouter.get('/dashboard/bi', (req, res) => {
       .sort((a, b) => b.valor_total - a.valor_total || b.entradas_qtd - a.entradas_qtd)
       .slice(0, 8);
 
+    const qualStats = db.prepare(`
+      SELECT 
+        COUNT(*) as total_avaliacoes,
+        ROUND(AVG(r.avaliacao_agilidade), 2) as media_agilidade,
+        ROUND(AVG(r.avaliacao_qualidade), 2) as media_qualidade,
+        ROUND(AVG(r.avaliacao_entrega), 2) as media_entrega,
+        ROUND(AVG(r.avaliacao_media), 2) as media_geral,
+        SUM(CASE WHEN r.avaliacao_agilidade >= 4.5 AND r.avaliacao_qualidade >= 4.5 AND r.avaliacao_entrega >= 4.5 THEN 1 ELSE 0 END) as total_excelentes,
+        SUM(CASE WHEN (r.avaliacao_agilidade < 4.5 OR r.avaliacao_qualidade < 4.5 OR r.avaliacao_entrega < 4.5) AND r.avaliacao_sugestao IS NOT NULL AND TRIM(r.avaliacao_sugestao) != '' THEN 1 ELSE 0 END) as total_com_sugestao,
+        SUM(CASE WHEN r.avaliacao_agilidade >= 4.5 THEN 1 ELSE 0 END) as p1_otimo,
+        SUM(CASE WHEN r.avaliacao_agilidade >= 2.5 AND r.avaliacao_agilidade < 4.5 THEN 1 ELSE 0 END) as p1_bom,
+        SUM(CASE WHEN r.avaliacao_agilidade < 2.5 THEN 1 ELSE 0 END) as p1_ruim,
+        SUM(CASE WHEN r.avaliacao_qualidade >= 4.5 THEN 1 ELSE 0 END) as p2_otimo,
+        SUM(CASE WHEN r.avaliacao_qualidade >= 2.5 AND r.avaliacao_qualidade < 4.5 THEN 1 ELSE 0 END) as p2_bom,
+        SUM(CASE WHEN r.avaliacao_qualidade < 2.5 THEN 1 ELSE 0 END) as p2_ruim,
+        SUM(CASE WHEN r.avaliacao_entrega >= 4.5 THEN 1 ELSE 0 END) as p3_otimo,
+        SUM(CASE WHEN r.avaliacao_entrega >= 2.5 AND r.avaliacao_entrega < 4.5 THEN 1 ELSE 0 END) as p3_bom,
+        SUM(CASE WHEN r.avaliacao_entrega < 2.5 THEN 1 ELSE 0 END) as p3_ruim
+      FROM requisicoes r
+      WHERE r.avaliacao_status = 'avaliado' AND r.avaliacao_media IS NOT NULL
+        AND datetime(COALESCE(r.data_atendimento, r.data_solicitacao)) >= datetime(?)
+        AND datetime(COALESCE(r.data_atendimento, r.data_solicitacao)) <= datetime(?)
+    `).get(startTs, endTs) as any;
+
+    const qualPendentes = db.prepare(`
+      SELECT COUNT(*) as total_pendentes
+      FROM requisicoes r
+      WHERE r.status IN ('atendida', 'aprovada_atendida', 'em_separacao')
+        AND (r.avaliacao_status IS NULL OR r.avaliacao_status != 'avaliado')
+        AND datetime(COALESCE(r.data_atendimento, r.data_solicitacao)) >= datetime(?)
+        AND datetime(COALESCE(r.data_atendimento, r.data_solicitacao)) <= datetime(?)
+    `).get(startTs, endTs) as any;
+
+    const avaliacoesList = db.prepare(`
+      SELECT r.id, r.numero_requisicao, r.centro_custo_nome, r.solicitante_nome,
+             r.data_atendimento, r.avaliacao_agilidade, r.avaliacao_qualidade,
+             r.avaliacao_entrega, r.avaliacao_media, r.avaliacao_sugestao, r.avaliacao_data
+      FROM requisicoes r
+      WHERE r.avaliacao_status = 'avaliado' AND r.avaliacao_media IS NOT NULL
+        AND datetime(COALESCE(r.data_atendimento, r.data_solicitacao)) >= datetime(?)
+        AND datetime(COALESCE(r.data_atendimento, r.data_solicitacao)) <= datetime(?)
+      ORDER BY r.avaliacao_data DESC, r.id DESC
+      LIMIT 50
+    `).all(startTs, endTs) as any[];
+
+    const totalAv = Number(qualStats?.total_avaliacoes || 0);
+
     res.json({
       area_sigla: areaSigla,
       periodo: { data_inicio: dtIniStr, data_fim: dtFimStr },
@@ -3406,6 +3453,33 @@ apiRouter.get('/dashboard/bi', (req, res) => {
       top_fornecedores: topFornecedores,
       produtos_criticos: produtosCriticosRaw.slice(0, 10),
       lotes_risco_validade: lotesRiscoValidade.slice(0, 10),
+      qualidade_atendimento: {
+        total_avaliacoes: totalAv,
+        total_pendentes: Number(qualPendentes?.total_pendentes || 0),
+        media_agilidade: round4(qualStats?.media_agilidade || 0, 2),
+        media_qualidade: round4(qualStats?.media_qualidade || 0, 2),
+        media_entrega: round4(qualStats?.media_entrega || 0, 2),
+        media_geral: round4(qualStats?.media_geral || 0, 2),
+        total_excelentes: Number(qualStats?.total_excelentes || 0),
+        total_com_sugestao: Number(qualStats?.total_com_sugestao || 0),
+        percentual_excelencia: totalAv ? Math.round((Number(qualStats.total_excelentes) / totalAv) * 100) : 0,
+        p1: {
+          otimo: Number(qualStats?.p1_otimo || 0),
+          bom: Number(qualStats?.p1_bom || 0),
+          ruim: Number(qualStats?.p1_ruim || 0),
+        },
+        p2: {
+          otimo: Number(qualStats?.p2_otimo || 0),
+          bom: Number(qualStats?.p2_bom || 0),
+          ruim: Number(qualStats?.p2_ruim || 0),
+        },
+        p3: {
+          otimo: Number(qualStats?.p3_otimo || 0),
+          bom: Number(qualStats?.p3_bom || 0),
+          ruim: Number(qualStats?.p3_ruim || 0),
+        },
+        avaliacoes: avaliacoesList,
+      },
     });
   } catch (err: any) {
     res.status(500).json({ error: 'Erro ao gerar indicadores do Dashboard BI: ' + err.message });
