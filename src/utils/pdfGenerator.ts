@@ -15,7 +15,7 @@ import type {
 } from '../types/index.ts';
 import { formatDateTimeBrasilia, formatDateBrasilia } from './dateUtils.ts';
 
-export type PdfOutputMode = 'download' | 'print';
+export type PdfOutputMode = 'download' | 'print' | 'preview';
 
 export interface PdfGeneratedDocument {
   blobUrl: string;
@@ -41,7 +41,7 @@ export async function loadLogoBase64(): Promise<string | null> {
   }
 }
 
-// Aciona impressão direta de um documento jsPDF via iframe oculto ou download
+// Aciona impressão direta de um documento jsPDF via iframe oculto, download ou pré-visualização
 export function finalizeJsPDF(
   doc: jsPDF,
   filename: string,
@@ -57,7 +57,7 @@ export function finalizeJsPDF(
 
   if (mode === 'download') {
     doc.save(filename);
-  } else {
+  } else if (mode === 'print') {
     triggerDirectIframePrint(blobUrl);
   }
 
@@ -2157,6 +2157,8 @@ export async function generateRelatorioListaReposicaoPDF(params: {
 // ============================================================================
 // DASHBOARD BI - RELATÓRIO EXECUTIVO DE INTELIGÊNCIA DE ESTOQUE (PDF)
 // ============================================================================
+export type BIPdfTabKey = 'executiva' | 'operacao' | 'criticidade' | 'fornecedores' | 'qualidade';
+
 export async function generateDashboardBIPDF(params: {
   data: DashboardBIData;
   areaSigla: string;
@@ -2164,8 +2166,22 @@ export async function generateDashboardBIPDF(params: {
   currentUser?: Usuario | null;
   activeUnidade?: EmpresaUnidade | null;
   mode: PdfOutputMode;
+  selectedTabs?: BIPdfTabKey[];
+  kioskSafe?: boolean;
 }): Promise<PdfGeneratedDocument> {
-  const { data, areaSigla, filtroDescricao, currentUser, activeUnidade, mode } = params;
+  const {
+    data,
+    areaSigla,
+    filtroDescricao,
+    currentUser,
+    activeUnidade,
+    mode,
+    selectedTabs = ['executiva', 'operacao', 'criticidade', 'fornecedores', 'qualidade'],
+    kioskSafe = false,
+  } = params;
+
+  const tabsSet = new Set<BIPdfTabKey>(selectedTabs.length > 0 ? selectedTabs : ['executiva']);
+
   const doc = new jsPDF({
     orientation: 'landscape',
     unit: 'mm',
@@ -2174,20 +2190,51 @@ export async function generateDashboardBIPDF(params: {
 
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
-  const fmtBRL = (val: number) =>
-    Number(val || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
-  const fmtNum = (val: number) =>
-    Number(val || 0).toLocaleString('pt-BR', { maximumFractionDigits: 2 });
+  const fmtBRL = (val: number | null | undefined) =>
+    val === null || val === undefined
+      ? 'Sem dados'
+      : Number(val).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  const fmtNum = (val: number | null | undefined) =>
+    val === null || val === undefined
+      ? 'Sem dados'
+      : Number(val).toLocaleString('pt-BR', { maximumFractionDigits: 2 });
+  const fmtPct = (val: number | null | undefined) =>
+    val === null || val === undefined ? 'Sem dados' : `${fmtNum(val)}%`;
+  const fmtHours = (val: number | null | undefined) =>
+    val === null || val === undefined ? 'Sem dados' : `${fmtNum(val)}h`;
   const fmtDateBR = (iso?: string | null) => {
     if (!iso) return '—';
     const clean = String(iso).slice(0, 10);
     const parts = clean.split('-');
     return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : clean;
   };
+  const fmtVar = (m?: { variacao_pct: number | null; tem_base: boolean }) => {
+    if (!m || !m.tem_base || m.variacao_pct === null) return 'Sem base comparativa';
+    return `${m.variacao_pct >= 0 ? '+' : ''}${fmtNum(m.variacao_pct)}%`;
+  };
 
-  const titulo = 'Dashboard BI — Inteligência Executiva de Estoque e Consumo';
+  const ensureSpace = (needed: number, currentY: number): number => {
+    if (currentY + needed > pageHeight - 20) {
+      doc.addPage();
+      return 18;
+    }
+    return currentY;
+  };
+
+  const drawSectionTitle = (title: string, currentY: number): number => {
+    const y = ensureSpace(18, currentY);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(0, 35, 125);
+    doc.text(title, 12, y);
+    return y + 3;
+  };
+
+  const titulo = 'Dashboard BI — Central de Inteligência Gerencial';
   const protocolo = `BI-${areaSigla}-${Date.now().toString().slice(-6)}`;
-  const sub = `Área: ${areaSigla} • Período: ${fmtDateBR(data.periodo.data_inicio)} a ${fmtDateBR(data.periodo.data_fim)}${filtroDescricao ? ` • ${filtroDescricao}` : ''}`;
+  const sub = `Área: ${areaSigla} • Período: ${fmtDateBR(data.periodo.data_inicio)} a ${fmtDateBR(data.periodo.data_fim)}${
+    filtroDescricao ? ` • ${filtroDescricao}` : ''
+  }`;
 
   let currentY = await drawInstitutionalHeader(doc, {
     titulo,
@@ -2197,254 +2244,409 @@ export async function generateDashboardBIPDF(params: {
     currentUser,
   });
 
-  // Faixa de 4 KPIs Executivos
   const kpis = data.kpis;
-  const cards = [
-    {
-      label: 'VALORIZAÇÃO EM ESTOQUE',
-      value: fmtBRL(kpis.valor_estoque_atual),
-      detail: `${kpis.total_produtos_ativos} SKUs ativos · ${kpis.itens_estoque_baixo} crítico(s) · ${kpis.itens_zerados} zerado(s)`,
-    },
-    {
-      label: 'SAÍDAS NO PERÍODO',
-      value: fmtBRL(kpis.valor_saidas_periodo),
-      detail: `${fmtNum(kpis.qtd_saidas_periodo)} un (Req: ${fmtNum(kpis.qtd_saidas_requisicoes)} · Man: ${fmtNum(kpis.qtd_saidas_manuais)})`,
-    },
-    {
-      label: 'ATENDIMENTO DE REQUISIÇÕES',
-      value: `${fmtNum(kpis.taxa_atendimento_pct)}%`,
-      detail: `${kpis.requisicoes_atendidas}/${kpis.requisicoes_total} atendidas · Tempo médio: ${fmtNum(kpis.tempo_medio_atendimento_horas)}h`,
-    },
-    {
-      label: 'RISCO DE VALIDADE FEFO (60D)',
-      value: fmtBRL(kpis.valor_em_risco_60d),
-      detail: `${kpis.lotes_vencidos} vencido(s) · ${kpis.lotes_critico_30d} em 30d · ${kpis.lotes_alerta_60d} em 60d`,
-    },
-  ];
+  const comp = data.comparacao_periodo_anterior;
 
-  const gap = 4;
-  const cardWidth = (pageWidth - 24 - gap * 3) / 4;
-  cards.forEach((c, idx) => {
-    const x = 12 + idx * (cardWidth + gap);
-    doc.setFillColor(248, 250, 252);
-    doc.setDrawColor(203, 213, 225);
-    doc.roundedRect(x, currentY, cardWidth, 16, 1.5, 1.5, 'FD');
+  // =========================================================================
+  // ABA 1: VISÃO EXECUTIVA
+  // =========================================================================
+  if (tabsSet.has('executiva')) {
+    const cards = [
+      {
+        label: 'POSIÇÃO ATUAL EM ESTOQUE (HOJE)',
+        value: fmtBRL(kpis.valor_estoque_atual),
+        detail: `${kpis.total_produtos_ativos} SKUs · ${kpis.itens_zerados} zerado(s) · ${kpis.itens_abaixo_minimo} abaixo mín.`,
+      },
+      {
+        label: 'ENTRADAS E SAÍDAS NO PERÍODO',
+        value: `${fmtBRL(kpis.valor_entradas_periodo)} / ${fmtBRL(kpis.valor_saidas_periodo)}`,
+        detail: `Entr: ${fmtNum(kpis.qtd_entradas_periodo)} un (${fmtVar(comp.valor_entradas)}) · Saídas: ${fmtNum(kpis.qtd_saidas_periodo)} un`,
+      },
+      {
+        label: 'ATENDIMENTO DE REQUISIÇÕES',
+        value: fmtPct(kpis.taxa_conclusao_pct),
+        detail: `${kpis.requisicoes_atendidas}/${kpis.requisicoes_total - kpis.requisicoes_canceladas} válidas · Lead time: ${fmtHours(kpis.tempo_medio_atendimento_horas)}`,
+      },
+      {
+        label: 'RISCO VALIDADE FEFO (ATÉ 60D)',
+        value: fmtBRL(kpis.valor_em_risco_60d),
+        detail: `${kpis.lotes_vencidos} vencido(s) · ${kpis.lotes_critico_30d} ≤30d · ${kpis.lotes_alerta_60d} 31-60d`,
+      },
+    ];
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.5);
-    doc.setTextColor(100, 116, 139);
-    doc.text(c.label, x + 3, currentY + 4.5);
+    const gap = 4;
+    const cardWidth = (pageWidth - 24 - gap * 3) / 4;
+    cards.forEach((c, idx) => {
+      const x = 12 + idx * (cardWidth + gap);
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(203, 213, 225);
+      doc.roundedRect(x, currentY, cardWidth, 17, 1.5, 1.5, 'FD');
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10);
-    doc.setTextColor(0, 35, 125);
-    doc.text(c.value, x + 3, currentY + 10);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.2);
+      doc.setTextColor(100, 116, 139);
+      doc.text(c.label, x + 3, currentY + 4.5);
 
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(6.5);
-    doc.setTextColor(71, 85, 105);
-    doc.text(c.detail, x + 3, currentY + 14, { maxWidth: cardWidth - 6 });
-  });
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.2);
+      doc.setTextColor(0, 35, 125);
+      doc.text(c.value, x + 3, currentY + 10);
 
-  currentY += 21;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.2);
+      doc.setTextColor(71, 85, 105);
+      doc.text(c.detail, x + 3, currentY + 14.5, { maxWidth: cardWidth - 6 });
+    });
 
-  // 1. Evolução Mensal
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.setTextColor(15, 23, 42);
-  doc.text('1. EVOLUÇÃO MENSAL DE ENTRADAS E SAÍDAS', 12, currentY);
-  currentY += 2.5;
+    currentY += 22;
+    currentY = drawSectionTitle(
+      `1. VISÃO EXECUTIVA — COMPARATIVO COM PERÍODO ANTERIOR (${fmtDateBR(data.periodo.periodo_anterior_inicio)} a ${fmtDateBR(data.periodo.periodo_anterior_fim)})`,
+      currentY
+    );
 
-  autoTable(doc, {
-    startY: currentY,
-    head: [['Mês', 'Entradas (Qtd)', 'Entradas (R$)', 'Saídas Req. (Qtd)', 'Saídas Man. (Qtd)', 'Saídas Total (Qtd)', 'Saídas Total (R$)', 'Saldo Líquido (R$)']],
-    body: data.evolucao_mensal.length > 0
-      ? data.evolucao_mensal.map((m) => [
-          m.mes_label,
-          fmtNum(m.entradas_qtd),
-          fmtBRL(m.entradas_valor),
-          fmtNum(m.saidas_req_qtd),
-          fmtNum(m.saidas_manuais_qtd),
-          fmtNum(m.saidas_qtd),
-          fmtBRL(m.saidas_valor),
-          fmtBRL(m.saldo_liquido_valor),
-        ])
-      : [['—', '0', 'R$ 0,00', '0', '0', '0', 'R$ 0,00', 'R$ 0,00']],
-    margin: { left: 12, right: 12, bottom: 18 },
-    theme: 'grid',
-    styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
-    headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
-    alternateRowStyles: { fillColor: [248, 250, 252] },
-    columnStyles: {
-      1: { halign: 'right' },
-      2: { halign: 'right' },
-      3: { halign: 'right' },
-      4: { halign: 'right' },
-      5: { halign: 'right', fontStyle: 'bold' },
-      6: { halign: 'right', fontStyle: 'bold' },
-      7: { halign: 'right', fontStyle: 'bold' },
-    },
-  });
-
-  currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 7;
-  if (currentY > pageHeight - 45) {
-    doc.addPage();
-    currentY = 18;
-  }
-
-  // 2. Consumo por Centro de Custo
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.setTextColor(15, 23, 42);
-  doc.text('2. RANKING DE CONSUMO POR CENTRO DE CUSTO', 12, currentY);
-  currentY += 2.5;
-
-  autoTable(doc, {
-    startY: currentY,
-    head: [['Código', 'Centro de Custo / Setor', 'Departamento', 'Movimentos', 'Qtd Líquida', 'Valor Consumido (R$)', 'Participação (%)']],
-    body: data.consumo_centros_custo.length > 0
-      ? data.consumo_centros_custo.map((cc) => [
-          cc.codigo || '—',
-          cc.nome,
-          cc.departamento || '—',
-          String(cc.movimentacoes),
-          fmtNum(cc.quantidade),
-          fmtBRL(cc.valor),
-          `${fmtNum(cc.percentual)}%`,
-        ])
-      : [['—', 'Sem consumo registrado no período', '—', '0', '0', 'R$ 0,00', '0%']],
-    margin: { left: 12, right: 12, bottom: 18 },
-    theme: 'grid',
-    styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
-    headStyles: { fillColor: [13, 148, 136], textColor: [255, 255, 255], fontStyle: 'bold' },
-    alternateRowStyles: { fillColor: [248, 250, 252] },
-    columnStyles: {
-      0: { cellWidth: 22, fontStyle: 'bold' },
-      3: { halign: 'right', cellWidth: 22 },
-      4: { halign: 'right', cellWidth: 26 },
-      5: { halign: 'right', cellWidth: 36, fontStyle: 'bold' },
-      6: { halign: 'right', cellWidth: 26 },
-    },
-  });
-
-  currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 7;
-  if (currentY > pageHeight - 45) {
-    doc.addPage();
-    currentY = 18;
-  }
-
-  // 3. Curva ABC de Consumo
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.setTextColor(15, 23, 42);
-  doc.text(`3. CURVA ABC DE CONSUMO (PARETO — CRITÉRIO: ${data.curva_abc.criterio.toUpperCase()})`, 12, currentY);
-  currentY += 2.5;
-
-  autoTable(doc, {
-    startY: currentY,
-    head: [['Classe', 'Código', 'Produto / Insumo', 'Grupo', 'Qtd Saída', 'Valor Saída (R$)', '% Indiv.', '% Acum.', 'Saldo Atual']],
-    body: data.curva_abc.itens.length > 0
-      ? data.curva_abc.itens.map((item) => [
-          item.classe,
-          item.codigo,
-          item.nome,
-          item.grupo_nome,
-          `${fmtNum(item.quantidade)} ${item.unidade_medida}`,
-          fmtBRL(item.valor),
-          `${fmtNum(item.percentual)}%`,
-          `${fmtNum(item.acumulado_pct)}%`,
-          fmtNum(item.saldo_atual),
-        ])
-      : [['—', '—', 'Sem movimentações de saída no período para classificar Curva ABC', '—', '0', 'R$ 0,00', '0%', '0%', '0']],
-    margin: { left: 12, right: 12, bottom: 18 },
-    theme: 'grid',
-    styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
-    headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
-    alternateRowStyles: { fillColor: [248, 250, 252] },
-    columnStyles: {
-      0: { halign: 'center', fontStyle: 'bold', cellWidth: 14 },
-      1: { cellWidth: 22, fontStyle: 'bold' },
-      4: { halign: 'right', cellWidth: 26 },
-      5: { halign: 'right', cellWidth: 30, fontStyle: 'bold' },
-      6: { halign: 'right', cellWidth: 18 },
-      7: { halign: 'right', cellWidth: 18 },
-      8: { halign: 'right', cellWidth: 22 },
-    },
-  });
-
-  currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 7;
-  if (currentY > pageHeight - 45) {
-    doc.addPage();
-    currentY = 18;
-  }
-
-  // 4. Alertas de Ruptura e Lotes em Risco de Validade
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.setTextColor(15, 23, 42);
-  doc.text('4. PRODUTOS CRÍTICOS (ABAIXO DO MÍNIMO) E LOTES COM RISCO DE VALIDADE', 12, currentY);
-  currentY += 2.5;
-
-  autoTable(doc, {
-    startY: currentY,
-    head: [['Código', 'Produto em Estoque Crítico', 'Saldo Atual', 'Estoque Mínimo', 'Déficit', 'Localização']],
-    body: data.produtos_criticos.length > 0
-      ? data.produtos_criticos.map((p) => [
-          p.codigo,
-          p.nome,
-          `${fmtNum(p.quantidade_atual)} ${p.unidade_medida}`,
-          `${fmtNum(p.estoque_minimo)} ${p.unidade_medida}`,
-          `${fmtNum(p.deficit)} ${p.unidade_medida}`,
-          p.localizacao || '—',
-        ])
-      : [['—', 'Nenhum produto abaixo do estoque mínimo no momento', '—', '—', '—', '—']],
-    margin: { left: 12, right: 12, bottom: 18 },
-    theme: 'grid',
-    styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
-    headStyles: { fillColor: [194, 54, 58], textColor: [255, 255, 255], fontStyle: 'bold' },
-    alternateRowStyles: { fillColor: [254, 242, 242] },
-    columnStyles: {
-      0: { cellWidth: 24, fontStyle: 'bold' },
-      2: { halign: 'right', cellWidth: 28 },
-      3: { halign: 'right', cellWidth: 28 },
-      4: { halign: 'right', cellWidth: 28, fontStyle: 'bold', textColor: [185, 28, 28] },
-      5: { cellWidth: 36 },
-    },
-  });
-
-  currentY = ((doc as any).lastAutoTable?.finalY || currentY + 30) + 6;
-  if (data.lotes_risco_validade.length > 0) {
-    if (currentY > pageHeight - 40) {
-      doc.addPage();
-      currentY = 18;
-    }
     autoTable(doc, {
       startY: currentY,
-      head: [['Código', 'Produto', 'Lote', 'Validade', 'Dias Rest.', 'Status', 'Saldo Lote', 'Valor em Risco']],
-      body: data.lotes_risco_validade.map((l) => [
-        l.produto_codigo,
-        l.produto_nome,
-        l.numero_lote,
-        fmtDateBR(l.data_validade),
-        String(l.dias_para_vencer),
-        l.status_validade.replace('_', ' ').toUpperCase(),
-        `${fmtNum(l.quantidade_atual)} ${l.unidade_medida}`,
-        fmtBRL(l.valor_em_risco),
+      head: [['Indicador', 'Período Atual', 'Período Anterior', 'Variação']],
+      body: [
+        ['Entradas (Valor)', fmtBRL(comp.valor_entradas.atual), fmtBRL(comp.valor_entradas.anterior), fmtVar(comp.valor_entradas)],
+        ['Entradas (Unidades)', fmtNum(comp.qtd_entradas.atual), fmtNum(comp.qtd_entradas.anterior), fmtVar(comp.qtd_entradas)],
+        ['Saídas (Valor)', fmtBRL(comp.valor_saidas.atual), fmtBRL(comp.valor_saidas.anterior), fmtVar(comp.valor_saidas)],
+        ['Saídas (Unidades)', fmtNum(comp.qtd_saidas.atual), fmtNum(comp.qtd_saidas.anterior), fmtVar(comp.qtd_saidas)],
+        ['Requisições Abertas no Período', fmtNum(comp.requisicoes_total.atual), fmtNum(comp.requisicoes_total.anterior), fmtVar(comp.requisicoes_total)],
+        ['Taxa de Conclusão', fmtPct(comp.taxa_atendimento_pct.atual), fmtPct(comp.taxa_atendimento_pct.anterior), fmtVar(comp.taxa_atendimento_pct)],
+        ['Recebimentos NF (Valor)', fmtBRL(comp.valor_recebimentos.atual), fmtBRL(comp.valor_recebimentos.anterior), fmtVar(comp.valor_recebimentos)],
+        ['Média Qualidade Atendimento', comp.qualidade_media.atual !== null ? `${fmtNum(comp.qualidade_media.atual)} / 5.0` : 'Sem dados', comp.qualidade_media.anterior !== null ? `${fmtNum(comp.qualidade_media.anterior)} / 5.0` : 'Sem dados', fmtVar(comp.qualidade_media)],
+      ],
+      margin: { left: 12, right: 12, bottom: 18 },
+      theme: 'grid',
+      styles: { fontSize: 7.5, cellPadding: 1.8, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' }, 3: { halign: 'right', fontStyle: 'bold' } },
+    });
+
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 7;
+    currentY = drawSectionTitle('1.1 EVOLUÇÃO MENSAL DE ENTRADAS E SAÍDAS', currentY);
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Mês', 'Entradas (Qtd)', 'Entradas (R$)', 'Saídas Req. (Qtd)', 'Consumo/Man. (Qtd)', 'Saídas Total (Qtd)', 'Saídas Total (R$)', 'Saldo Líquido (R$)']],
+      body:
+        data.evolucao_mensal.length > 0
+          ? data.evolucao_mensal.map((m) => [
+              m.mes_label,
+              fmtNum(m.entradas_qtd),
+              fmtBRL(m.entradas_valor),
+              fmtNum(m.saidas_req_qtd),
+              fmtNum(m.saidas_manuais_qtd),
+              fmtNum(m.saidas_qtd),
+              fmtBRL(m.saidas_valor),
+              fmtBRL(m.saldo_liquido_valor),
+            ])
+          : [['—', '0', 'R$ 0,00', '0', '0', '0', 'R$ 0,00', 'R$ 0,00']],
+      margin: { left: 12, right: 12, bottom: 18 },
+      theme: 'grid',
+      styles: { fontSize: 7.3, cellPadding: 1.8, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: {
+        1: { halign: 'right' },
+        2: { halign: 'right' },
+        3: { halign: 'right' },
+        4: { halign: 'right' },
+        5: { halign: 'right', fontStyle: 'bold' },
+        6: { halign: 'right', fontStyle: 'bold' },
+        7: { halign: 'right', fontStyle: 'bold' },
+      },
+    });
+
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 7;
+    currentY = drawSectionTitle('1.2 CONSUMO POR CENTRO DE CUSTO', currentY);
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Código', 'Centro de Custo / Setor', 'Departamento', 'Movs.', 'Qtd Líquida', 'Valor (R$)', 'Part. (%)']],
+      body:
+        data.consumo_centros_custo.length > 0
+          ? data.consumo_centros_custo.map((cc) => [
+              cc.codigo || '—',
+              cc.nome,
+              cc.departamento || '—',
+              String(cc.movimentacoes),
+              fmtNum(cc.quantidade),
+              fmtBRL(cc.valor),
+              `${fmtNum(cc.percentual)}%`,
+            ])
+          : [['—', 'Sem consumo registrado no período', '—', '0', '0', 'R$ 0,00', '0%']],
+      margin: { left: 12, right: 12, bottom: 18 },
+      theme: 'grid',
+      styles: { fontSize: 7.3, cellPadding: 1.8, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [13, 148, 136], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: { 3: { halign: 'right' }, 4: { halign: 'right' }, 5: { halign: 'right', fontStyle: 'bold' }, 6: { halign: 'right' } },
+    });
+
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 7;
+    currentY = drawSectionTitle(`1.3 CURVA ABC DE CONSUMO (CRITÉRIO: ${data.curva_abc.criterio.toUpperCase()})`, currentY);
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Classe', 'Código', 'Produto', 'Grupo', 'Qtd Saída', 'Valor Saída', '% Indiv.', '% Acum.', 'Saldo Atual']],
+      body:
+        data.curva_abc.itens.length > 0
+          ? data.curva_abc.itens.map((item) => [
+              item.classe,
+              item.codigo,
+              item.nome,
+              item.grupo_nome,
+              `${fmtNum(item.quantidade)} ${item.unidade_medida}`,
+              fmtBRL(item.valor),
+              `${fmtNum(item.percentual)}%`,
+              `${fmtNum(item.acumulado_pct)}%`,
+              fmtNum(item.saldo_atual),
+            ])
+          : [['—', '—', 'Sem movimentações de saída no período', '—', '0', 'R$ 0,00', '0%', '0%', '0']],
+      margin: { left: 12, right: 12, bottom: 18 },
+      theme: 'grid',
+      styles: { fontSize: 7.2, cellPadding: 1.7, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: { 0: { halign: 'center', fontStyle: 'bold' }, 4: { halign: 'right' }, 5: { halign: 'right', fontStyle: 'bold' }, 6: { halign: 'right' }, 7: { halign: 'right' }, 8: { halign: 'right' } },
+    });
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 35) + 8;
+  }
+
+  // =========================================================================
+  // ABA 2: ANÁLISE DE OPERAÇÃO
+  // =========================================================================
+  if (tabsSet.has('operacao')) {
+    const op = data.operacao;
+    currentY = drawSectionTitle('2. ANÁLISE DE OPERAÇÃO E DESEMPENHO DE REQUISIÇÕES', currentY);
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Indicador Operacional', 'Resultado', 'Detalhamento']],
+      body: [
+        ['Total de Requisições no Período', fmtNum(op.total_requisicoes), `${op.requisicoes_abertas} abertas · ${op.requisicoes_concluidas} concluídas · ${op.requisicoes_nao_atendidas} não atendidas · ${op.requisicoes_canceladas} canceladas`],
+        ['Em Separação (Em Aberto)', fmtNum(op.requisicoes_em_separacao), 'Não contabilizada como entregue/concluída até confirmação de entrega'],
+        ['Atendimento Integral vs Parcial', `${op.atendimentos_integrais} integrais / ${op.atendimentos_parciais} parciais`, `Taxa integral: ${fmtPct(op.taxa_atendimento_integral_pct)}`],
+        ['Taxa de Conclusão (exclui canceladas)', fmtPct(op.taxa_conclusao_pct), 'Concluídas ÷ Requisições não canceladas'],
+        ['Tempo Médio de Atendimento (Lead Time)', fmtHours(op.tempo_medio_atendimento_horas), 'Calculado apenas sobre requisições efetivamente entregues'],
+        ['Atendimento em Unidades', `${fmtNum(op.qtd_unidades_atendidas)} / ${fmtNum(op.qtd_unidades_solicitadas)}`, `Taxa em unidades: ${fmtPct(op.taxa_atendimento_unidades_pct)}`],
+      ],
+      margin: { left: 12, right: 12, bottom: 18 },
+      theme: 'grid',
+      styles: { fontSize: 7.4, cellPadding: 1.8, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: { 1: { halign: 'right', fontStyle: 'bold', cellWidth: 48 } },
+    });
+
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 30) + 6;
+    currentY = drawSectionTitle('2.1 DISTRIBUIÇÃO POR STATUS E EVOLUÇÃO MENSAL DE REQUISIÇÕES', currentY);
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Status', 'Categoria', 'Quantidade', 'Participação (%)']],
+      body:
+        op.distribuicao_status.length > 0
+          ? op.distribuicao_status.map((s) => [s.label, s.categoria.toUpperCase(), fmtNum(s.quantidade), `${fmtNum(s.percentual)}%`])
+          : [['Sem requisições no período', '—', '0', '0%']],
+      margin: { left: 12, right: 12, bottom: 18 },
+      theme: 'grid',
+      styles: { fontSize: 7.3, cellPadding: 1.8, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [30, 64, 175], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: { 2: { halign: 'right' }, 3: { halign: 'right' } },
+    });
+
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 25) + 6;
+    currentY = drawSectionTitle('2.2 FÓRMULAS E CRITÉRIOS METODOLÓGICOS', currentY);
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Indicador', 'Numerador', 'Denominador', 'Referência Temporal']],
+      body: op.formulas.map((f) => [f.indicador, f.numerador, f.denominador, f.referencia_temporal]),
+      margin: { left: 12, right: 12, bottom: 18 },
+      theme: 'grid',
+      styles: { fontSize: 7, cellPadding: 1.7, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [51, 65, 85], textColor: [255, 255, 255], fontStyle: 'bold' },
+    });
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 30) + 8;
+  }
+
+  // =========================================================================
+  // ABA 3: VALIDADE E CRITICIDADE
+  // =========================================================================
+  if (tabsSet.has('criticidade')) {
+    const cr = data.criticidade;
+    currentY = drawSectionTitle('3. VALIDADE FEFO E CRITICIDADE DE ESTOQUE', currentY);
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Faixa de Validade', 'Qtd Lotes', 'Produtos Distintos', 'Unidades em Lote', 'Valor Financeiro']],
+      body: cr.distribuicao_faixas_validade.map((f) => [
+        f.label,
+        fmtNum(f.qtd_lotes),
+        fmtNum(f.qtd_produtos_distintos),
+        fmtNum(f.quantidade_unidades),
+        fmtBRL(f.valor_financeiro),
       ]),
       margin: { left: 12, right: 12, bottom: 18 },
       theme: 'grid',
-      styles: { fontSize: 7.5, cellPadding: 2, textColor: [30, 41, 59] },
+      styles: { fontSize: 7.4, cellPadding: 1.8, textColor: [30, 41, 59] },
       headStyles: { fillColor: [217, 119, 6], textColor: [255, 255, 255], fontStyle: 'bold' },
-      columnStyles: {
-        0: { cellWidth: 22, fontStyle: 'bold' },
-        2: { cellWidth: 28 },
-        3: { halign: 'center', cellWidth: 24 },
-        4: { halign: 'right', cellWidth: 20 },
-        5: { halign: 'center', cellWidth: 28, fontStyle: 'bold' },
-        6: { halign: 'right', cellWidth: 26 },
-        7: { halign: 'right', cellWidth: 30, fontStyle: 'bold' },
-      },
+      columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' }, 3: { halign: 'right' }, 4: { halign: 'right', fontStyle: 'bold' } },
     });
+
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 28) + 6;
+    currentY = drawSectionTitle(
+      `3.1 PRODUTOS EM SITUAÇÃO CRÍTICA (ÍNDICE: ${fmtPct(cr.indice_criticidade_pct)} · ${cr.formula_indice_criticidade})`,
+      currentY
+    );
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Código', 'Produto em Estoque Crítico / Zerado', 'Grupo', 'Saldo Atual', 'Mínimo', 'Déficit', 'Localização']],
+      body:
+        data.produtos_criticos.length > 0
+          ? data.produtos_criticos.map((p) => [
+              p.codigo,
+              p.nome,
+              p.grupo_nome || '—',
+              `${fmtNum(p.quantidade_atual)} ${p.unidade_medida}`,
+              `${fmtNum(p.estoque_minimo)} ${p.unidade_medida}`,
+              `${fmtNum(p.deficit)} ${p.unidade_medida}`,
+              p.localizacao || '—',
+            ])
+          : [['—', 'Nenhum produto zerado ou abaixo do estoque mínimo', '—', '—', '—', '—', '—']],
+      margin: { left: 12, right: 12, bottom: 18 },
+      theme: 'grid',
+      styles: { fontSize: 7.2, cellPadding: 1.7, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [194, 54, 58], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: { 3: { halign: 'right' }, 4: { halign: 'right' }, 5: { halign: 'right', fontStyle: 'bold', textColor: [185, 28, 28] } },
+    });
+
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 28) + 6;
+    if (data.lotes_risco_validade.length > 0) {
+      currentY = drawSectionTitle('3.2 LOTES EM RISCO OU VENCIDOS COM SALDO POSITIVO (FEFO)', currentY);
+      autoTable(doc, {
+        startY: currentY,
+        head: [['Código', 'Produto', 'Lote', 'Validade', 'Dias Rest.', 'Status', 'Saldo Lote', 'Valor Risco']],
+        body: data.lotes_risco_validade.map((l) => [
+          l.produto_codigo,
+          l.produto_nome,
+          l.numero_lote,
+          fmtDateBR(l.data_validade),
+          String(l.dias_para_vencer),
+          l.status_validade.replace('_', ' ').toUpperCase(),
+          `${fmtNum(l.quantidade_atual)} ${l.unidade_medida}`,
+          fmtBRL(l.valor_em_risco),
+        ]),
+        margin: { left: 12, right: 12, bottom: 18 },
+        theme: 'grid',
+        styles: { fontSize: 7.2, cellPadding: 1.7, textColor: [30, 41, 59] },
+        headStyles: { fillColor: [217, 119, 6], textColor: [255, 255, 255], fontStyle: 'bold' },
+        columnStyles: { 3: { halign: 'center' }, 4: { halign: 'right' }, 6: { halign: 'right' }, 7: { halign: 'right', fontStyle: 'bold' } },
+      });
+      currentY = ((doc as any).lastAutoTable?.finalY || currentY + 28) + 8;
+    }
+  }
+
+  // =========================================================================
+  // ABA 4: RECEBIMENTOS E FORNECEDORES
+  // =========================================================================
+  if (tabsSet.has('fornecedores')) {
+    const rec = data.recebimentos_fornecedores;
+    currentY = drawSectionTitle('4. RECEBIMENTOS POR NOTA FISCAL E DESEMPENHO DE FORNECEDORES', currentY);
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Métrica de Recebimento', 'Valor / Quantidade', 'Observação Técnica']],
+      body: [
+        ['Notas Fiscais Recebidas no Período', fmtNum(rec.total_recebimentos), `${rec.recebimentos_fechados} fechadas · ${rec.recebimentos_abertos} abertas`],
+        ['Fornecedores Distintos', fmtNum(rec.total_fornecedores_distintos), 'Com recebimentos registrados no período'],
+        ['Itens (Linhas) e Unidades Recebidas', `${fmtNum(rec.qtd_itens_linhas_recebidos)} linhas / ${fmtNum(rec.qtd_unidades_recebidas)} un`, 'Movimentações ativas de entrada por Nota Fiscal'],
+        ['Valor Financeiro Total Recebido', fmtBRL(rec.valor_financeiro_recebido), 'Soma de quantidade × valor unitário de entrada'],
+        ['Qualidade / Conformidade / Prazo de Entrega', 'Indicador indisponível — informação não registrada', 'Schema notas_fiscais não possui campos de inspeção de embalagem/temperatura/prazo'],
+      ],
+      margin: { left: 12, right: 12, bottom: 18 },
+      theme: 'grid',
+      styles: { fontSize: 7.3, cellPadding: 1.8, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: { 1: { halign: 'right', fontStyle: 'bold' } },
+    });
+
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 28) + 6;
+    currentY = drawSectionTitle('4.1 RANKING DE FORNECEDORES POR VALOR FINANCEIRO RECEBIDO', currentY);
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Fornecedor / Entidade', 'Notas Fiscais', 'Itens (Linhas)', 'Qtd Unidades', 'Valor Total (R$)', 'Part. (%)']],
+      body:
+        rec.ranking_por_valor.length > 0
+          ? rec.ranking_por_valor.map((f) => [
+              f.nome,
+              fmtNum(f.notas_count),
+              fmtNum(f.itens_linhas),
+              fmtNum(f.entradas_qtd),
+              fmtBRL(f.valor_total),
+              `${fmtNum(f.participacao_valor_pct)}%`,
+            ])
+          : [['Sem recebimentos registrados no período', '0', '0', '0', 'R$ 0,00', '0%']],
+      margin: { left: 12, right: 12, bottom: 18 },
+      theme: 'grid',
+      styles: { fontSize: 7.3, cellPadding: 1.8, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [13, 148, 136], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right' }, 3: { halign: 'right' }, 4: { halign: 'right', fontStyle: 'bold' }, 5: { halign: 'right' } },
+    });
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 28) + 8;
+  }
+
+  // =========================================================================
+  // ABA 5: QUALIDADE DO ATENDIMENTO
+  // =========================================================================
+  if (tabsSet.has('qualidade')) {
+    const qa = data.qualidade_atendimento;
+    currentY = drawSectionTitle('5. QUALIDADE DO ATENDIMENTO (PESQUISA FACULTATIVA DOS SETORES)', currentY);
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [['Pergunta / Critério Real do Questionário', 'Média', 'Ótimo (5)', 'Bom (3-4)', 'Ruim (1-2)', 'Coluna de Origem']],
+      body: [
+        [qa.p1_horario_previsto.pergunta, qa.media_horario_previsto !== null ? `${fmtNum(qa.media_horario_previsto)} / 5.0` : 'Sem dados', fmtNum(qa.p1_horario_previsto.otimo), fmtNum(qa.p1_horario_previsto.bom), fmtNum(qa.p1_horario_previsto.ruim), qa.p1_horario_previsto.coluna_origem],
+        [qa.p2_conforme_solicitado.pergunta, qa.media_conforme_solicitado !== null ? `${fmtNum(qa.media_conforme_solicitado)} / 5.0` : 'Sem dados', fmtNum(qa.p2_conforme_solicitado.otimo), fmtNum(qa.p2_conforme_solicitado.bom), fmtNum(qa.p2_conforme_solicitado.ruim), qa.p2_conforme_solicitado.coluna_origem],
+        [qa.p3_funcionario_educado.pergunta, qa.media_funcionario_educado !== null ? `${fmtNum(qa.media_funcionario_educado)} / 5.0` : 'Sem dados', fmtNum(qa.p3_funcionario_educado.otimo), fmtNum(qa.p3_funcionario_educado.bom), fmtNum(qa.p3_funcionario_educado.ruim), qa.p3_funcionario_educado.coluna_origem],
+        ['CONSOLIDADO GERAL', qa.media_geral !== null ? `${fmtNum(qa.media_geral)} / 5.0` : 'Sem dados', `Excelentes: ${qa.total_excelentes} (${fmtPct(qa.percentual_excelencia)})`, `Elegíveis: ${qa.total_elegiveis}`, `Respondidas: ${qa.total_avaliacoes} (${fmtPct(qa.taxa_participacao_pct)})`, `Sugestões: ${qa.total_com_sugestao}`],
+      ],
+      margin: { left: 12, right: 12, bottom: 18 },
+      theme: 'grid',
+      styles: { fontSize: 7.2, cellPadding: 1.8, textColor: [30, 41, 59] },
+      headStyles: { fillColor: [0, 35, 125], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: { 1: { halign: 'right', fontStyle: 'bold' }, 2: { halign: 'right' }, 3: { halign: 'right' }, 4: { halign: 'right' } },
+    });
+
+    currentY = ((doc as any).lastAutoTable?.finalY || currentY + 25) + 4;
+    currentY = ensureSpace(12, currentY);
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(7);
+    doc.setTextColor(71, 85, 105);
+    doc.text(`Nota metodológica: ${qa.mapeamento_nota_metodologica} | Escala: ${qa.escala_utilizada}`, 12, currentY, { maxWidth: pageWidth - 24 });
+    currentY += 8;
+
+    if (!kioskSafe && qa.avaliacoes.length > 0) {
+      currentY = drawSectionTitle('5.1 REGISTROS DE AVALIAÇÕES RESPONDIDAS NO PERÍODO', currentY);
+      autoTable(doc, {
+        startY: currentY,
+        head: [['Requisição', 'Setor', 'Solicitante', 'Entrega', 'Horário', 'Conforme', 'Educação', 'Média', 'Sugestão / Observação']],
+        body: qa.avaliacoes.map((av) => [
+          av.numero_requisicao,
+          av.centro_custo_nome,
+          av.solicitante_nome || '—',
+          fmtDateBR(av.data_atendimento),
+          av.conceito_horario_previsto,
+          av.conceito_conforme_solicitado,
+          av.conceito_funcionario_educado,
+          fmtNum(av.avaliacao_media),
+          av.avaliacao_sugestao || '—',
+        ]),
+        margin: { left: 12, right: 12, bottom: 18 },
+        theme: 'grid',
+        styles: { fontSize: 6.9, cellPadding: 1.5, textColor: [30, 41, 59] },
+        headStyles: { fillColor: [13, 148, 136], textColor: [255, 255, 255], fontStyle: 'bold' },
+        columnStyles: { 3: { halign: 'center' }, 7: { halign: 'right', fontStyle: 'bold' } },
+      });
+    }
   }
 
   drawInstitutionalFooters(doc, protocolo);

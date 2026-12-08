@@ -704,18 +704,58 @@ export interface NotaFiscal {
   historico?: HistoricoNotaFiscal[];
 }
 
+export interface BIComparacaoMetrica {
+  atual: number | null;
+  anterior: number | null;
+  variacao_pct: number | null;
+  tem_base: boolean;
+}
+
+export interface BIIndicadorFormula {
+  indicador: string;
+  numerador: string;
+  denominador: string;
+  status_considerados: string;
+  referencia_temporal: string;
+  observacao?: string;
+}
+
+export interface BICampoIndisponivel {
+  disponivel: false;
+  mensagem: string;
+  motivo_tecnico: string;
+}
+
 export interface DashboardBIData {
   area_sigla: string;
   periodo: {
     data_inicio: string;
     data_fim: string;
+    periodo_anterior_inicio: string;
+    periodo_anterior_fim: string;
+    dias_periodo: number;
+  };
+  filtros_aplicados: {
+    grupo_id: number | null;
+    subgrupo_id: number | null;
+    centro_custo_id: number | null;
+    fornecedor_id: number | null;
+    status_requisicao: string | null;
+    prioridade: string | null;
+    faixa_vencimento: string | null;
+    classificacao_avaliacao: string | null;
   };
   kpis: {
+    // Posição instantânea atual (não representa saldo histórico da data final do filtro)
     valor_estoque_atual: number;
     total_produtos_ativos: number;
     total_unidades_estoque: number;
     itens_estoque_baixo: number;
+    itens_abaixo_minimo: number;
     itens_zerados: number;
+    produtos_situacao_critica: number;
+    indice_criticidade_pct: number | null;
+    // Movimentações no período selecionado
     valor_entradas_periodo: number;
     qtd_entradas_periodo: number;
     valor_saidas_periodo: number;
@@ -723,17 +763,203 @@ export interface DashboardBIData {
     qtd_saidas_requisicoes: number;
     qtd_saidas_manuais: number;
     devolucoes_estornos_qtd: number;
+    // Requisições no período selecionado (em_separacao NÃO é contabilizada como entregue!)
     requisicoes_total: number;
     requisicoes_atendidas: number;
+    requisicoes_abertas: number;
+    requisicoes_aguardando: number;
+    requisicoes_em_separacao: number;
     requisicoes_pendentes: number;
     requisicoes_nao_atendidas: number;
-    taxa_atendimento_pct: number;
-    tempo_medio_atendimento_horas: number;
+    requisicoes_canceladas: number;
+    atendimentos_integrais: number;
+    atendimentos_parciais: number;
+    taxa_atendimento_pct: number | null;
+    taxa_atendimento_integral_pct: number | null;
+    taxa_conclusao_pct: number | null;
+    tempo_medio_atendimento_horas: number | null;
+    // Validade FEFO (posição atual de lotes com saldo > 0)
     lotes_vencidos: number;
     lotes_critico_30d: number;
     lotes_alerta_60d: number;
     lotes_atencao_90d: number;
+    lotes_regulares_acima_90d: number;
+    lotes_sem_validade: number;
+    valor_lotes_vencidos: number;
+    valor_em_risco_30d: number;
     valor_em_risco_60d: number;
+    valor_em_risco_90d: number;
+  };
+  comparacao_periodo_anterior: {
+    tem_movimentacao_anterior: boolean;
+    valor_entradas: BIComparacaoMetrica;
+    qtd_entradas: BIComparacaoMetrica;
+    valor_saidas: BIComparacaoMetrica;
+    qtd_saidas: BIComparacaoMetrica;
+    requisicoes_total: BIComparacaoMetrica;
+    taxa_atendimento_pct: BIComparacaoMetrica;
+    tempo_medio_atendimento_horas: BIComparacaoMetrica;
+    valor_recebimentos: BIComparacaoMetrica;
+    qualidade_media: BIComparacaoMetrica;
+  };
+  operacao: {
+    total_requisicoes: number;
+    requisicoes_concluidas: number;
+    requisicoes_abertas: number;
+    requisicoes_aguardando: number;
+    requisicoes_em_analise: number;
+    requisicoes_em_separacao: number;
+    requisicoes_aguardando_entrega: number;
+    atendimentos_integrais: number;
+    atendimentos_parciais: number;
+    requisicoes_nao_atendidas: number;
+    requisicoes_canceladas: number;
+    taxa_atendimento_integral_pct: number | null;
+    taxa_conclusao_pct: number | null;
+    tempo_medio_atendimento_horas: number | null;
+    qtd_linhas_itens_solicitados: number;
+    qtd_linhas_itens_atendidos: number;
+    qtd_unidades_solicitadas: number;
+    qtd_unidades_atendidas: number;
+    taxa_atendimento_unidades_pct: number | null;
+    distribuicao_status: Array<{
+      status: string;
+      label: string;
+      categoria: 'aberta' | 'concluida' | 'nao_concluida' | 'cancelada';
+      quantidade: number;
+      percentual: number;
+    }>;
+    distribuicao_prioridade: Array<{
+      prioridade: string;
+      label: string;
+      quantidade: number;
+      percentual: number;
+    }>;
+    evolucao_mensal_requisicoes: Array<{
+      ano_mes: string;
+      mes_label: string;
+      total: number;
+      concluidas: number;
+      integrais: number;
+      parciais: number;
+      em_separacao: number;
+      aguardando: number;
+      nao_atendidas: number;
+      canceladas: number;
+      tempo_medio_horas: number | null;
+    }>;
+    ranking_setores_demanda: Array<{
+      centro_custo_id: number;
+      codigo: string;
+      nome: string;
+      departamento: string;
+      total_requisicoes: number;
+      concluidas: number;
+      abertas: number;
+      unidades_solicitadas: number;
+      unidades_atendidas: number;
+      valor_consumido: number;
+    }>;
+    formulas: BIIndicadorFormula[];
+  };
+  criticidade: {
+    produtos_ativos: number;
+    produtos_zerados: number;
+    produtos_abaixo_minimo: number;
+    produtos_situacao_critica: number;
+    lotes_vencidos_com_saldo: number;
+    lotes_vencer_30d: number;
+    lotes_vencer_31_60d: number;
+    lotes_vencer_61_90d: number;
+    lotes_regulares_acima_90d: number;
+    lotes_sem_validade_com_saldo: number;
+    valor_lotes_vencidos: number;
+    valor_em_risco_vencimento: number;
+    valor_em_risco_90d: number;
+    indice_criticidade_pct: number | null;
+    formula_indice_criticidade: string;
+    distribuicao_faixas_validade: Array<{
+      faixa: string;
+      label: string;
+      qtd_lotes: number;
+      qtd_produtos_distintos: number;
+      quantidade_unidades: number;
+      valor_financeiro: number;
+    }>;
+    projecao_mensal_vencimentos: Array<{
+      ano_mes: string;
+      mes_label: string;
+      qtd_lotes: number;
+      quantidade_unidades: number;
+      valor_em_risco: number;
+    }>;
+    detalhamento_por_grupo: Array<{
+      grupo_id: number | null;
+      grupo_nome: string;
+      produtos_ativos: number;
+      produtos_zerados: number;
+      produtos_abaixo_minimo: number;
+      lotes_risco_60d: number;
+      valor_estoque: number;
+      valor_em_risco_60d: number;
+    }>;
+  };
+  recebimentos_fornecedores: {
+    total_recebimentos: number;
+    recebimentos_fechados: number;
+    recebimentos_abertos: number;
+    total_fornecedores_distintos: number;
+    valor_financeiro_recebido: number;
+    qtd_itens_linhas_recebidos: number;
+    qtd_unidades_recebidas: number;
+    indicadores_indisponiveis: {
+      recebimentos_aprovados: BICampoIndisponivel;
+      recebimentos_nao_conformidades: BICampoIndisponivel;
+      taxa_aprovacao: BICampoIndisponivel;
+      taxa_nao_conformidade: BICampoIndisponivel;
+      entregas_no_prazo: BICampoIndisponivel;
+      criterios_qualidade: {
+        condicoes_embalagem: BICampoIndisponivel;
+        condicoes_produto: BICampoIndisponivel;
+        conformidade_temperatura: BICampoIndisponivel;
+        conformidade_documental: BICampoIndisponivel;
+      };
+    };
+    evolucao_mensal_recebimentos: Array<{
+      ano_mes: string;
+      mes_label: string;
+      total_notas: number;
+      notas_fechadas: number;
+      notas_abertas: number;
+      qtd_itens_linhas: number;
+      qtd_unidades: number;
+      valor_total: number;
+    }>;
+    top5_por_recebimentos: Array<{
+      fornecedor_id: number | null;
+      nome: string;
+      notas_count: number;
+      itens_linhas: number;
+      entradas_qtd: number;
+      valor_total: number;
+    }>;
+    ranking_por_valor: Array<{
+      fornecedor_id: number | null;
+      nome: string;
+      notas_count: number;
+      itens_linhas: number;
+      entradas_qtd: number;
+      valor_total: number;
+      participacao_valor_pct: number;
+    }>;
+    ranking_por_itens: Array<{
+      fornecedor_id: number | null;
+      nome: string;
+      notas_count: number;
+      itens_linhas: number;
+      entradas_qtd: number;
+      valor_total: number;
+    }>;
   };
   evolucao_mensal: Array<{
     ano_mes: string;
@@ -811,6 +1037,7 @@ export interface DashboardBIData {
     deficit: number;
     valor_unitario: number;
     localizacao?: string | null;
+    grupo_nome?: string;
   }>;
   lotes_risco_validade: Array<{
     id: number;
@@ -826,30 +1053,85 @@ export interface DashboardBIData {
     valor_em_risco: number;
   }>;
   qualidade_atendimento: {
+    total_elegiveis: number;
     total_avaliacoes: number;
     total_pendentes: number;
-    media_agilidade: number;
-    media_qualidade: number;
-    media_entrega: number;
-    media_geral: number;
+    taxa_participacao_pct: number | null;
+    media_geral: number | null;
+    // Mapeamento real das 3 perguntas conforme AvaliacaoAtendimentoModal.tsx:
+    // Pergunta 1 (Horário previsto) -> avaliacao_entrega
+    // Pergunta 2 (Conforme solicitado) -> avaliacao_qualidade
+    // Pergunta 3 (Funcionário educado) -> avaliacao_agilidade
+    media_horario_previsto: number | null;
+    media_conforme_solicitado: number | null;
+    media_funcionario_educado: number | null;
+    // Campos técnicos mantidos por compatibilidade
+    media_agilidade: number | null;
+    media_qualidade: number | null;
+    media_entrega: number | null;
     total_excelentes: number;
     total_com_sugestao: number;
-    percentual_excelencia: number;
+    percentual_excelencia: number | null;
+    mapeamento_nota_metodologica: string;
+    escala_utilizada: string;
+    p1_horario_previsto: { pergunta: string; coluna_origem: string; otimo: number; bom: number; ruim: number };
+    p2_conforme_solicitado: { pergunta: string; coluna_origem: string; otimo: number; bom: number; ruim: number };
+    p3_funcionario_educado: { pergunta: string; coluna_origem: string; otimo: number; bom: number; ruim: number };
+    // Campos legados mantidos por compatibilidade (agora alinhados ao mapeamento real p1/p2/p3)
     p1: { otimo: number; bom: number; ruim: number };
     p2: { otimo: number; bom: number; ruim: number };
     p3: { otimo: number; bom: number; ruim: number };
+    evolucao_mensal_qualidade: Array<{
+      ano_mes: string;
+      mes_label: string;
+      elegiveis: number;
+      avaliacoes: number;
+      taxa_participacao_pct: number | null;
+      media_geral: number | null;
+    }>;
+    distribuicao_por_setor: Array<{
+      centro_custo_id: number;
+      centro_custo_nome: string;
+      elegiveis: number;
+      avaliacoes: number;
+      taxa_participacao_pct: number | null;
+      media_geral: number | null;
+      excelentes: number;
+      com_sugestao: number;
+    }>;
+    avaliacoes_paginacao: {
+      total: number;
+      page: number;
+      page_size: number;
+      total_pages: number;
+    };
     avaliacoes: Array<{
       id: number;
       numero_requisicao: string;
       centro_custo_nome: string;
-      solicitante_nome: string;
+      solicitante_nome?: string;
       data_atendimento: string;
       avaliacao_agilidade: number;
       avaliacao_qualidade: number;
       avaliacao_entrega: number;
       avaliacao_media: number;
+      conceito_horario_previsto: 'Ótimo' | 'Bom' | 'Ruim';
+      conceito_conforme_solicitado: 'Ótimo' | 'Bom' | 'Ruim';
+      conceito_funcionario_educado: 'Ótimo' | 'Bom' | 'Ruim';
       avaliacao_sugestao?: string | null;
       avaliacao_data: string;
     }>;
   };
+}
+
+export interface BIDrilldownResponse {
+  tipo: string;
+  titulo: string;
+  origem_dados: string;
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  columns: Array<{ key: string; label: string; align?: 'left' | 'right' | 'center'; format?: 'text' | 'currency' | 'number' | 'date' | 'status' }>;
+  rows: Array<Record<string, any>>;
 }
