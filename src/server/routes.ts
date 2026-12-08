@@ -68,6 +68,7 @@ import {
   transferirSubgrupo,
   previewUnificacaoGrupos,
   unificarGrupos,
+  getCatalogDiagnostics,
 } from './gruposService.ts';
 
 export const apiRouter = Router();
@@ -4291,6 +4292,17 @@ apiRouter.get('/grupos-produtos', (req, res) => {
     res.json(rows);
   } catch (err: any) {
     handleCatalogRouteError(res, err, 'Erro ao buscar grupos de produtos');
+  }
+});
+
+apiRouter.get('/grupos-produtos/diagnostico-divergencias', (req, res) => {
+  try {
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const report = getCatalogDiagnostics(user, activeAreaSigla);
+    res.json(report);
+  } catch (err: any) {
+    handleCatalogRouteError(res, err, 'Erro ao gerar diagnóstico de divergências do catálogo');
   }
 });
 

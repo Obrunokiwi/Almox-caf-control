@@ -163,9 +163,15 @@ function upsertGrupoInAreaTx(
   grupo: { id: number; codigo: string | null; nome: string; tipo_padrao: string; ativo: number }
 ) {
   if (grupo.codigo) {
-    areaDb
-      .prepare("UPDATE grupos_produtos SET codigo = NULL WHERE UPPER(COALESCE(codigo, '')) = UPPER(?) AND id != ?")
-      .run(String(grupo.codigo), grupo.id);
+    const existingCode = areaDb
+      .prepare("SELECT id, nome FROM grupos_produtos WHERE UPPER(COALESCE(codigo, '')) = UPPER(?) AND id != ?")
+      .get(String(grupo.codigo), grupo.id) as any;
+    if (existingCode) {
+      throw new CatalogDomainError(
+        409,
+        `Conflito de código no espelho da área: o código "${grupo.codigo}" já está em uso pelo grupo "${existingCode.nome}". Operação bloqueada.`
+      );
+    }
   }
   areaDb
     .prepare(`
@@ -1800,7 +1806,18 @@ export function transferirProdutosGrupo(params: {
       }
     }
 
-    // Mapa opcional de assinaturas de concorrência enviadas pelo cliente
+    // Torna expected_versions obrigatório para controle rigoroso de concorrência (§5)
+    if (
+      !params.expected_versions ||
+      (Array.isArray(params.expected_versions) && params.expected_versions.length === 0) ||
+      (typeof params.expected_versions === 'object' && Object.keys(params.expected_versions).length === 0)
+    ) {
+      throw new CatalogDomainError(
+        400,
+        'O parâmetro expected_versions é obrigatório para transferências em massa, garantindo a validação atômica de concorrência e integridade.'
+      );
+    }
+
     const expectedMap = new Map<number, string>();
     if (Array.isArray(params.expected_versions)) {
       for (const sig of params.expected_versions) {
@@ -1824,8 +1841,9 @@ export function transferirProdutosGrupo(params: {
     const sampleCodigos: string[] = [];
     let actuallyChangedCount = 0;
 
-    // Permite injeção controlada de falha APENAS quando flag explícita de teste isolado estiver ativa
+    // Permite injeção controlada de falha APENAS em ambiente de teste (NODE_ENV === 'test')
     const faultAfterCount =
+      process.env.NODE_ENV === 'test' &&
       process.env.ALMOX_ENABLE_TEST_FAULT_INJECTION === '1' &&
       typeof params._simulate_failure_after_count === 'number' &&
       params._simulate_failure_after_count >= 0
@@ -2700,3 +2718,135 @@ export function unificarGrupos(params: {
     }
   );
 }
+
+/**
+ * Consulta somente leitura de diagnóstico de divergências entre o banco central
+ * e os bancos de áreas operacionais (§7).
+ */
+export function getCatalogDiagnostics(user: UserSession | null, activeAreaSigla = 'ALM') {
+  assertCatalogEditorRole(user, activeAreaSigla);
+  const central = getCentralDb();
+  const areas = getAllActiveAreas();
+
+  const centralGrupos = central.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos').all() as any[];
+  const centralSubgrupos = central.prepare('SELECT id, grupo_id, codigo, nome, ativo FROM subgrupos_produtos').all() as any[];
+
+  const centralGruposMap = new Map(centralGrupos.map((g) => [Number(g.id), g]));
+  const centralSubgruposMap = new Map(centralSubgrupos.map((s) => [Number(s.id), s]));
+
+  const divergencias: Array<{
+    tipo: 'grupo_ausente_area' | 'subgrupo_ausente_area' | 'divergencia_codigo' | 'vinculo_produto_invalido' | 'subgrupo_grupo_inconsistente';
+    area_sigla: string;
+    entidade_id?: number;
+    codigo?: string;
+    nome?: string;
+    descricao: string;
+  }> = [];
+
+  for (const area of areas) {
+    const sigla = area.sigla.toUpperCase();
+    try {
+      const aDb = getAreaDb(sigla);
+
+      const areaGrupos = aDb.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos').all() as any[];
+      const areaGruposMap = new Map(areaGrupos.map((g) => [Number(g.id), g]));
+
+      for (const cg of centralGrupos) {
+        const ag = areaGruposMap.get(Number(cg.id));
+        if (!ag) {
+          divergencias.push({
+            tipo: 'grupo_ausente_area',
+            area_sigla: sigla,
+            entidade_id: Number(cg.id),
+            codigo: cg.codigo,
+            nome: cg.nome,
+            descricao: `O grupo ID ${cg.id} (${cg.nome}) existe no banco central mas está ausente no espelho da área ${sigla}.`,
+          });
+        } else if (canonicalCompareKey(ag.codigo) !== canonicalCompareKey(cg.codigo) || canonicalCompareKey(ag.nome) !== canonicalCompareKey(cg.nome)) {
+          divergencias.push({
+            tipo: 'divergencia_codigo',
+            area_sigla: sigla,
+            entidade_id: Number(cg.id),
+            codigo: cg.codigo,
+            nome: cg.nome,
+            descricao: `Divergência cadastral no grupo ID ${cg.id}: Central (${cg.codigo} - ${cg.nome}) vs Área ${sigla} (${ag.codigo} - ${ag.nome}).`,
+          });
+        }
+      }
+
+      const areaSubgrupos = aDb.prepare('SELECT id, grupo_id, codigo, nome, ativo FROM subgrupos_produtos').all() as any[];
+      const areaSubgruposMap = new Map(areaSubgrupos.map((s) => [Number(s.id), s]));
+
+      for (const csg of centralSubgrupos) {
+        const asg = areaSubgruposMap.get(Number(csg.id));
+        if (!asg) {
+          divergencias.push({
+            tipo: 'subgrupo_ausente_area',
+            area_sigla: sigla,
+            entidade_id: Number(csg.id),
+            codigo: csg.codigo,
+            nome: csg.nome,
+            descricao: `O subgrupo ID ${csg.id} (${csg.nome}) existe no banco central mas está ausente no espelho da área ${sigla}.`,
+          });
+        } else if (Number(asg.grupo_id) !== Number(csg.grupo_id)) {
+          divergencias.push({
+            tipo: 'subgrupo_grupo_inconsistente',
+            area_sigla: sigla,
+            entidade_id: Number(csg.id),
+            codigo: csg.codigo,
+            nome: csg.nome,
+            descricao: `Divergência de grupo pai no subgrupo ID ${csg.id} (${csg.nome}): Central aponta para grupo ${csg.grupo_id} vs Área ${sigla} aponta para grupo ${asg.grupo_id}.`,
+          });
+        }
+      }
+
+      const invalidProducts = aDb
+        .prepare(`
+          SELECT p.id, p.codigo, p.nome, p.grupo_id, p.subgrupo_id, sg.grupo_id as sg_grupo_id
+          FROM produtos p
+          LEFT JOIN grupos_produtos g ON p.grupo_id = g.id
+          LEFT JOIN subgrupos_produtos sg ON p.subgrupo_id = sg.id
+          WHERE COALESCE(p.excluido, 0) = 0
+            AND (
+              p.grupo_id IS NULL
+              OR g.id IS NULL
+              OR (p.subgrupo_id IS NOT NULL AND (sg.id IS NULL OR COALESCE(sg.grupo_id, -1) != COALESCE(p.grupo_id, -2)))
+            )
+          LIMIT 100
+        `)
+        .all() as any[];
+
+      for (const iprod of invalidProducts) {
+        let motivo = '';
+        if (iprod.grupo_id === null) {
+          motivo = 'Produto sem grupo definido.';
+        } else if (!centralGruposMap.has(Number(iprod.grupo_id))) {
+          motivo = `Produto aponta para grupo ID ${iprod.grupo_id} que não existe no catálogo.`;
+        } else if (iprod.subgrupo_id !== null && (iprod.sg_grupo_id === null || Number(iprod.sg_grupo_id) !== Number(iprod.grupo_id))) {
+          motivo = `Produto no grupo ${iprod.grupo_id} aponta para subgrupo ID ${iprod.subgrupo_id} que pertence a outro grupo (${iprod.sg_grupo_id}).`;
+        } else {
+          motivo = 'Vínculo de subgrupo inválido.';
+        }
+
+        divergencias.push({
+          tipo: 'vinculo_produto_invalido',
+          area_sigla: sigla,
+          entidade_id: Number(iprod.id),
+          codigo: iprod.codigo,
+          nome: iprod.nome,
+          descricao: `Produto ${iprod.codigo} (${iprod.nome}) na área ${sigla}: ${motivo}`,
+        });
+      }
+    } catch (err: any) {
+      console.warn(`[Diagnóstico] Erro ao inspecionar área ${sigla}:`, err.message);
+    }
+  }
+
+  return {
+    total_divergencias: divergencias.length,
+    timestamp: new Date().toISOString(),
+    areas_analisadas: areas.map((a) => a.sigla),
+    divergencias,
+  };
+}
+

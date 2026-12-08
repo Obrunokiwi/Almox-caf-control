@@ -691,6 +691,11 @@ function migrateCentralDb(db: DatabaseSync, dbFilePath: string) {
  * garantindo catálogo unificado e compartilhado entre Almoxarifado, CAF e demais áreas operacionais.
  */
 export function consolidateUnifiedGruposCentral(centralDb: DatabaseSync) {
+  const existingCount = (centralDb.prepare('SELECT COUNT(*) as c FROM grupos_produtos').get() as any)?.c || 0;
+  if (existingCount > 0) {
+    return; // Instalação existente: não recria grupos padrão, exclui registros ou reclassifica produtos em bancos existentes.
+  }
+
   const standardGrupos = [
     // Almoxarifado
     {
@@ -1528,10 +1533,6 @@ export function syncMirrorsToArea(areaDb: DatabaseSync) {
 
     // 3. Grupos de produtos (UPSERT in-place sem disparar DELETE / ON DELETE CASCADE ou SET NULL)
     const grupos = central.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos').all() as any[];
-    // Limpa eventuais códigos conflitantes em IDs diferentes no espelho antes do upsert (ex: troca de códigos)
-    const clearGrupoCodConflict = areaDb.prepare(
-      'UPDATE grupos_produtos SET codigo = NULL WHERE UPPER(COALESCE(codigo, \'\')) = UPPER(?) AND id != ?'
-    );
     const upsertG = areaDb.prepare(`
       INSERT INTO grupos_produtos (id, codigo, nome, tipo_padrao, ativo)
       VALUES (?, ?, ?, ?, ?)
@@ -1542,9 +1543,6 @@ export function syncMirrorsToArea(areaDb: DatabaseSync) {
         ativo = excluded.ativo
     `);
     for (const g of grupos) {
-      if (g.codigo) {
-        clearGrupoCodConflict.run(String(g.codigo), g.id);
-      }
       upsertG.run(g.id, g.codigo, g.nome, g.tipo_padrao, g.ativo ?? 1);
     }
 
@@ -1577,38 +1575,7 @@ export function syncMirrorsToArea(areaDb: DatabaseSync) {
       areaDb.prepare(`DELETE FROM unidades_medida WHERE id NOT IN (${umPlaceholders})`).run(...unidades.map((u) => u.id));
     }
 
-    // Remove do espelho apenas grupos/subgrupos que não existam mais no central E não possuam referências locais
-    if (subgrupos.length > 0) {
-      const sgPlaceholders = subgrupos.map(() => '?').join(',');
-      areaDb.prepare(`
-        DELETE FROM subgrupos_produtos
-        WHERE id NOT IN (${sgPlaceholders})
-          AND NOT EXISTS (SELECT 1 FROM produtos p WHERE p.subgrupo_id = subgrupos_produtos.id)
-      `).run(...subgrupos.map((s) => s.id));
-    } else {
-      areaDb.prepare(`
-        DELETE FROM subgrupos_produtos
-        WHERE NOT EXISTS (SELECT 1 FROM produtos p WHERE p.subgrupo_id = subgrupos_produtos.id)
-      `).run();
-    }
-
-    if (grupos.length > 0) {
-      const gPlaceholders = grupos.map(() => '?').join(',');
-      areaDb.prepare(`
-        DELETE FROM grupos_produtos
-        WHERE id NOT IN (${gPlaceholders})
-          AND NOT EXISTS (SELECT 1 FROM produtos p WHERE p.grupo_id = grupos_produtos.id)
-          AND NOT EXISTS (SELECT 1 FROM subgrupos_produtos sg WHERE sg.grupo_id = grupos_produtos.id)
-          AND NOT EXISTS (SELECT 1 FROM listas_reposicao lr WHERE lr.grupo_id = grupos_produtos.id)
-      `).run(...grupos.map((g) => g.id));
-    } else {
-      areaDb.prepare(`
-        DELETE FROM grupos_produtos
-        WHERE NOT EXISTS (SELECT 1 FROM produtos p WHERE p.grupo_id = grupos_produtos.id)
-          AND NOT EXISTS (SELECT 1 FROM subgrupos_produtos sg WHERE sg.grupo_id = grupos_produtos.id)
-          AND NOT EXISTS (SELECT 1 FROM listas_reposicao lr WHERE lr.grupo_id = grupos_produtos.id)
-      `).run();
-    }
+    // Preservação de registros existentes: nenhuma exclusão automática de grupos ou subgrupos no espelho.
 
     const userIds = users.map((u) => u.id);
     if (userIds.length > 0) {
