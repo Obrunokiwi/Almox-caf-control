@@ -1523,10 +1523,107 @@ export interface MirrorSyncConflict {
   motivo: string;
 }
 
+export interface MirrorSyncAreaResult {
+  success: boolean;
+  conflicts: MirrorSyncConflict[];
+  error?: string;
+}
+
+export interface MirrorSyncAllResult {
+  success: boolean;
+  synced_areas: string[];
+  skipped_unavailable: Array<{ area_sigla: string; arquivo_db: string; motivo: string }>;
+  conflicts: Array<MirrorSyncConflict & { area_sigla: string }>;
+  errors: Array<{ area_sigla: string; motivo: string }>;
+}
+
+/**
+ * Resolve a cadeia de nomes anteriores oficiais registrados em `logs_acesso`
+ * para validar identidade anterior durante sincronizações e recuperações pós-interrupção.
+ */
+export function getValidPriorNamesForCatalogEntity(
+  centralDb: DatabaseSync,
+  entidade: 'grupo' | 'subgrupo',
+  id: number,
+  currentCodigo: string | null | undefined,
+  currentNome: string | null | undefined,
+  currentGrupoId?: number | null
+): Set<string> {
+  const valid = new Set<string>();
+  const currentNomeKey = normalizeMirrorKey(currentNome);
+  const currentCodKey = normalizeMirrorKey(currentCodigo);
+  if (currentNomeKey) valid.add(currentNomeKey);
+  if (!currentCodKey) return valid;
+
+  try {
+    const actions =
+      entidade === 'grupo'
+        ? ['catalogo_edicao_grupo', 'catalogo_edicao_grupo_pendente_sync']
+        : ['catalogo_edicao_subgrupo', 'catalogo_edicao_subgrupo_pendente_sync'];
+    const rows = centralDb
+      .prepare(`
+        SELECT detalhes
+        FROM logs_acesso
+        WHERE acao IN (?, ?)
+        ORDER BY id DESC
+      `)
+      .all(actions[0], actions[1]) as Array<{ detalhes: string }>;
+
+    const edges: Array<{ prev: string; next: string }> = [];
+    for (const r of rows) {
+      if (!r?.detalhes) continue;
+      try {
+        const d = JSON.parse(r.detalhes);
+        const rowId = Number(entidade === 'grupo' ? (d.grupo_id ?? d.id) : (d.subgrupo_id ?? d.id));
+        if (rowId !== id) continue;
+
+        const rowCodigo = normalizeMirrorKey(d.codigo ?? d.valores_novos?.codigo ?? d.valores_anteriores?.codigo);
+        if (rowCodigo && rowCodigo !== currentCodKey) continue;
+
+        if (entidade === 'subgrupo' && d.grupo_id !== undefined) {
+          const logGid = d.grupo_id !== null ? Number(d.grupo_id) : null;
+          const expectedGid = currentGrupoId !== undefined && currentGrupoId !== null ? Number(currentGrupoId) : null;
+          if (logGid !== expectedGid) continue;
+        }
+
+        const prevName = normalizeMirrorKey(d.nome_anterior ?? d.valores_anteriores?.nome);
+        const nextName = normalizeMirrorKey(d.nome_novo ?? d.valores_novos?.nome);
+        if (prevName && nextName && prevName !== nextName) {
+          edges.push({ prev: prevName, next: nextName });
+        }
+      } catch {
+        // ignora log malformado
+      }
+    }
+
+    // Caminha para trás a partir do nome oficial atual no banco central
+    let added = true;
+    while (added) {
+      added = false;
+      for (const edge of edges) {
+        if (valid.has(edge.next) && !valid.has(edge.prev)) {
+          valid.add(edge.prev);
+          added = true;
+        }
+      }
+    }
+  } catch {
+    // ignora se logs_acesso não existir em cenário isolado
+  }
+
+  return valid;
+}
+
 /**
  * Sincroniza os espelhos de usuários, centros de custo e empresas/unidades do banco central para um banco de área
  */
-export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSyncConflict[] } {
+export function syncMirrorsToArea(
+  areaDb: DatabaseSync,
+  options?: {
+    allowedGroupPreviousNames?: Map<number, Set<string>>;
+    allowedSubgroupPreviousNames?: Map<number, Set<string>>;
+  }
+): MirrorSyncAreaResult {
   const conflicts: MirrorSyncConflict[] = [];
   try {
     const central = getCentralDb();
@@ -1578,9 +1675,11 @@ export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSync
     const centralGrupoById = new Map<number, any>(grupos.map((g) => [Number(g.id), g]));
     const conflictedGroupIds = new Set<number>();
     const validGroupIdsAfterSync = new Set<number>(localGrupos.map((g) => Number(g.id)));
+    const renamedGroupEffectiveNames = new Map<number, string>();
 
     const groupsToInsert: any[] = [];
     const groupsToUpdateSafe: any[] = [];
+    const groupsToRenameSafe: any[] = [];
 
     for (const g of grupos) {
       const gid = Number(g.id);
@@ -1591,7 +1690,8 @@ export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSync
       if (localExisting) {
         const localNomeKey = normalizeMirrorKey(localExisting.nome);
         const localCodKey = normalizeMirrorKey(localExisting.codigo);
-        if (localNomeKey !== gNomeKey || localCodKey !== gCodKey) {
+
+        if (localCodKey !== gCodKey) {
           conflictedGroupIds.add(gid);
           conflicts.push({
             entidade: 'grupo',
@@ -1600,6 +1700,37 @@ export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSync
             nome: g.nome,
             motivo: `Identidade divergente no ID ${gid}: local (${localExisting.codigo || '-'} / ${localExisting.nome}) vs central (${g.codigo || '-'} / ${g.nome}). Registro local preservado sem sobrescrita.`,
           });
+          continue;
+        }
+
+        if (localNomeKey !== gNomeKey) {
+          // Verifica se o nome local corresponde a uma identidade anterior oficial válida deste grupo (recuperação idempotente de renomeação)
+          const validPrior = getValidPriorNamesForCatalogEntity(central, 'grupo', gid, g.codigo, g.nome);
+          const extraAllowed = options?.allowedGroupPreviousNames?.get(gid);
+          if (extraAllowed) {
+            for (const n of extraAllowed) validPrior.add(normalizeMirrorKey(n));
+          }
+
+          const dupOtherNome = localGrupos.find(
+            (lg) => Number(lg.id) !== gid && normalizeMirrorKey(lg.nome) === gNomeKey
+          );
+
+          if (!gCodKey || !validPrior.has(localNomeKey) || dupOtherNome) {
+            conflictedGroupIds.add(gid);
+            conflicts.push({
+              entidade: 'grupo',
+              id: gid,
+              codigo: g.codigo,
+              nome: g.nome,
+              motivo: dupOtherNome
+                ? `Conflito ao sincronizar renomeação do grupo ID ${gid}: o nome "${g.nome}" já está em uso pelo grupo local ID ${dupOtherNome.id}. Registro preservado sem sobrescrita.`
+                : `Identidade divergente no ID ${gid}: local (${localExisting.codigo || '-'} / ${localExisting.nome}) vs central (${g.codigo || '-'} / ${g.nome}). Registro local preservado sem sobrescrita.`,
+            });
+            continue;
+          }
+
+          groupsToRenameSafe.push(g);
+          renamedGroupEffectiveNames.set(gid, gNomeKey);
           continue;
         }
 
@@ -1635,6 +1766,7 @@ export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSync
 
     const subgroupsToInsert: any[] = [];
     const subgroupsToUpdateSafe: any[] = [];
+    const subgroupsToRenameSafe: any[] = [];
 
     for (const sg of subgrupos) {
       const sgId = Number(sg.id);
@@ -1666,10 +1798,11 @@ export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSync
         }
         const localParent = localGrupoById.get(sgParentId);
         const centralParent = centralGrupoById.get(sgParentId);
+        const effectiveParentName = renamedGroupEffectiveNames.get(sgParentId) ?? normalizeMirrorKey(localParent?.nome);
         if (
           localParent &&
           centralParent &&
-          (normalizeMirrorKey(localParent.nome) !== normalizeMirrorKey(centralParent.nome) ||
+          (effectiveParentName !== normalizeMirrorKey(centralParent.nome) ||
             normalizeMirrorKey(localParent.codigo) !== normalizeMirrorKey(centralParent.codigo))
         ) {
           conflicts.push({
@@ -1712,11 +1845,10 @@ export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSync
           localExistingSg.grupo_id !== null && localExistingSg.grupo_id !== undefined
             ? Number(localExistingSg.grupo_id)
             : null;
-        if (
-          localSgParent !== sgParentId ||
-          normalizeMirrorKey(localExistingSg.nome) !== sgNomeKey ||
-          normalizeMirrorKey(localExistingSg.codigo) !== sgCodKey
-        ) {
+        const localSgNomeKey = normalizeMirrorKey(localExistingSg.nome);
+        const localSgCodKey = normalizeMirrorKey(localExistingSg.codigo);
+
+        if (localSgParent !== sgParentId || localSgCodKey !== sgCodKey) {
           conflicts.push({
             entidade: 'subgrupo',
             id: sgId,
@@ -1724,6 +1856,44 @@ export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSync
             nome: sg.nome,
             motivo: `Identidade divergente no subgrupo ID ${sgId}: local (grupo=${localSgParent}, ${localExistingSg.codigo || '-'} / ${localExistingSg.nome}) vs central (grupo=${sgParentId}, ${sg.codigo || '-'} / ${sg.nome}). Registro local preservado sem sobrescrita.`,
           });
+          continue;
+        }
+
+        if (localSgNomeKey !== sgNomeKey) {
+          const validPriorSg = getValidPriorNamesForCatalogEntity(
+            central,
+            'subgrupo',
+            sgId,
+            sg.codigo,
+            sg.nome,
+            sgParentId
+          );
+          const extraAllowedSg = options?.allowedSubgroupPreviousNames?.get(sgId);
+          if (extraAllowedSg) {
+            for (const n of extraAllowedSg) validPriorSg.add(normalizeMirrorKey(n));
+          }
+
+          const dupSgOtherNome = localSubgrupos.find(
+            (ls) =>
+              Number(ls.id) !== sgId &&
+              Number(ls.grupo_id ?? 0) === Number(sgParentId ?? 0) &&
+              normalizeMirrorKey(ls.nome) === sgNomeKey
+          );
+
+          if (!sgCodKey || !validPriorSg.has(localSgNomeKey) || dupSgOtherNome) {
+            conflicts.push({
+              entidade: 'subgrupo',
+              id: sgId,
+              codigo: sg.codigo,
+              nome: sg.nome,
+              motivo: dupSgOtherNome
+                ? `Conflito ao sincronizar renomeação do subgrupo ID ${sgId}: já existe o subgrupo "${dupSgOtherNome.nome}" (ID ${dupSgOtherNome.id}) neste grupo.`
+                : `Identidade divergente no subgrupo ID ${sgId}: local (grupo=${localSgParent}, ${localExistingSg.codigo || '-'} / ${localExistingSg.nome}) vs central (grupo=${sgParentId}, ${sg.codigo || '-'} / ${sg.nome}). Registro local preservado sem sobrescrita.`,
+            });
+            continue;
+          }
+
+          subgroupsToRenameSafe.push(sg);
           continue;
         }
 
@@ -1767,8 +1937,10 @@ export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSync
     if (
       groupsToInsert.length > 0 ||
       groupsToUpdateSafe.length > 0 ||
+      groupsToRenameSafe.length > 0 ||
       subgroupsToInsert.length > 0 ||
-      subgroupsToUpdateSafe.length > 0
+      subgroupsToUpdateSafe.length > 0 ||
+      subgroupsToRenameSafe.length > 0
     ) {
       areaDb.exec('SAVEPOINT mirror_grupos_sync;');
       try {
@@ -1778,11 +1950,20 @@ export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSync
         const updGSafe = areaDb.prepare(
           'UPDATE grupos_produtos SET tipo_padrao = ?, ativo = ? WHERE id = ?'
         );
+        const renameGSafe = areaDb.prepare(
+          'UPDATE grupos_produtos SET nome = ?, tipo_padrao = ?, ativo = ? WHERE id = ?'
+        );
         const insSg = areaDb.prepare(
           'INSERT INTO subgrupos_produtos (id, grupo_id, codigo, nome, ativo, criado_em) VALUES (?, ?, ?, ?, ?, ?)'
         );
         const updSgSafe = areaDb.prepare(
           'UPDATE subgrupos_produtos SET ativo = ? WHERE id = ?'
+        );
+        const renameSgSafe = areaDb.prepare(
+          'UPDATE subgrupos_produtos SET nome = ?, ativo = ? WHERE id = ?'
+        );
+        const syncProdSgName = areaDb.prepare(
+          'UPDATE produtos SET subgrupo_nome = ? WHERE subgrupo_id = ? AND COALESCE(grupo_id, -1) = COALESCE(?, -1)'
         );
 
         for (const g of groupsToInsert) {
@@ -1791,11 +1972,18 @@ export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSync
         for (const g of groupsToUpdateSafe) {
           updGSafe.run(g.tipo_padrao, g.ativo ?? 1, g.id);
         }
+        for (const g of groupsToRenameSafe) {
+          renameGSafe.run(g.nome, g.tipo_padrao, g.ativo ?? 1, g.id);
+        }
         for (const sg of subgroupsToInsert) {
           insSg.run(sg.id, sg.grupo_id, sg.codigo, sg.nome, sg.ativo ?? 1, sg.criado_em || new Date().toISOString());
         }
         for (const sg of subgroupsToUpdateSafe) {
           updSgSafe.run(sg.ativo ?? 1, sg.id);
+        }
+        for (const sg of subgroupsToRenameSafe) {
+          renameSgSafe.run(sg.nome, sg.ativo ?? 1, sg.id);
+          syncProdSgName.run(sg.nome, sg.id, sg.grupo_id ?? null);
         }
         areaDb.exec('RELEASE SAVEPOINT mirror_grupos_sync;');
       } catch (saveErr) {
@@ -1916,37 +2104,95 @@ export function syncMirrorsToArea(areaDb: DatabaseSync): { conflicts: MirrorSync
     } catch (e: any) {
       console.warn('[DB Mirror] Aviso ao sincronizar fornecedores:', e.message);
     }
+
+    return { success: true, conflicts };
   } catch (err: any) {
     const dbPath = (areaDb as any).__dbPath || 'area.db';
     diagnoseDbWriteError('syncMirrorsToArea', dbPath, err);
+    return { success: false, conflicts, error: err?.message || 'Falha ao sincronizar espelhos da área.' };
   }
-  return { conflicts };
 }
 
 /**
  * Sincroniza espelhos para todos os bancos de áreas ativas já disponíveis no disco.
- * Não cria arquivos de banco vazios para áreas indisponíveis.
+ * Não cria arquivos de banco vazios para áreas indisponíveis e reporta integralmente sucessos, conflitos e falhas.
  */
-export function syncMirrorsToAllAreas(): { conflicts: Array<MirrorSyncConflict & { area_sigla: string }> } {
+export function syncMirrorsToAllAreas(options?: {
+  targetAreaSiglas?: string[];
+  allowedGroupPreviousNames?: Map<number, Set<string>>;
+  allowedSubgroupPreviousNames?: Map<number, Set<string>>;
+  simulateFailureArea?: string;
+}): MirrorSyncAllResult {
   const areas = getAllActiveAreas();
+  const targetSet = options?.targetAreaSiglas
+    ? new Set(options.targetAreaSiglas.map((s) => s.toUpperCase().trim()))
+    : null;
+  const faultArea =
+    process.env.NODE_ENV === 'test' &&
+    process.env.ALMOX_ENABLE_TEST_FAULT_INJECTION === '1' &&
+    options?.simulateFailureArea
+      ? options.simulateFailureArea.toUpperCase().trim()
+      : null;
+
+  const syncedAreas: string[] = [];
+  const skippedUnavailable: Array<{ area_sigla: string; arquivo_db: string; motivo: string }> = [];
   const allConflicts: Array<MirrorSyncConflict & { area_sigla: string }> = [];
+  const errors: Array<{ area_sigla: string; motivo: string }> = [];
+
   for (const a of areas) {
+    const sigla = a.sigla.toUpperCase();
+    if (targetSet && !targetSet.has(sigla)) {
+      continue;
+    }
+
+    if (!isAreaDbFileAvailable(a.arquivo_db)) {
+      skippedUnavailable.push({
+        area_sigla: sigla,
+        arquivo_db: a.arquivo_db,
+        motivo: `Arquivo de banco da área ${sigla} (${a.arquivo_db}) indisponível no diretório configurado.`,
+      });
+      continue;
+    }
+
     try {
-      if (!isAreaDbFileAvailable(a.arquivo_db)) {
-        continue;
+      if (faultArea === sigla) {
+        throw new Error(`FALHA_SIMULADA_SINCRONIZACAO_${sigla}`);
       }
+
       const areaDb = getAreaDb(a.sigla);
-      const res = syncMirrorsToArea(areaDb);
+      const res = syncMirrorsToArea(areaDb, {
+        allowedGroupPreviousNames: options?.allowedGroupPreviousNames,
+        allowedSubgroupPreviousNames: options?.allowedSubgroupPreviousNames,
+      });
+
       if (res?.conflicts?.length) {
         for (const c of res.conflicts) {
-          allConflicts.push({ ...c, area_sigla: a.sigla.toUpperCase() });
+          allConflicts.push({ ...c, area_sigla: sigla });
         }
       }
+
+      if (!res.success) {
+        errors.push({
+          area_sigla: sigla,
+          motivo: res.error || `Falha ao gravar espelhos na área ${sigla}.`,
+        });
+      } else {
+        syncedAreas.push(sigla);
+      }
     } catch (e: any) {
-      console.error(`[DB Mirror] Falha ao sincronizar espelhos para área ${a.sigla}:`, e.message);
+      const msg = e?.message || `Falha inesperada ao sincronizar área ${sigla}.`;
+      console.error(`[DB Mirror] Falha ao sincronizar espelhos para área ${sigla}:`, msg);
+      errors.push({ area_sigla: sigla, motivo: msg });
     }
   }
-  return { conflicts: allConflicts };
+
+  return {
+    success: errors.length === 0 && allConflicts.length === 0,
+    synced_areas: syncedAreas,
+    skipped_unavailable: skippedUnavailable,
+    conflicts: allConflicts,
+    errors,
+  };
 }
 
 /**

@@ -86,20 +86,22 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
   const [sortSubgrupoField, setSortSubgrupoField] = useState<'nome' | 'codigo' | 'grupo'>('grupo');
   const [sortSubgrupoDir, setSortSubgrupoDir] = useState<'asc' | 'desc'>('asc');
 
-  // Modal de Edição de Grupo (§3)
+  // Modal de Edição de Grupo (§3 / Etapa 04)
   const [editingGrupo, setEditingGrupo] = useState<GrupoProduto | null>(null);
   const [editGrupoCodigo, setEditGrupoCodigo] = useState('');
   const [editGrupoNome, setEditGrupoNome] = useState('');
   const [editGrupoTipo, setEditGrupoTipo] = useState<TipoProduto>('consumivel');
   const [editGrupoImpacto, setEditGrupoImpacto] = useState<any | null>(null);
   const [editGrupoError, setEditGrupoError] = useState<string | null>(null);
+  const [editGrupoRecoverable, setEditGrupoRecoverable] = useState(false);
   const [editGrupoIdempKey, setEditGrupoIdempKey] = useState('');
 
-  // Modal de Edição de Subgrupo (§4)
+  // Modal de Edição de Subgrupo (§4 / Etapa 04)
   const [editingSubgrupo, setEditingSubgrupo] = useState<SubgrupoProduto | null>(null);
   const [editSubgrupoCodigo, setEditSubgrupoCodigo] = useState('');
   const [editSubgrupoNome, setEditSubgrupoNome] = useState('');
   const [editSubgrupoError, setEditSubgrupoError] = useState<string | null>(null);
+  const [editSubgrupoRecoverable, setEditSubgrupoRecoverable] = useState(false);
   const [editSubgrupoIdempKey, setEditSubgrupoIdempKey] = useState('');
 
   // Modal de Transferência de Subgrupo entre Grupos (§7)
@@ -371,6 +373,7 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
     setEditGrupoNome(grupo.nome || '');
     setEditGrupoTipo(grupo.tipo_padrao || 'consumivel');
     setEditGrupoError(null);
+    setEditGrupoRecoverable(false);
     setEditGrupoIdempKey(makeModalIdempotencyKey('EDT-GRP'));
   };
 
@@ -381,35 +384,75 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
       setEditGrupoError('O nome do grupo não pode ficar vazio.');
       return;
     }
-    if (!editGrupoCodigo.trim()) {
-      setEditGrupoError('O código do grupo não pode ficar vazio.');
-      return;
-    }
 
     try {
       setIsSubmitting(true);
       setEditGrupoError(null);
+      setEditGrupoRecoverable(false);
       const res = await fetch(`/api/grupos-produtos/${editingGrupo.id}`, {
         method: 'PUT',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          codigo: editGrupoCodigo.trim(),
+          codigo: editingGrupo.codigo || editGrupoCodigo.trim() || undefined,
           nome: editGrupoNome.trim(),
           tipo_padrao: editGrupoTipo,
+          expected_nome_anterior: editingGrupo.nome,
+          expected_codigo: editingGrupo.codigo || undefined,
           idempotency_key: editGrupoIdempKey,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (data?.details?.recuperavel) {
+          setEditGrupoRecoverable(true);
+        }
         throw new Error(data.error || 'Erro ao atualizar grupo.');
       }
 
       toast.success(`Grupo "${data.nome || editGrupoNome.trim()}" atualizado com sucesso!`);
       setEditingGrupo(null);
+      setEditGrupoRecoverable(false);
       onUpdated();
     } catch (err: any) {
       setEditGrupoError(err.message || 'Erro ao salvar alterações do grupo.');
       setEditGrupoIdempKey(makeModalIdempotencyKey('EDT-GRP'));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleRecuperarSincronizacaoCatalogo = async (scope: 'grupo' | 'subgrupo') => {
+    if (isSubmitting) return;
+    try {
+      setIsSubmitting(true);
+      const res = await fetch('/api/grupos-produtos/sincronizar-espelhos', {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          idempotency_key: makeModalIdempotencyKey('REC-SYNC'),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Falha ao reconciliar espelhos pendentes.');
+      }
+      toast.success(data.message || 'Catálogo reconciliado com sucesso entre as áreas!');
+      if (scope === 'grupo') {
+        setEditingGrupo(null);
+        setEditGrupoRecoverable(false);
+        setEditGrupoError(null);
+      } else {
+        setEditingSubgrupo(null);
+        setEditSubgrupoRecoverable(false);
+        setEditSubgrupoError(null);
+      }
+      onUpdated();
+    } catch (err: any) {
+      if (scope === 'grupo') {
+        setEditGrupoError(err.message || 'Erro ao reconciliar espelhos do grupo.');
+      } else {
+        setEditSubgrupoError(err.message || 'Erro ao reconciliar espelhos do subgrupo.');
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -460,6 +503,7 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
     setEditSubgrupoCodigo(sg.codigo || '');
     setEditSubgrupoNome(sg.nome || '');
     setEditSubgrupoError(null);
+    setEditSubgrupoRecoverable(false);
     setEditSubgrupoIdempKey(makeModalIdempotencyKey('EDT-SG'));
   };
 
@@ -470,30 +514,33 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
       setEditSubgrupoError('O nome do subgrupo não pode ficar vazio.');
       return;
     }
-    if (!editSubgrupoCodigo.trim()) {
-      setEditSubgrupoError('O código do subgrupo não pode ficar vazio.');
-      return;
-    }
 
     try {
       setIsSubmitting(true);
       setEditSubgrupoError(null);
+      setEditSubgrupoRecoverable(false);
       const res = await fetch(`/api/subgrupos-produtos/${editingSubgrupo.id}`, {
         method: 'PUT',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          codigo: editSubgrupoCodigo.trim(),
+          codigo: editingSubgrupo.codigo || editSubgrupoCodigo.trim() || undefined,
           nome: editSubgrupoNome.trim(),
+          expected_nome_anterior: editingSubgrupo.nome,
+          expected_codigo: editingSubgrupo.codigo || undefined,
           idempotency_key: editSubgrupoIdempKey,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (data?.details?.recuperavel) {
+          setEditSubgrupoRecoverable(true);
+        }
         throw new Error(data.error || 'Erro ao atualizar subgrupo.');
       }
 
       toast.success(`Subgrupo "${data.nome || editSubgrupoNome.trim()}" atualizado com sucesso!`);
       setEditingSubgrupo(null);
+      setEditSubgrupoRecoverable(false);
       onUpdated();
     } catch (err: any) {
       setEditSubgrupoError(err.message || 'Erro ao salvar alterações do subgrupo.');
@@ -1378,23 +1425,38 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
 
             <form onSubmit={handleConfirmarEdicaoGrupo} className="p-5 space-y-4 text-xs">
               {editGrupoError && (
-                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                  <span>{editGrupoError}</span>
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{editGrupoError}</span>
+                  </div>
+                  {editGrupoRecoverable && (
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => handleRecuperarSincronizacaoCatalogo('grupo')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reconciliar Áreas Pendentes</span>
+                    </button>
+                  )}
                 </div>
               )}
 
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
-                  Código do Grupo *
+                  Código do Grupo (preservado)
                 </label>
                 <input
                   type="text"
-                  required
+                  readOnly
                   value={editGrupoCodigo}
-                  onChange={(e) => setEditGrupoCodigo(e.target.value.toUpperCase())}
-                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono uppercase text-slate-900 focus:border-teal-600 focus:outline-none"
+                  className="w-full px-3 py-2 bg-slate-100 border border-slate-200 rounded-lg font-mono uppercase text-slate-600 cursor-not-allowed focus:outline-none"
                 />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  O código e o ID interno (#{editingGrupo.id}) permanecem preservados para manter integridade entre ALM e CAF.
+                </p>
               </div>
 
               <div>
@@ -1505,9 +1567,22 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
 
             <form onSubmit={handleConfirmarEdicaoSubgrupo} className="p-5 space-y-4 text-xs">
               {editSubgrupoError && (
-                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                  <span>{editSubgrupoError}</span>
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{editSubgrupoError}</span>
+                  </div>
+                  {editSubgrupoRecoverable && (
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => handleRecuperarSincronizacaoCatalogo('subgrupo')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reconciliar Áreas Pendentes</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1533,15 +1608,17 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
 
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
-                  Código do Subgrupo *
+                  Código do Subgrupo (preservado)
                 </label>
                 <input
                   type="text"
-                  required
+                  readOnly
                   value={editSubgrupoCodigo}
-                  onChange={(e) => setEditSubgrupoCodigo(e.target.value.toUpperCase())}
-                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono uppercase text-slate-900 focus:border-teal-600 focus:outline-none"
+                  className="w-full px-3 py-2 bg-slate-100 border border-slate-200 rounded-lg font-mono uppercase text-slate-600 cursor-not-allowed focus:outline-none"
                 />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  O código e o ID interno (#{editingSubgrupo.id}) permanecem preservados para manter integridade entre ALM e CAF.
+                </p>
               </div>
 
               <div>

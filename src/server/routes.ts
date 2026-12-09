@@ -69,6 +69,7 @@ import {
   previewUnificacaoGrupos,
   unificarGrupos,
   getCatalogDiagnostics,
+  reconciliarCatalogoComAreas,
 } from './gruposService.ts';
 
 export const apiRouter = Router();
@@ -4312,6 +4313,24 @@ apiRouter.get('/grupos-produtos/diagnostico-divergencias', (req, res) => {
   }
 });
 
+apiRouter.post('/grupos-produtos/sincronizar-espelhos', (req, res) => {
+  try {
+    const user = authenticateRequest(req);
+    const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
+    const body = req.body || {};
+    const result = reconciliarCatalogoComAreas({
+      user,
+      ip: req.ip || '127.0.0.1',
+      activeAreaSigla,
+      idempotency_key: body.idempotency_key,
+      _simulate_sync_failure_area: body._simulate_sync_failure_area,
+    });
+    res.json(result);
+  } catch (err: any) {
+    handleCatalogRouteError(res, err, 'Erro ao reconciliar espelhos do catálogo');
+  }
+});
+
 // Rotas estáticas de transferência em massa e unificação DEVEM vir antes de /grupos-produtos/:id
 apiRouter.get('/grupos-produtos/preview-unificacao', (req, res) => {
   try {
@@ -4433,7 +4452,7 @@ apiRouter.post('/grupos-produtos', (req, res) => {
   try {
     const user = authenticateRequest(req);
     const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
-    const { codigo, nome, tipo_padrao } = req.body || {};
+    const { codigo, nome, tipo_padrao, idempotency_key, _simulate_sync_failure_area } = req.body || {};
 
     const novo = createGrupoProduto({
       user,
@@ -4442,6 +4461,8 @@ apiRouter.post('/grupos-produtos', (req, res) => {
       codigo,
       nome,
       tipo_padrao,
+      idempotency_key,
+      _simulate_sync_failure_area,
     });
     res.status(201).json(novo);
   } catch (err: any) {
@@ -4453,7 +4474,15 @@ apiRouter.put('/grupos-produtos/:id', (req, res) => {
   try {
     const user = authenticateRequest(req);
     const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
-    const { codigo, nome, tipo_padrao, idempotency_key } = req.body || {};
+    const {
+      codigo,
+      nome,
+      tipo_padrao,
+      expected_nome_anterior,
+      expected_codigo,
+      idempotency_key,
+      _simulate_sync_failure_area,
+    } = req.body || {};
 
     const updated = updateGrupoProduto({
       user,
@@ -4463,7 +4492,10 @@ apiRouter.put('/grupos-produtos/:id', (req, res) => {
       codigo,
       nome,
       tipo_padrao,
+      expected_nome_anterior,
+      expected_codigo,
       idempotency_key,
+      _simulate_sync_failure_area,
     });
     res.json(updated);
   } catch (err: any) {
@@ -4581,7 +4613,7 @@ apiRouter.post('/subgrupos-produtos', (req, res) => {
   try {
     const user = authenticateRequest(req);
     const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
-    const { grupo_id, codigo, nome } = req.body || {};
+    const { grupo_id, codigo, nome, idempotency_key, _simulate_sync_failure_area } = req.body || {};
 
     const novo = createSubgrupoProduto({
       user,
@@ -4590,6 +4622,8 @@ apiRouter.post('/subgrupos-produtos', (req, res) => {
       grupo_id: grupo_id !== undefined && grupo_id !== null && String(grupo_id).trim() !== '' ? Number(grupo_id) : null,
       codigo,
       nome,
+      idempotency_key,
+      _simulate_sync_failure_area,
     });
     res.status(201).json(novo);
   } catch (err: any) {
@@ -4601,7 +4635,15 @@ apiRouter.put('/subgrupos-produtos/:id', (req, res) => {
   try {
     const user = authenticateRequest(req);
     const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
-    const { grupo_id, codigo, nome, idempotency_key } = req.body || {};
+    const {
+      grupo_id,
+      codigo,
+      nome,
+      expected_nome_anterior,
+      expected_codigo,
+      idempotency_key,
+      _simulate_sync_failure_area,
+    } = req.body || {};
 
     const updated = updateSubgrupoProduto({
       user,
@@ -4611,7 +4653,10 @@ apiRouter.put('/subgrupos-produtos/:id', (req, res) => {
       grupo_id,
       codigo,
       nome,
+      expected_nome_anterior,
+      expected_codigo,
       idempotency_key,
+      _simulate_sync_failure_area,
     });
     res.json(updated);
   } catch (err: any) {
