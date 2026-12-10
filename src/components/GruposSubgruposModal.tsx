@@ -389,15 +389,17 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
       setIsSubmitting(true);
       setEditGrupoError(null);
       setEditGrupoRecoverable(false);
+      const officialCodigo =
+        editingGrupo.codigo && editingGrupo.codigo.trim() ? editingGrupo.codigo.trim() : null;
       const res = await fetch(`/api/grupos-produtos/${editingGrupo.id}`, {
         method: 'PUT',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          codigo: editingGrupo.codigo || editGrupoCodigo.trim() || undefined,
+          codigo: officialCodigo,
           nome: editGrupoNome.trim(),
           tipo_padrao: editGrupoTipo,
           expected_nome_anterior: editingGrupo.nome,
-          expected_codigo: editingGrupo.codigo || undefined,
+          expected_codigo: officialCodigo,
           idempotency_key: editGrupoIdempKey,
         }),
       });
@@ -519,14 +521,16 @@ export const GruposSubgruposModal: React.FC<GruposSubgruposModalProps> = ({
       setIsSubmitting(true);
       setEditSubgrupoError(null);
       setEditSubgrupoRecoverable(false);
+      const officialCodigo =
+        editingSubgrupo.codigo && editingSubgrupo.codigo.trim() ? editingSubgrupo.codigo.trim() : null;
       const res = await fetch(`/api/subgrupos-produtos/${editingSubgrupo.id}`, {
         method: 'PUT',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          codigo: editingSubgrupo.codigo || editSubgrupoCodigo.trim() || undefined,
+          codigo: officialCodigo,
           nome: editSubgrupoNome.trim(),
           expected_nome_anterior: editingSubgrupo.nome,
-          expected_codigo: editingSubgrupo.codigo || undefined,
+          expected_codigo: officialCodigo,
           idempotency_key: editSubgrupoIdempKey,
         }),
       });

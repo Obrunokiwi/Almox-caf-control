@@ -4,7 +4,7 @@ import {
   getAreaDb,
   getAllActiveAreas,
   isAreaDbFileAvailable,
-  syncMirrorsToAllAreas,
+  syncGruposESubgruposToAllAreas,
   getValidPriorNamesForCatalogEntity,
   registrarLogAcesso,
 } from './db.ts';
@@ -905,14 +905,407 @@ function generateNextGroupCode(central: DatabaseSync, allGroups: any[]): string 
 
 function getVerifiedFaultInjectionArea(requestedArea?: string): string | null {
   if (
+    process.env.NODE_ENV !== 'test' ||
+    process.env.ALMOX_ENABLE_TEST_FAULT_INJECTION !== '1' ||
+    !requestedArea
+  ) {
+    return null;
+  }
+  return String(requestedArea).toUpperCase().trim() || null;
+}
+
+function getVerifiedFaultInjectionFlag(flag?: boolean): boolean {
+  return (
     process.env.NODE_ENV === 'test' &&
     process.env.ALMOX_ENABLE_TEST_FAULT_INJECTION === '1' &&
-    requestedArea &&
-    String(requestedArea).trim()
-  ) {
-    return String(requestedArea).toUpperCase().trim();
+    flag === true
+  );
+}
+
+export interface PendingCatalogSyncItem {
+  entidade: 'grupo' | 'subgrupo';
+  id: number;
+  grupo_id?: number | null;
+  codigo?: string | null;
+  nome?: string | null;
+  areas_pendentes: string[];
+  conflito: boolean;
+  operacao?: string;
+  motivo?: string;
+}
+
+export function getPendingCatalogSyncState(centralDb = getCentralDb()): {
+  pendingGroups: Map<number, PendingCatalogSyncItem>;
+  pendingSubgroups: Map<number, PendingCatalogSyncItem>;
+  items: PendingCatalogSyncItem[];
+} {
+  const pendingMap = new Map<string, PendingCatalogSyncItem>();
+
+  try {
+    const rows = centralDb
+      .prepare(`
+        SELECT acao, detalhes
+        FROM logs_acesso
+        WHERE acao IN (
+          'catalogo_sincronizacao_pendente',
+          'catalogo_sincronizacao_resolvida',
+          'catalogo_edicao_grupo_pendente_sync',
+          'catalogo_edicao_subgrupo_pendente_sync',
+          'catalogo_edicao_grupo',
+          'catalogo_edicao_subgrupo',
+          'catalogo_reconciliacao_espelhos'
+        )
+        ORDER BY id ASC
+      `)
+      .all() as Array<{ acao: string; detalhes: string }>;
+
+    for (const r of rows) {
+      if (!r?.detalhes) continue;
+      let d: any;
+      try {
+        d = JSON.parse(r.detalhes);
+      } catch {
+        continue;
+      }
+
+      if (r.acao === 'catalogo_sincronizacao_pendente') {
+        const entidade = d.entidade === 'subgrupo' ? 'subgrupo' : 'grupo';
+        const id = Number(d.id ?? (entidade === 'grupo' ? d.grupo_id : d.subgrupo_id));
+        if (!Number.isInteger(id) || id <= 0) continue;
+        pendingMap.set(`${entidade}:${id}`, {
+          entidade,
+          id,
+          grupo_id: d.grupo_id !== undefined ? (d.grupo_id !== null ? Number(d.grupo_id) : null) : undefined,
+          codigo: d.codigo ?? null,
+          nome: d.nome ?? d.nome_novo ?? null,
+          areas_pendentes: Array.isArray(d.areas_pendentes) ? d.areas_pendentes.map(String) : [],
+          conflito: Boolean(d.conflito),
+          operacao: d.operacao,
+          motivo: d.motivo,
+        });
+      } else if (r.acao === 'catalogo_edicao_grupo_pendente_sync') {
+        const id = Number(d.grupo_id ?? d.id);
+        if (!Number.isInteger(id) || id <= 0) continue;
+        pendingMap.set(`grupo:${id}`, {
+          entidade: 'grupo',
+          id,
+          codigo: d.codigo ?? null,
+          nome: d.nome_novo ?? null,
+          areas_pendentes: [],
+          conflito: false,
+          operacao: d.operacao,
+        });
+      } else if (r.acao === 'catalogo_edicao_subgrupo_pendente_sync') {
+        const id = Number(d.subgrupo_id ?? d.id);
+        if (!Number.isInteger(id) || id <= 0) continue;
+        pendingMap.set(`subgrupo:${id}`, {
+          entidade: 'subgrupo',
+          id,
+          grupo_id: d.grupo_id !== undefined ? (d.grupo_id !== null ? Number(d.grupo_id) : null) : undefined,
+          codigo: d.codigo ?? null,
+          nome: d.nome_novo ?? null,
+          areas_pendentes: [],
+          conflito: false,
+          operacao: d.operacao,
+        });
+      } else if (r.acao === 'catalogo_edicao_grupo') {
+        const id = Number(d.grupo_id ?? d.id);
+        if (Number.isInteger(id) && id > 0) {
+          pendingMap.delete(`grupo:${id}`);
+        }
+      } else if (r.acao === 'catalogo_edicao_subgrupo') {
+        const id = Number(d.subgrupo_id ?? d.id);
+        if (Number.isInteger(id) && id > 0) {
+          pendingMap.delete(`subgrupo:${id}`);
+        }
+      } else if (r.acao === 'catalogo_reconciliacao_espelhos') {
+        if (Array.isArray(d.resolved_keys)) {
+          for (const k of d.resolved_keys) pendingMap.delete(String(k));
+        } else {
+          pendingMap.clear();
+        }
+      } else if (r.acao === 'catalogo_sincronizacao_resolvida') {
+        if (d.resolved_all === true) {
+          pendingMap.clear();
+        } else if (Array.isArray(d.resolved_keys)) {
+          for (const k of d.resolved_keys) pendingMap.delete(String(k));
+        } else if (d.entidade && d.id) {
+          pendingMap.delete(`${d.entidade}:${Number(d.id)}`);
+        }
+      }
+    }
+  } catch {
+    // ignora se logs_acesso não estiver disponível
   }
-  return null;
+
+  const pendingGroups = new Map<number, PendingCatalogSyncItem>();
+  const pendingSubgroups = new Map<number, PendingCatalogSyncItem>();
+  for (const item of pendingMap.values()) {
+    if (item.entidade === 'grupo') {
+      pendingGroups.set(item.id, item);
+    } else {
+      pendingSubgroups.set(item.id, item);
+    }
+  }
+
+  return {
+    pendingGroups,
+    pendingSubgroups,
+    items: Array.from(pendingMap.values()),
+  };
+}
+
+function recordPendingCatalogSync(
+  centralDb: ReturnType<typeof getCentralDb>,
+  user: UserSession,
+  ip: string,
+  activeAreaSigla: string,
+  item: PendingCatalogSyncItem
+) {
+  centralDb
+    .prepare(`
+      INSERT INTO logs_acesso (usuario_id, login, nome, perfil, area_sigla, ip, acao, detalhes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    .run(
+      user.id || null,
+      user.login,
+      user.nome || null,
+      user.perfil || null,
+      activeAreaSigla || null,
+      ip,
+      'catalogo_sincronizacao_pendente',
+      JSON.stringify(item)
+    );
+}
+
+function recordResolvedCatalogSync(
+  centralDb: ReturnType<typeof getCentralDb>,
+  user: UserSession,
+  ip: string,
+  activeAreaSigla: string,
+  payload: { resolved_all?: boolean; resolved_keys?: string[]; entidade?: 'grupo' | 'subgrupo'; id?: number; operacao?: string }
+) {
+  centralDb
+    .prepare(`
+      INSERT INTO logs_acesso (usuario_id, login, nome, perfil, area_sigla, ip, acao, detalhes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    .run(
+      user.id || null,
+      user.login,
+      user.nome || null,
+      user.perfil || null,
+      activeAreaSigla || null,
+      ip,
+      'catalogo_sincronizacao_resolvida',
+      JSON.stringify(payload)
+    );
+}
+
+/**
+ * Verifica de forma persistente (via `logs_acesso`) e ao vivo nos espelhos das áreas
+ * se os grupos ou subgrupos referenciados por uma operação cadastral possuem sincronização
+ * pendente ou divergência entre o catálogo central e as áreas.
+ */
+function assertCatalogEntitiesNotPendingOrDivergent(params: {
+  grupoIds?: number[];
+  subgrupoIds?: number[];
+  operacaoLabel: string;
+}) {
+  const central = getCentralDb();
+  const grupoIds = Array.from(new Set((params.grupoIds || []).map(Number).filter((n) => Number.isInteger(n) && n > 0)));
+  const subgrupoIds = Array.from(new Set((params.subgrupoIds || []).map(Number).filter((n) => Number.isInteger(n) && n > 0)));
+
+  if (grupoIds.length === 0 && subgrupoIds.length === 0) return;
+
+  const pendingState = getPendingCatalogSyncState(central);
+
+  // Se há subgrupos informados, também considera os respectivos grupos pais na verificação
+  const allGrupoIds = new Set<number>(grupoIds);
+  const centralSubgruposMap = new Map<number, any>();
+  for (const sgId of subgrupoIds) {
+    const sgRow = central.prepare('SELECT id, grupo_id, codigo, nome FROM subgrupos_produtos WHERE id = ?').get(sgId) as any;
+    if (sgRow) {
+      centralSubgruposMap.set(sgId, sgRow);
+      if (sgRow.grupo_id !== null && sgRow.grupo_id !== undefined) {
+        allGrupoIds.add(Number(sgRow.grupo_id));
+      }
+    }
+  }
+
+  for (const gid of allGrupoIds) {
+    const pend = pendingState.pendingGroups.get(gid);
+    if (pend) {
+      throw new CatalogDomainError(
+        409,
+        `Operação bloqueada (${params.operacaoLabel}): o grupo ID ${gid} (${pend.nome || pend.codigo || gid}) possui sincronização pendente ou divergência persistente entre áreas. Execute a reconciliação do catálogo antes de prosseguir.`,
+        {
+          sincronizacao_pendente: true,
+          recuperavel: !pend.conflito,
+          entidade: 'grupo',
+          id: gid,
+          areas_pendentes: pend.areas_pendentes,
+        }
+      );
+    }
+  }
+
+  for (const sgId of subgrupoIds) {
+    const pendSg = pendingState.pendingSubgroups.get(sgId);
+    if (pendSg) {
+      throw new CatalogDomainError(
+        409,
+        `Operação bloqueada (${params.operacaoLabel}): o subgrupo ID ${sgId} (${pendSg.nome || pendSg.codigo || sgId}) possui sincronização pendente ou divergência persistente entre áreas. Execute a reconciliação do catálogo antes de prosseguir.`,
+        {
+          sincronizacao_pendente: true,
+          recuperavel: !pendSg.conflito,
+          entidade: 'subgrupo',
+          id: sgId,
+          areas_pendentes: pendSg.areas_pendentes,
+        }
+      );
+    }
+  }
+
+  // Verificação ao vivo nos bancos de áreas disponíveis para os registros envolvidos
+  const centralGruposMap = new Map<number, any>();
+  for (const gid of allGrupoIds) {
+    const gRow = central.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos WHERE id = ?').get(gid) as any;
+    if (gRow) centralGruposMap.set(gid, gRow);
+  }
+
+  const areas = getAllActiveAreas();
+  for (const area of areas) {
+    const sigla = area.sigla.toUpperCase();
+    if (!isAreaDbFileAvailable(area.arquivo_db)) {
+      throw new CatalogDomainError(
+        503,
+        `Operação bloqueada (${params.operacaoLabel}): o banco da área ${sigla} está indisponível para confirmar a consistência dos grupos/subgrupos referenciados.`,
+        { areas_indisponiveis: [sigla], sincronizacao_pendente: true }
+      );
+    }
+
+    const aDb = getAreaDb(area.sigla);
+    for (const [gid, cg] of centralGruposMap.entries()) {
+      const ag = aDb.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos WHERE id = ?').get(gid) as any;
+      if (
+        !ag ||
+        canonicalCompareKey(ag.codigo) !== canonicalCompareKey(cg.codigo) ||
+        canonicalCompareKey(ag.nome) !== canonicalCompareKey(cg.nome)
+      ) {
+        throw new CatalogDomainError(
+          409,
+          `Operação bloqueada (${params.operacaoLabel}): o grupo ID ${gid} (${cg.nome}) apresenta divergência entre o catálogo central e a área ${sigla}. Execute a reconciliação do catálogo antes de prosseguir.`,
+          {
+            sincronizacao_pendente: true,
+            recuperavel: true,
+            entidade: 'grupo',
+            id: gid,
+            areas_pendentes: [sigla],
+          }
+        );
+      }
+    }
+
+    for (const [sgId, csg] of centralSubgruposMap.entries()) {
+      const asg = aDb.prepare('SELECT id, grupo_id, codigo, nome, ativo FROM subgrupos_produtos WHERE id = ?').get(sgId) as any;
+      const cParent = csg.grupo_id !== null && csg.grupo_id !== undefined ? Number(csg.grupo_id) : null;
+      const aParent = asg && asg.grupo_id !== null && asg.grupo_id !== undefined ? Number(asg.grupo_id) : null;
+      if (
+        !asg ||
+        aParent !== cParent ||
+        canonicalCompareKey(asg.codigo) !== canonicalCompareKey(csg.codigo) ||
+        canonicalCompareKey(asg.nome) !== canonicalCompareKey(csg.nome)
+      ) {
+        throw new CatalogDomainError(
+          409,
+          `Operação bloqueada (${params.operacaoLabel}): o subgrupo ID ${sgId} (${csg.nome}) apresenta divergência entre o catálogo central e a área ${sigla}. Execute a reconciliação do catálogo antes de prosseguir.`,
+          {
+            sincronizacao_pendente: true,
+            recuperavel: true,
+            entidade: 'subgrupo',
+            id: sgId,
+            areas_pendentes: [sigla],
+          }
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Garante antes de cadastrar/reclassificar produtos que o grupo/subgrupo selecionado
+ * não possui sincronização pendente ou divergência entre áreas (Etapa 05 §4).
+ */
+export function assertCatalogClassificationReadyForProduct(
+  grupoId?: number | null,
+  subgrupoId?: number | null
+) {
+  const gIds = grupoId && Number.isInteger(Number(grupoId)) && Number(grupoId) > 0 ? [Number(grupoId)] : [];
+  const sgIds = subgrupoId && Number.isInteger(Number(subgrupoId)) && Number(subgrupoId) > 0 ? [Number(subgrupoId)] : [];
+  if (gIds.length === 0 && sgIds.length === 0) return;
+
+  assertCatalogEntitiesNotPendingOrDivergent({
+    grupoIds: gIds,
+    subgrupoIds: sgIds,
+    operacaoLabel: 'cadastro/classificação de produto',
+  });
+}
+
+function assertRequiredEditConcurrencyParams(
+  params: { expected_nome_anterior?: string; expected_codigo?: string | null },
+  current: { codigo?: string | null; nome: string },
+  entityLabel: string
+) {
+  if (
+    params.expected_nome_anterior === undefined ||
+    params.expected_nome_anterior === null ||
+    !normalizeCatalogText(params.expected_nome_anterior)
+  ) {
+    throw new CatalogDomainError(
+      400,
+      `O parâmetro expected_nome_anterior é obrigatório para validação de concorrência na edição de ${entityLabel}.`
+    );
+  }
+
+  if (params.expected_codigo === undefined) {
+    throw new CatalogDomainError(
+      400,
+      `O parâmetro expected_codigo é obrigatório para validação de concorrência na edição de ${entityLabel} (envie null explicitamente caso o registro antigo não possua código).`
+    );
+  }
+
+  if (params.expected_codigo !== null && typeof params.expected_codigo !== 'string') {
+    throw new CatalogDomainError(
+      400,
+      `Formato inválido para expected_codigo na edição de ${entityLabel}.`
+    );
+  }
+
+  const currentCodKey = canonicalCompareKey(current.codigo);
+  if (currentCodKey === '') {
+    if (params.expected_codigo !== null && canonicalCompareKey(params.expected_codigo) !== '') {
+      throw new CatalogDomainError(
+        409,
+        `Conflito de identidade/concorrência: o ${entityLabel} no catálogo central não possui código cadastrado (null), divergindo do código esperado ("${params.expected_codigo}").`
+      );
+    }
+  } else {
+    if (params.expected_codigo === null || canonicalCompareKey(params.expected_codigo) !== currentCodKey) {
+      throw new CatalogDomainError(
+        409,
+        `Conflito de identidade/concorrência: o código esperado (${params.expected_codigo ?? 'null'}) está desatualizado e não confere com o código oficial atual ("${current.codigo}").`
+      );
+    }
+  }
+
+  if (canonicalCompareKey(params.expected_nome_anterior) !== canonicalCompareKey(current.nome)) {
+    throw new CatalogDomainError(
+      409,
+      `Conflito de concorrência: este ${entityLabel} já foi modificado por outro usuário (nome atual: "${current.nome}", esperado: "${params.expected_nome_anterior}"). Recarregue a listagem e tente novamente.`
+    );
+  }
 }
 
 export function createGrupoProduto(params: {
@@ -924,6 +1317,7 @@ export function createGrupoProduto(params: {
   tipo_padrao?: string;
   idempotency_key?: string;
   _simulate_sync_failure_area?: string;
+  _simulate_compensation_failure?: boolean;
 }) {
   const { user, ip = '127.0.0.1', activeAreaSigla } = params;
   assertCatalogEditorRole(user, activeAreaSigla);
@@ -1005,7 +1399,7 @@ export function createGrupoProduto(params: {
     });
 
     const faultArea = getVerifiedFaultInjectionArea(params._simulate_sync_failure_area);
-    const syncRes = syncMirrorsToAllAreas({
+    const syncRes = syncGruposESubgruposToAllAreas({
       simulateFailureArea: faultArea || undefined,
     });
 
@@ -1024,35 +1418,180 @@ export function createGrupoProduto(params: {
       syncRes.skipped_unavailable.length > 0 ||
       missingSyncedAreas.length > 0
     ) {
-      if (areasDelivered.length === 0) {
-        // Nenhuma área recebeu o registro: compensa o catálogo central com segurança
+      // Etapa 05 §2: Nunca assumir areasDelivered.length === 0 como prova de ausência de gravações locais.
+      // Verifica registros, dependências e disponibilidade em TODAS as áreas antes de compensar o central.
+      let hasUncertainty =
+        syncRes.errors.length > 0 ||
+        syncRes.skipped_unavailable.length > 0;
+      let hasLocalWrittenOrDependency = false;
+      const localVerificationAreas: string[] = [];
+
+      try {
+        const centralSubCount = Number(
+          (central.prepare('SELECT COUNT(*) as c FROM subgrupos_produtos WHERE grupo_id = ?').get(novoId) as any)?.c || 0
+        );
+        if (centralSubCount > 0) hasLocalWrittenOrDependency = true;
+      } catch {
+        hasUncertainty = true;
+      }
+
+      for (const area of areas) {
+        const sigla = area.sigla.toUpperCase();
+        if (!isAreaDbFileAvailable(area.arquivo_db)) {
+          hasUncertainty = true;
+          continue;
+        }
+        try {
+          const aDb = getAreaDb(area.sigla);
+          const localById = aDb
+            .prepare('SELECT id, codigo, nome FROM grupos_produtos WHERE id = ?')
+            .get(novoId) as any;
+          if (
+            localById &&
+            canonicalCompareKey(localById.codigo) === canonicalCompareKey(codNorm) &&
+            canonicalCompareKey(localById.nome) === nomeNorm
+          ) {
+            hasLocalWrittenOrDependency = true;
+            localVerificationAreas.push(sigla);
+          }
+
+          const subDep = Number(
+            (aDb.prepare('SELECT COUNT(*) as c FROM subgrupos_produtos WHERE grupo_id = ?').get(novoId) as any)?.c || 0
+          );
+          const prodDep = Number(
+            (aDb.prepare('SELECT COUNT(*) as c FROM produtos WHERE grupo_id = ?').get(novoId) as any)?.c || 0
+          );
+          let lrDep = 0;
+          try {
+            lrDep = Number(
+              (aDb.prepare('SELECT COUNT(*) as c FROM listas_reposicao WHERE grupo_id = ?').get(novoId) as any)?.c || 0
+            );
+          } catch {}
+          if (subDep > 0 || prodDep > 0 || lrDep > 0) {
+            hasLocalWrittenOrDependency = true;
+            if (!localVerificationAreas.includes(sigla)) localVerificationAreas.push(sigla);
+          }
+        } catch {
+          hasUncertainty = true;
+        }
+      }
+
+      const canCompensateSafely =
+        areasDelivered.length === 0 &&
+        !hasUncertainty &&
+        !hasLocalWrittenOrDependency;
+
+      if (canCompensateSafely) {
+        const simCompFail = getVerifiedFaultInjectionFlag(params._simulate_compensation_failure);
+        let compErrorMsg: string | null = null;
         try {
           executeMultiDbTransaction([central], () => {
+            if (simCompFail) {
+              throw new Error('FALHA_SIMULADA_COMPENSACAO_CENTRAL');
+            }
             central.prepare('DELETE FROM grupos_produtos WHERE id = ?').run(novoId);
           });
         } catch (compErr: any) {
-          console.error('[createGrupoProduto] Falha na compensação central:', compErr?.message);
+          compErrorMsg = compErr?.message || 'Erro durante compensação central.';
+          console.error('[createGrupoProduto] Falha na compensação central:', compErrorMsg);
         }
 
-        const firstMsg =
-          relevantConflicts[0]?.motivo ||
-          syncRes.errors[0]?.motivo ||
-          syncRes.skipped_unavailable[0]?.motivo ||
-          'Falha ao sincronizar o novo grupo com as áreas operacionais.';
-        throw new CatalogDomainError(relevantConflicts.length > 0 ? 409 : 503, firstMsg, {
-          central_created: false,
-          rolled_back_central: true,
-          conflitos: relevantConflicts,
-          areas_com_erro: syncRes.errors,
-          areas_indisponiveis: syncRes.skipped_unavailable,
+        // Etapa 05 §1: Confirmar o estado real do registro no catálogo central antes de responder
+        const remainingCentral = central
+          .prepare('SELECT id, codigo, nome FROM grupos_produtos WHERE id = ?')
+          .get(novoId) as any;
+        const rolledBackConfirmed = !remainingCentral;
+
+        if (rolledBackConfirmed) {
+          const firstMsg =
+            relevantConflicts[0]?.motivo ||
+            syncRes.errors[0]?.motivo ||
+            syncRes.skipped_unavailable[0]?.motivo ||
+            'Falha ao sincronizar o novo grupo com as áreas operacionais.';
+          throw new CatalogDomainError(relevantConflicts.length > 0 ? 409 : 503, firstMsg, {
+            central_created: false,
+            rolled_back_central: true,
+            conflitos: relevantConflicts,
+            areas_com_erro: syncRes.errors,
+            areas_indisponiveis: syncRes.skipped_unavailable,
+          });
+        }
+
+        // Compensação falhou e registro permaneceu no banco central: registra pendência persistente e nunca retorna rolled_back_central: true
+        const recuperavelPosComp = relevantConflicts.length === 0;
+        recordPendingCatalogSync(central, user!, ip, activeAreaSigla, {
+          entidade: 'grupo',
+          id: novoId,
+          codigo: codNorm,
+          nome: nomeNorm,
+          areas_pendentes: missingSyncedAreas,
+          conflito: relevantConflicts.length > 0,
+          operacao: 'CRIACAO_GRUPO_COMPENSACAO_FALHOU',
+          motivo: compErrorMsg || 'Registro permaneceu no catálogo central após falha na compensação.',
         });
+
+        registrarLogAcesso(
+          user!,
+          ip,
+          'catalogo_sincronizacao_interrompida',
+          JSON.stringify({
+            operacao: 'CRIACAO_GRUPO',
+            entidade: 'grupo',
+            grupo_id: novoId,
+            codigo: codNorm,
+            nome: nomeNorm,
+            central_atualizado: true,
+            rolled_back_central: false,
+            compensacao_falhou: true,
+            erro_compensacao: compErrorMsg,
+            recuperavel: recuperavelPosComp,
+            areas_sincronizadas: areasDelivered,
+            areas_pendentes: missingSyncedAreas,
+            conflitos: relevantConflicts,
+          }),
+          activeAreaSigla
+        );
+
+        throw new CatalogDomainError(
+          500,
+          `Falha ao sincronizar o grupo ID ${novoId} e falha na compensação central (${compErrorMsg || 'registro preservado'}). O grupo permanece no catálogo central com pendência de sincronização.`,
+          {
+            central_created: true,
+            rolled_back_central: false,
+            compensacao_falhou: true,
+            sincronizacao_pendente: true,
+            recuperavel: recuperavelPosComp,
+            entidade: 'grupo',
+            id: novoId,
+            codigo: codNorm,
+            nome: nomeNorm,
+            areas_sincronizadas: areasDelivered,
+            areas_pendentes: missingSyncedAreas,
+            conflitos: relevantConflicts,
+            areas_com_erro: syncRes.errors,
+            areas_indisponiveis: syncRes.skipped_unavailable,
+          }
+        );
       }
 
+      // Entrega parcial, incerteza na verificação ou gravações/dependências locais existentes:
+      // preserva o cadastro central e registra sincronização pendente persistente.
       const recuperavel = relevantConflicts.length === 0;
       const errMsg =
         relevantConflicts.length > 0
-          ? `Grupo ID ${novoId} registrado no catálogo central e sincronizado em [${areasDelivered.join(', ')}], mas houve conflito ao propagar para [${missingSyncedAreas.join(', ')}]: ${relevantConflicts[0].motivo}`
-          : `Grupo ID ${novoId} registrado no catálogo central e propagado para [${areasDelivered.join(', ')}], mas a sincronização foi interrompida em [${missingSyncedAreas.join(', ')}]. Nenhuma sobrescrita foi aplicada; execute a reconciliação do catálogo para concluir.`;
+          ? `Grupo ID ${novoId} preservado no catálogo central com sincronização pendente, pois houve conflito ao propagar para [${missingSyncedAreas.join(', ')}]: ${relevantConflicts[0].motivo}`
+          : `Grupo ID ${novoId} preservado no catálogo central com sincronização pendente em [${missingSyncedAreas.join(', ')}]${localVerificationAreas.length > 0 ? ` (registros/dependências verificados em [${localVerificationAreas.join(', ')}])` : ''}. Nenhuma sobrescrita foi aplicada; execute a reconciliação do catálogo para concluir.`;
+
+      recordPendingCatalogSync(central, user!, ip, activeAreaSigla, {
+        entidade: 'grupo',
+        id: novoId,
+        codigo: codNorm,
+        nome: nomeNorm,
+        areas_pendentes: missingSyncedAreas,
+        conflito: relevantConflicts.length > 0,
+        operacao: 'CRIACAO_GRUPO',
+        motivo: errMsg,
+      });
 
       registrarLogAcesso(
         user!,
@@ -1065,8 +1604,11 @@ export function createGrupoProduto(params: {
           codigo: codNorm,
           nome: nomeNorm,
           central_atualizado: true,
+          rolled_back_central: false,
+          compensacao_omitida_por_integridade: true,
           recuperavel,
           areas_sincronizadas: areasDelivered,
+          areas_verificadas_com_registro_ou_dependencia: localVerificationAreas,
           areas_pendentes: missingSyncedAreas,
           areas_com_erro: syncRes.errors,
           conflitos: relevantConflicts,
@@ -1076,6 +1618,8 @@ export function createGrupoProduto(params: {
 
       throw new CatalogDomainError(relevantConflicts.length > 0 ? 409 : 503, errMsg, {
         central_created: true,
+        rolled_back_central: false,
+        sincronizacao_pendente: true,
         recuperavel,
         entidade: 'grupo',
         id: novoId,
@@ -1123,11 +1667,11 @@ export function updateGrupoProduto(params: {
   ip?: string;
   activeAreaSigla: string;
   id: number;
-  codigo?: string;
+  codigo?: string | null;
   nome?: string;
   tipo_padrao?: string;
   expected_nome_anterior?: string;
-  expected_codigo?: string;
+  expected_codigo?: string | null;
   idempotency_key?: string;
   _simulate_sync_failure_area?: string;
 }) {
@@ -1159,21 +1703,23 @@ export function updateGrupoProduto(params: {
       throw new CatalogDomainError(404, 'Grupo de produtos não encontrado.');
     }
 
-    const officialCodigo = normalizeCatalogText(existing.codigo);
-    if (!officialCodigo) {
-      throw new CatalogDomainError(
-        409,
-        `O grupo ID ${id} ("${existing.nome}") não possui código oficial cadastrado para validação segura de identidade entre as áreas.`
-      );
-    }
+    // Etapa 05 §5: expected_nome_anterior e expected_codigo obrigatórios (aceita null para código legado)
+    assertRequiredEditConcurrencyParams(
+      { expected_nome_anterior: params.expected_nome_anterior, expected_codigo: params.expected_codigo },
+      existing,
+      'grupo'
+    );
 
-    // Preservação estrita de ID e Código (§ Etapa 04)
-    if (params.codigo !== undefined && params.codigo !== null) {
-      const requestedCod = normalizeCatalogText(params.codigo);
-      if (!requestedCod) {
-        throw new CatalogDomainError(400, 'O código do grupo não pode ficar em branco.');
-      }
-      if (canonicalCompareKey(requestedCod) !== canonicalCompareKey(officialCodigo)) {
+    const officialCodigo: string | null =
+      existing.codigo !== null && existing.codigo !== undefined && normalizeCatalogText(existing.codigo) !== ''
+        ? normalizeCatalogText(existing.codigo)
+        : null;
+    const officialCodKey = canonicalCompareKey(officialCodigo);
+
+    // Preservação estrita de ID e Código (§ Etapa 04 / 05)
+    if (params.codigo !== undefined) {
+      const requestedCodKey = canonicalCompareKey(params.codigo);
+      if (requestedCodKey !== officialCodKey) {
         throw new CatalogDomainError(
           409,
           'A alteração do código do grupo permanece bloqueada. Apenas a renomeação e o ajuste do tipo padrão são permitidos, preservando o ID interno, o código oficial e os vínculos.'
@@ -1181,13 +1727,21 @@ export function updateGrupoProduto(params: {
       }
     }
 
-    if (params.expected_codigo !== undefined && params.expected_codigo !== null && String(params.expected_codigo).trim() !== '') {
-      if (canonicalCompareKey(params.expected_codigo) !== canonicalCompareKey(officialCodigo)) {
-        throw new CatalogDomainError(
-          409,
-          'Conflito de identidade/concorrência: o código informado não confere com o registro oficial no catálogo central.'
-        );
-      }
+    // Etapa 05 §4: Bloqueia operações dependentes de registros com sincronização pendente até reconciliação
+    const pendingState = getPendingCatalogSyncState(central);
+    const pendingSelf = pendingState.pendingGroups.get(id);
+    if (pendingSelf) {
+      throw new CatalogDomainError(
+        409,
+        `Operação bloqueada: o grupo ID ${id} ("${existing.nome}") possui sincronização pendente ou divergência persistente entre áreas. Execute a reconciliação do catálogo antes de realizar novas alterações.`,
+        {
+          sincronizacao_pendente: true,
+          recuperavel: !pendingSelf.conflito,
+          entidade: 'grupo',
+          id,
+          areas_pendentes: pendingSelf.areas_pendentes,
+        }
+      );
     }
 
     const validPriorNames = getValidPriorNamesForCatalogEntity(
@@ -1198,21 +1752,6 @@ export function updateGrupoProduto(params: {
       existing.nome
     );
     const existingNomeKey = canonicalCompareKey(existing.nome);
-
-    if (
-      params.expected_nome_anterior !== undefined &&
-      params.expected_nome_anterior !== null &&
-      String(params.expected_nome_anterior).trim() !== ''
-    ) {
-      const expPrevKey = canonicalCompareKey(params.expected_nome_anterior);
-      const isRecoveryRetry = existingNomeKey === nomeNorm && validPriorNames.has(expPrevKey);
-      if (expPrevKey !== existingNomeKey && !isRecoveryRetry) {
-        throw new CatalogDomainError(
-          409,
-          'Conflito de concorrência: este grupo já foi modificado por outro usuário antes da confirmação. Recarregue a listagem e tente novamente.'
-        );
-      }
-    }
 
     // Verifica disponibilidade dos bancos e permissões multiárea ANTES de gravar no banco central
     const impacto = getGrupoImpacto(id, activeAreaSigla);
@@ -1244,12 +1783,14 @@ export function updateGrupoProduto(params: {
       );
     }
 
-    const dupCodigo = allGroups.find((g) => canonicalCompareKey(g.codigo) === canonicalCompareKey(officialCodigo));
-    if (dupCodigo) {
-      throw new CatalogDomainError(
-        409,
-        `Conflito cadastral: já existe outro grupo no catálogo central com o código "${dupCodigo.codigo}" (${dupCodigo.nome}).`
-      );
+    if (officialCodKey !== '') {
+      const dupCodigo = allGroups.find((g) => canonicalCompareKey(g.codigo) === officialCodKey);
+      if (dupCodigo) {
+        throw new CatalogDomainError(
+          409,
+          `Conflito cadastral: já existe outro grupo no catálogo central com o código "${dupCodigo.codigo}" (${dupCodigo.nome}).`
+        );
+      }
     }
 
     const novoTipo: TipoProduto =
@@ -1270,10 +1811,10 @@ export function updateGrupoProduto(params: {
       if (localById) {
         const localCodKey = canonicalCompareKey(localById.codigo);
         const localNomeKey = canonicalCompareKey(localById.nome);
-        if (localCodKey !== canonicalCompareKey(officialCodigo)) {
+        if (localCodKey !== officialCodKey) {
           throw new CatalogDomainError(
             409,
-            `Conflito de identidade na área ${sigla} para o grupo ID ${id}: código local ("${localById.codigo || '-'}") diverge do código oficial ("${officialCodigo}"). Registro local preservado sem sobrescrita.`
+            `Conflito de identidade na área ${sigla} para o grupo ID ${id}: código local ("${localById.codigo || '-'}") diverge do código oficial ("${officialCodigo ?? 'null'}"). Registro local preservado sem sobrescrita.`
           );
         }
         if (!validPriorNames.has(localNomeKey) && localNomeKey !== nomeNorm) {
@@ -1292,33 +1833,32 @@ export function updateGrupoProduto(params: {
           `Conflito de nome na área ${sigla}: já existe o grupo "${localDupNome.nome}" (ID ${localDupNome.id}, Código ${localDupNome.codigo || '-'}). Operação bloqueada.`
         );
       }
-      const localDupCod = otherLocal.find((g) => canonicalCompareKey(g.codigo) === canonicalCompareKey(officialCodigo));
-      if (localDupCod) {
-        throw new CatalogDomainError(
-          409,
-          `Conflito de código na área ${sigla}: o código "${officialCodigo}" já está em uso pelo grupo "${localDupCod.nome}" (ID ${localDupCod.id}). Operação bloqueada.`
-        );
+      if (officialCodKey !== '') {
+        const localDupCod = otherLocal.find((g) => canonicalCompareKey(g.codigo) === officialCodKey);
+        if (localDupCod) {
+          throw new CatalogDomainError(
+            409,
+            `Conflito de código na área ${sigla}: o código "${officialCodigo}" já está em uso pelo grupo "${localDupCod.nome}" (ID ${localDupCod.id}). Operação bloqueada.`
+          );
+        }
       }
     }
 
-    // Fase 2: Commit oficial em transação única no banco central + registro de auditoria pendente de sincronização
+    // Fase 2: Commit oficial em transação única no banco central com revalidação de concorrência dentro da transação (§5)
     let centralChanged = false;
     executeMultiDbTransaction([central], () => {
       const current = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(id) as any;
       if (!current) {
         throw new CatalogDomainError(404, 'Grupo de produtos não encontrado durante a confirmação.');
       }
-      if (canonicalCompareKey(current.codigo) !== canonicalCompareKey(officialCodigo)) {
-        throw new CatalogDomainError(409, 'Conflito de concorrência: o código oficial do grupo foi alterado.');
-      }
-      const curNomeKey = canonicalCompareKey(current.nome);
-      if (curNomeKey !== existingNomeKey && curNomeKey !== nomeNorm) {
-        throw new CatalogDomainError(
-          409,
-          'Conflito de concorrência: este grupo foi alterado simultaneamente por outro usuário. Operação cancelada.'
-        );
-      }
 
+      assertRequiredEditConcurrencyParams(
+        { expected_nome_anterior: params.expected_nome_anterior, expected_codigo: params.expected_codigo },
+        current,
+        'grupo'
+      );
+
+      const curNomeKey = canonicalCompareKey(current.nome);
       const dupNow = central
         .prepare('SELECT id, nome FROM grupos_produtos WHERE id != ?')
         .all(id)
@@ -1361,6 +1901,16 @@ export function updateGrupoProduto(params: {
               tipo_padrao_novo: novoTipo,
             })
           );
+
+        recordPendingCatalogSync(central, user!, ip, activeAreaSigla, {
+          entidade: 'grupo',
+          id,
+          codigo: officialCodigo,
+          nome: nomeNorm,
+          areas_pendentes: areas.map((a) => a.sigla.toUpperCase()),
+          conflito: false,
+          operacao: 'EDICAO_GRUPO',
+        });
       }
     });
 
@@ -1408,18 +1958,20 @@ export function updateGrupoProduto(params: {
               `Conflito na área ${sigla}: o nome "${nomeNorm}" pertence ao grupo local ID ${dupOtherNome.id}.`
             );
           }
-          const dupOtherCod = otherLocal.find((g) => canonicalCompareKey(g.codigo) === canonicalCompareKey(officialCodigo));
-          if (dupOtherCod) {
-            throw new CatalogDomainError(
-              409,
-              `Conflito na área ${sigla}: o código "${officialCodigo}" pertence ao grupo local ID ${dupOtherCod.id}.`
-            );
+          if (officialCodKey !== '') {
+            const dupOtherCod = otherLocal.find((g) => canonicalCompareKey(g.codigo) === officialCodKey);
+            if (dupOtherCod) {
+              throw new CatalogDomainError(
+                409,
+                `Conflito na área ${sigla}: o código "${officialCodigo}" pertence ao grupo local ID ${dupOtherCod.id}.`
+              );
+            }
           }
 
           if (localById) {
             const localCodKey = canonicalCompareKey(localById.codigo);
             const localNomeKey = canonicalCompareKey(localById.nome);
-            if (localCodKey !== canonicalCompareKey(officialCodigo)) {
+            if (localCodKey !== officialCodKey) {
               throw new CatalogDomainError(
                 409,
                 `Conflito de identidade na área ${sigla} para o grupo ID ${id}: código divergente ("${localById.codigo || '-'}").`
@@ -1470,6 +2022,17 @@ export function updateGrupoProduto(params: {
       const hasConflict = failedAreas.some((f) => f.statusCode === 409);
       const allPending = [...failedAreas.map((f) => f.area_sigla), ...pendingAreas];
 
+      recordPendingCatalogSync(central, user!, ip, activeAreaSigla, {
+        entidade: 'grupo',
+        id,
+        codigo: officialCodigo,
+        nome: nomeNorm,
+        areas_pendentes: allPending,
+        conflito: hasConflict,
+        operacao: 'EDICAO_GRUPO',
+        motivo: failedAreas[0].motivo,
+      });
+
       registrarLogAcesso(
         user!,
         ip,
@@ -1496,6 +2059,7 @@ export function updateGrupoProduto(params: {
         {
           central_updated: true,
           central_changed_in_this_call: centralChanged,
+          sincronizacao_pendente: true,
           recuperavel: !hasConflict,
           entidade: 'grupo',
           id,
@@ -1509,6 +2073,14 @@ export function updateGrupoProduto(params: {
     }
 
     const updated = central.prepare('SELECT * FROM grupos_produtos WHERE id = ?').get(id) as any;
+
+    if (centralChanged) {
+      recordResolvedCatalogSync(central, user!, ip, activeAreaSigla, {
+        entidade: 'grupo',
+        id,
+        operacao: 'EDICAO_GRUPO',
+      });
+    }
 
     registrarLogAcesso(
       user!,
@@ -1706,6 +2278,7 @@ export function createSubgrupoProduto(params: {
   nome?: string;
   idempotency_key?: string;
   _simulate_sync_failure_area?: string;
+  _simulate_compensation_failure?: boolean;
 }) {
   const { user, ip = '127.0.0.1', activeAreaSigla } = params;
   assertCatalogEditorRole(user, activeAreaSigla);
@@ -1730,11 +2303,15 @@ export function createSubgrupoProduto(params: {
       if (!parentGroup || !parentGroup.ativo) {
         throw new CatalogDomainError(404, 'O grupo pai selecionado não existe ou está inativo.');
       }
+      // Etapa 05 §4: Bloqueia criação de subgrupo dependente de grupo pai com sincronização pendente ou divergente
+      assertCatalogEntitiesNotPendingOrDivergent({
+        grupoIds: [grupoId],
+        operacaoLabel: 'cadastro de subgrupo',
+      });
     }
 
     const allSubgroups = central.prepare('SELECT id, grupo_id, codigo, nome FROM subgrupos_produtos').all() as any[];
 
-    // Unicidade de nome dentro do mesmo grupo pai (ignorando caixa e espaços extras)
     const dupNome = allSubgroups.find(
       (s) => Number(s.grupo_id || 0) === Number(grupoId || 0) && canonicalCompareKey(s.nome) === nomeNorm
     );
@@ -1771,7 +2348,6 @@ export function createSubgrupoProduto(params: {
       );
     }
 
-    // Pré-validação em bancos de área para impedir inserção central conflitante
     for (const area of areas) {
       const aDb = getAreaDb(area.sigla);
       if (grupoId !== null) {
@@ -1814,7 +2390,7 @@ export function createSubgrupoProduto(params: {
     });
 
     const faultArea = getVerifiedFaultInjectionArea(params._simulate_sync_failure_area);
-    const syncRes = syncMirrorsToAllAreas({
+    const syncRes = syncGruposESubgruposToAllAreas({
       simulateFailureArea: faultArea || undefined,
     });
 
@@ -1835,34 +2411,165 @@ export function createSubgrupoProduto(params: {
       syncRes.skipped_unavailable.length > 0 ||
       missingSyncedAreas.length > 0
     ) {
-      if (areasDelivered.length === 0) {
+      let hasUncertainty =
+        syncRes.errors.length > 0 ||
+        syncRes.skipped_unavailable.length > 0;
+      let hasLocalWrittenOrDependency = false;
+      const localVerificationAreas: string[] = [];
+
+      for (const area of areas) {
+        const sigla = area.sigla.toUpperCase();
+        if (!isAreaDbFileAvailable(area.arquivo_db)) {
+          hasUncertainty = true;
+          continue;
+        }
+        try {
+          const aDb = getAreaDb(area.sigla);
+          const localById = aDb
+            .prepare('SELECT id, grupo_id, codigo, nome FROM subgrupos_produtos WHERE id = ?')
+            .get(novoId) as any;
+          const localParentId =
+            localById && localById.grupo_id !== null && localById.grupo_id !== undefined
+              ? Number(localById.grupo_id)
+              : null;
+          if (
+            localById &&
+            localParentId === grupoId &&
+            canonicalCompareKey(localById.codigo) === canonicalCompareKey(codNorm) &&
+            canonicalCompareKey(localById.nome) === nomeNorm
+          ) {
+            hasLocalWrittenOrDependency = true;
+            localVerificationAreas.push(sigla);
+          }
+
+          const prodDep = Number(
+            (aDb.prepare('SELECT COUNT(*) as c FROM produtos WHERE subgrupo_id = ?').get(novoId) as any)?.c || 0
+          );
+          if (prodDep > 0) {
+            hasLocalWrittenOrDependency = true;
+            if (!localVerificationAreas.includes(sigla)) localVerificationAreas.push(sigla);
+          }
+        } catch {
+          hasUncertainty = true;
+        }
+      }
+
+      const canCompensateSafely =
+        areasDelivered.length === 0 &&
+        !hasUncertainty &&
+        !hasLocalWrittenOrDependency;
+
+      if (canCompensateSafely) {
+        const simCompFail = getVerifiedFaultInjectionFlag(params._simulate_compensation_failure);
+        let compErrorMsg: string | null = null;
         try {
           executeMultiDbTransaction([central], () => {
+            if (simCompFail) {
+              throw new Error('FALHA_SIMULADA_COMPENSACAO_CENTRAL');
+            }
             central.prepare('DELETE FROM subgrupos_produtos WHERE id = ?').run(novoId);
           });
         } catch (compErr: any) {
-          console.error('[createSubgrupoProduto] Falha na compensação central:', compErr?.message);
+          compErrorMsg = compErr?.message || 'Erro durante compensação central.';
+          console.error('[createSubgrupoProduto] Falha na compensação central:', compErrorMsg);
         }
 
-        const firstMsg =
-          relevantConflicts[0]?.motivo ||
-          syncRes.errors[0]?.motivo ||
-          syncRes.skipped_unavailable[0]?.motivo ||
-          'Falha ao sincronizar o novo subgrupo com as áreas operacionais.';
-        throw new CatalogDomainError(relevantConflicts.length > 0 ? 409 : 503, firstMsg, {
-          central_created: false,
-          rolled_back_central: true,
-          conflitos: relevantConflicts,
-          areas_com_erro: syncRes.errors,
-          areas_indisponiveis: syncRes.skipped_unavailable,
+        const remainingCentral = central
+          .prepare('SELECT id, codigo, nome FROM subgrupos_produtos WHERE id = ?')
+          .get(novoId) as any;
+        const rolledBackConfirmed = !remainingCentral;
+
+        if (rolledBackConfirmed) {
+          const firstMsg =
+            relevantConflicts[0]?.motivo ||
+            syncRes.errors[0]?.motivo ||
+            syncRes.skipped_unavailable[0]?.motivo ||
+            'Falha ao sincronizar o novo subgrupo com as áreas operacionais.';
+          throw new CatalogDomainError(relevantConflicts.length > 0 ? 409 : 503, firstMsg, {
+            central_created: false,
+            rolled_back_central: true,
+            conflitos: relevantConflicts,
+            areas_com_erro: syncRes.errors,
+            areas_indisponiveis: syncRes.skipped_unavailable,
+          });
+        }
+
+        const recuperavelPosComp = relevantConflicts.length === 0;
+        recordPendingCatalogSync(central, user!, ip, activeAreaSigla, {
+          entidade: 'subgrupo',
+          id: novoId,
+          grupo_id: grupoId,
+          codigo: codNorm,
+          nome: nomeNorm,
+          areas_pendentes: missingSyncedAreas,
+          conflito: relevantConflicts.length > 0,
+          operacao: 'CRIACAO_SUBGRUPO_COMPENSACAO_FALHOU',
+          motivo: compErrorMsg || 'Registro permaneceu no catálogo central após falha na compensação.',
         });
+
+        registrarLogAcesso(
+          user!,
+          ip,
+          'catalogo_sincronizacao_interrompida',
+          JSON.stringify({
+            operacao: 'CRIACAO_SUBGRUPO',
+            entidade: 'subgrupo',
+            subgrupo_id: novoId,
+            grupo_id: grupoId,
+            codigo: codNorm,
+            nome: nomeNorm,
+            central_atualizado: true,
+            rolled_back_central: false,
+            compensacao_falhou: true,
+            erro_compensacao: compErrorMsg,
+            recuperavel: recuperavelPosComp,
+            areas_sincronizadas: areasDelivered,
+            areas_pendentes: missingSyncedAreas,
+            conflitos: relevantConflicts,
+          }),
+          activeAreaSigla
+        );
+
+        throw new CatalogDomainError(
+          500,
+          `Falha ao sincronizar o subgrupo ID ${novoId} e falha na compensação central (${compErrorMsg || 'registro preservado'}). O subgrupo permanece no catálogo central com pendência de sincronização.`,
+          {
+            central_created: true,
+            rolled_back_central: false,
+            compensacao_falhou: true,
+            sincronizacao_pendente: true,
+            recuperavel: recuperavelPosComp,
+            entidade: 'subgrupo',
+            id: novoId,
+            grupo_id: grupoId,
+            codigo: codNorm,
+            nome: nomeNorm,
+            areas_sincronizadas: areasDelivered,
+            areas_pendentes: missingSyncedAreas,
+            conflitos: relevantConflicts,
+            areas_com_erro: syncRes.errors,
+            areas_indisponiveis: syncRes.skipped_unavailable,
+          }
+        );
       }
 
       const recuperavel = relevantConflicts.length === 0;
       const errMsg =
         relevantConflicts.length > 0
-          ? `Subgrupo ID ${novoId} registrado no catálogo central e sincronizado em [${areasDelivered.join(', ')}], mas houve conflito ao propagar para [${missingSyncedAreas.join(', ')}]: ${relevantConflicts[0].motivo}`
-          : `Subgrupo ID ${novoId} registrado no catálogo central e propagado para [${areasDelivered.join(', ')}], mas a sincronização foi interrompida em [${missingSyncedAreas.join(', ')}]. Nenhuma sobrescrita foi aplicada; execute a reconciliação do catálogo para concluir.`;
+          ? `Subgrupo ID ${novoId} preservado no catálogo central com sincronização pendente, pois houve conflito ao propagar para [${missingSyncedAreas.join(', ')}]: ${relevantConflicts[0].motivo}`
+          : `Subgrupo ID ${novoId} preservado no catálogo central com sincronização pendente em [${missingSyncedAreas.join(', ')}]${localVerificationAreas.length > 0 ? ` (registros/dependências verificados em [${localVerificationAreas.join(', ')}])` : ''}. Nenhuma sobrescrita foi aplicada; execute a reconciliação do catálogo para concluir.`;
+
+      recordPendingCatalogSync(central, user!, ip, activeAreaSigla, {
+        entidade: 'subgrupo',
+        id: novoId,
+        grupo_id: grupoId,
+        codigo: codNorm,
+        nome: nomeNorm,
+        areas_pendentes: missingSyncedAreas,
+        conflito: relevantConflicts.length > 0,
+        operacao: 'CRIACAO_SUBGRUPO',
+        motivo: errMsg,
+      });
 
       registrarLogAcesso(
         user!,
@@ -1876,8 +2583,11 @@ export function createSubgrupoProduto(params: {
           codigo: codNorm,
           nome: nomeNorm,
           central_atualizado: true,
+          rolled_back_central: false,
+          compensacao_omitida_por_integridade: true,
           recuperavel,
           areas_sincronizadas: areasDelivered,
+          areas_verificadas_com_registro_ou_dependencia: localVerificationAreas,
           areas_pendentes: missingSyncedAreas,
           areas_com_erro: syncRes.errors,
           conflitos: relevantConflicts,
@@ -1887,6 +2597,8 @@ export function createSubgrupoProduto(params: {
 
       throw new CatalogDomainError(relevantConflicts.length > 0 ? 409 : 503, errMsg, {
         central_created: true,
+        rolled_back_central: false,
+        sincronizacao_pendente: true,
         recuperavel,
         entidade: 'subgrupo',
         id: novoId,
@@ -1944,10 +2656,10 @@ export function updateSubgrupoProduto(params: {
   activeAreaSigla: string;
   id: number;
   grupo_id?: number | null;
-  codigo?: string;
+  codigo?: string | null;
   nome?: string;
   expected_nome_anterior?: string;
-  expected_codigo?: string;
+  expected_codigo?: string | null;
   idempotency_key?: string;
   _simulate_sync_failure_area?: string;
 }) {
@@ -1978,10 +2690,17 @@ export function updateSubgrupoProduto(params: {
       throw new CatalogDomainError(404, 'Subgrupo de produtos não encontrado.');
     }
 
+    // Etapa 05 §5: expected_nome_anterior e expected_codigo obrigatórios (aceita null para código legado)
+    assertRequiredEditConcurrencyParams(
+      { expected_nome_anterior: params.expected_nome_anterior, expected_codigo: params.expected_codigo },
+      existing,
+      'subgrupo'
+    );
+
     const currentGrupoId =
       existing.grupo_id === null || existing.grupo_id === undefined ? null : Number(existing.grupo_id);
 
-    // Regra §4 / Etapa 04: A alteração de grupo pai permanece estritamente bloqueada na edição simples
+    // Regra §4 / Etapa 04 / 05: A alteração de grupo pai permanece estritamente bloqueada na edição simples
     if (params.grupo_id !== undefined) {
       const requestedGrupoId =
         params.grupo_id === null || String(params.grupo_id).trim() === '' ? null : Number(params.grupo_id);
@@ -1994,21 +2713,16 @@ export function updateSubgrupoProduto(params: {
       }
     }
 
-    const officialCodigo = normalizeCatalogText(existing.codigo);
-    if (!officialCodigo) {
-      throw new CatalogDomainError(
-        409,
-        `O subgrupo ID ${id} ("${existing.nome}") não possui código oficial cadastrado para validação segura de identidade entre as áreas.`
-      );
-    }
+    const officialCodigo: string | null =
+      existing.codigo !== null && existing.codigo !== undefined && normalizeCatalogText(existing.codigo) !== ''
+        ? normalizeCatalogText(existing.codigo)
+        : null;
+    const officialCodKey = canonicalCompareKey(officialCodigo);
 
-    // Preservação estrita de ID e Código (§ Etapa 04)
-    if (params.codigo !== undefined && params.codigo !== null) {
-      const requestedCod = normalizeCatalogText(params.codigo);
-      if (!requestedCod) {
-        throw new CatalogDomainError(400, 'O código do subgrupo não pode ficar em branco.');
-      }
-      if (canonicalCompareKey(requestedCod) !== canonicalCompareKey(officialCodigo)) {
+    // Preservação estrita de ID e Código
+    if (params.codigo !== undefined) {
+      const requestedCodKey = canonicalCompareKey(params.codigo);
+      if (requestedCodKey !== officialCodKey) {
         throw new CatalogDomainError(
           409,
           'A alteração do código do subgrupo permanece bloqueada. Apenas a renomeação é permitida, preservando o ID interno, o código oficial e os vínculos.'
@@ -2016,11 +2730,35 @@ export function updateSubgrupoProduto(params: {
       }
     }
 
-    if (params.expected_codigo !== undefined && params.expected_codigo !== null && String(params.expected_codigo).trim() !== '') {
-      if (canonicalCompareKey(params.expected_codigo) !== canonicalCompareKey(officialCodigo)) {
+    // Etapa 05 §4: Bloqueia edição de subgrupo com sincronização pendente (dele ou do grupo pai) até reconciliação
+    const pendingState = getPendingCatalogSyncState(central);
+    const pendingSg = pendingState.pendingSubgroups.get(id);
+    if (pendingSg) {
+      throw new CatalogDomainError(
+        409,
+        `Operação bloqueada: o subgrupo ID ${id} ("${existing.nome}") possui sincronização pendente ou divergência persistente entre áreas. Execute a reconciliação do catálogo antes de realizar novas alterações.`,
+        {
+          sincronizacao_pendente: true,
+          recuperavel: !pendingSg.conflito,
+          entidade: 'subgrupo',
+          id,
+          areas_pendentes: pendingSg.areas_pendentes,
+        }
+      );
+    }
+    if (currentGrupoId !== null) {
+      const pendingParent = pendingState.pendingGroups.get(currentGrupoId);
+      if (pendingParent) {
         throw new CatalogDomainError(
           409,
-          'Conflito de identidade/concorrência: o código informado não confere com o registro oficial do subgrupo no catálogo central.'
+          `Operação bloqueada: o grupo pai ID ${currentGrupoId} ("${existing.grupo_nome || pendingParent.nome}") possui sincronização pendente entre áreas. Execute a reconciliação do catálogo antes de alterar este subgrupo.`,
+          {
+            sincronizacao_pendente: true,
+            recuperavel: !pendingParent.conflito,
+            entidade: 'grupo',
+            id: currentGrupoId,
+            areas_pendentes: pendingParent.areas_pendentes,
+          }
         );
       }
     }
@@ -2034,21 +2772,6 @@ export function updateSubgrupoProduto(params: {
       currentGrupoId
     );
     const existingNomeKey = canonicalCompareKey(existing.nome);
-
-    if (
-      params.expected_nome_anterior !== undefined &&
-      params.expected_nome_anterior !== null &&
-      String(params.expected_nome_anterior).trim() !== ''
-    ) {
-      const expPrevKey = canonicalCompareKey(params.expected_nome_anterior);
-      const isRecoveryRetry = existingNomeKey === nomeNorm && validPriorNames.has(expPrevKey);
-      if (expPrevKey !== existingNomeKey && !isRecoveryRetry) {
-        throw new CatalogDomainError(
-          409,
-          'Conflito de concorrência: este subgrupo já foi modificado por outro usuário antes da confirmação. Recarregue a listagem e tente novamente.'
-        );
-      }
-    }
 
     const areas = getAllActiveAreas();
     const unavailableAreas: string[] = [];
@@ -2096,12 +2819,14 @@ export function updateSubgrupoProduto(params: {
       );
     }
 
-    const dupCodigo = otherSubgroups.find((s) => canonicalCompareKey(s.codigo) === canonicalCompareKey(officialCodigo));
-    if (dupCodigo) {
-      throw new CatalogDomainError(
-        409,
-        `Conflito cadastral: já existe outro subgrupo no catálogo central com o código "${dupCodigo.codigo}" (${dupCodigo.nome}).`
-      );
+    if (officialCodKey !== '') {
+      const dupCodigo = otherSubgroups.find((s) => canonicalCompareKey(s.codigo) === officialCodKey);
+      if (dupCodigo) {
+        throw new CatalogDomainError(
+          409,
+          `Conflito cadastral: já existe outro subgrupo no catálogo central com o código "${dupCodigo.codigo}" (${dupCodigo.nome}).`
+        );
+      }
     }
 
     // Pré-validação completa em TODAS as áreas ativas ANTES de qualquer gravação no banco central
@@ -2156,10 +2881,10 @@ export function updateSubgrupoProduto(params: {
         const localCodKey = canonicalCompareKey(localById.codigo);
         const localNomeKey = canonicalCompareKey(localById.nome);
 
-        if (localParent !== currentGrupoId || localCodKey !== canonicalCompareKey(officialCodigo)) {
+        if (localParent !== currentGrupoId || localCodKey !== officialCodKey) {
           throw new CatalogDomainError(
             409,
-            `Conflito de identidade na área ${sigla} para o subgrupo ID ${id}: local (grupo=${localParent}, ${localById.codigo || '-'}) diverge do catálogo central (grupo=${currentGrupoId}, ${officialCodigo}). Registro local preservado sem sobrescrita.`
+            `Conflito de identidade na área ${sigla} para o subgrupo ID ${id}: local (grupo=${localParent}, ${localById.codigo || '-'}) diverge do catálogo central (grupo=${currentGrupoId}, ${officialCodigo ?? 'null'}). Registro local preservado sem sobrescrita.`
           );
         }
 
@@ -2185,34 +2910,37 @@ export function updateSubgrupoProduto(params: {
           `Conflito de nome na área ${sigla}: já existe o subgrupo "${localDupNome.nome}" (ID ${localDupNome.id}) neste grupo. Operação bloqueada.`
         );
       }
-      const localDupCod = otherLocal.find((s) => canonicalCompareKey(s.codigo) === canonicalCompareKey(officialCodigo));
-      if (localDupCod) {
-        throw new CatalogDomainError(
-          409,
-          `Conflito de código na área ${sigla}: o código "${officialCodigo}" já pertence ao subgrupo "${localDupCod.nome}" (ID ${localDupCod.id}). Operação bloqueada.`
-        );
+      if (officialCodKey !== '') {
+        const localDupCod = otherLocal.find((s) => canonicalCompareKey(s.codigo) === officialCodKey);
+        if (localDupCod) {
+          throw new CatalogDomainError(
+            409,
+            `Conflito de código na área ${sigla}: o código "${officialCodigo}" já pertence ao subgrupo "${localDupCod.nome}" (ID ${localDupCod.id}). Operação bloqueada.`
+          );
+        }
       }
     }
 
-    // Fase 2: Commit oficial em transação única no banco central + registro de auditoria pendente de sincronização
+    // Fase 2: Commit oficial em transação única no banco central com validação de concorrência dentro da transação (§5)
     let centralChanged = false;
     executeMultiDbTransaction([central], () => {
       const current = central.prepare('SELECT * FROM subgrupos_produtos WHERE id = ?').get(id) as any;
       if (!current) {
         throw new CatalogDomainError(404, 'Subgrupo de produtos não encontrado durante a confirmação.');
       }
+
+      assertRequiredEditConcurrencyParams(
+        { expected_nome_anterior: params.expected_nome_anterior, expected_codigo: params.expected_codigo },
+        current,
+        'subgrupo'
+      );
+
       const curParent = current.grupo_id !== null && current.grupo_id !== undefined ? Number(current.grupo_id) : null;
-      if (curParent !== currentGrupoId || canonicalCompareKey(current.codigo) !== canonicalCompareKey(officialCodigo)) {
-        throw new CatalogDomainError(409, 'Conflito de concorrência: identidade oficial do subgrupo foi alterada.');
-      }
-      const curNomeKey = canonicalCompareKey(current.nome);
-      if (curNomeKey !== existingNomeKey && curNomeKey !== nomeNorm) {
-        throw new CatalogDomainError(
-          409,
-          'Conflito de concorrência: este subgrupo foi alterado simultaneamente por outro usuário. Operação cancelada.'
-        );
+      if (curParent !== currentGrupoId) {
+        throw new CatalogDomainError(409, 'Conflito de concorrência: o grupo pai oficial do subgrupo foi alterado.');
       }
 
+      const curNomeKey = canonicalCompareKey(current.nome);
       const dupNow = central
         .prepare('SELECT id, grupo_id, nome FROM subgrupos_produtos WHERE id != ?')
         .all(id)
@@ -2253,6 +2981,17 @@ export function updateSubgrupoProduto(params: {
               nome_novo: nomeNorm,
             })
           );
+
+        recordPendingCatalogSync(central, user!, ip, activeAreaSigla, {
+          entidade: 'subgrupo',
+          id,
+          grupo_id: currentGrupoId,
+          codigo: officialCodigo,
+          nome: nomeNorm,
+          areas_pendentes: areas.map((a) => a.sigla.toUpperCase()),
+          conflito: false,
+          operacao: 'EDICAO_SUBGRUPO',
+        });
       }
     });
 
@@ -2340,12 +3079,14 @@ export function updateSubgrupoProduto(params: {
               `Conflito de nome na área ${sigla}: subgrupo "${dupOtherNome.nome}" (ID ${dupOtherNome.id}).`
             );
           }
-          const dupOtherCod = otherLocal.find((s) => canonicalCompareKey(s.codigo) === canonicalCompareKey(officialCodigo));
-          if (dupOtherCod) {
-            throw new CatalogDomainError(
-              409,
-              `Conflito de código na área ${sigla}: código "${officialCodigo}" pertence ao subgrupo ID ${dupOtherCod.id}.`
-            );
+          if (officialCodKey !== '') {
+            const dupOtherCod = otherLocal.find((s) => canonicalCompareKey(s.codigo) === officialCodKey);
+            if (dupOtherCod) {
+              throw new CatalogDomainError(
+                409,
+                `Conflito de código na área ${sigla}: código "${officialCodigo}" pertence ao subgrupo ID ${dupOtherCod.id}.`
+              );
+            }
           }
 
           const localById = aDb
@@ -2357,7 +3098,7 @@ export function updateSubgrupoProduto(params: {
               localById.grupo_id !== null && localById.grupo_id !== undefined ? Number(localById.grupo_id) : null;
             const localCodKey = canonicalCompareKey(localById.codigo);
             const localNomeKey = canonicalCompareKey(localById.nome);
-            if (localParent !== currentGrupoId || localCodKey !== canonicalCompareKey(officialCodigo)) {
+            if (localParent !== currentGrupoId || localCodKey !== officialCodKey) {
               throw new CatalogDomainError(
                 409,
                 `Conflito de identidade na área ${sigla} para o subgrupo ID ${id}. Registro local preservado.`
@@ -2421,6 +3162,18 @@ export function updateSubgrupoProduto(params: {
       const hasConflict = failedAreas.some((f) => f.statusCode === 409);
       const allPending = [...failedAreas.map((f) => f.area_sigla), ...pendingAreas];
 
+      recordPendingCatalogSync(central, user!, ip, activeAreaSigla, {
+        entidade: 'subgrupo',
+        id,
+        grupo_id: currentGrupoId,
+        codigo: officialCodigo,
+        nome: nomeNorm,
+        areas_pendentes: allPending,
+        conflito: hasConflict,
+        operacao: 'EDICAO_SUBGRUPO',
+        motivo: failedAreas[0].motivo,
+      });
+
       registrarLogAcesso(
         user!,
         ip,
@@ -2448,6 +3201,7 @@ export function updateSubgrupoProduto(params: {
         {
           central_updated: true,
           central_changed_in_this_call: centralChanged,
+          sincronizacao_pendente: true,
           recuperavel: !hasConflict,
           entidade: 'subgrupo',
           id,
@@ -2469,6 +3223,14 @@ export function updateSubgrupoProduto(params: {
         WHERE sg.id = ?
       `)
       .get(id) as any;
+
+    if (centralChanged) {
+      recordResolvedCatalogSync(central, user!, ip, activeAreaSigla, {
+        entidade: 'subgrupo',
+        id,
+        operacao: 'EDICAO_SUBGRUPO',
+      });
+    }
 
     registrarLogAcesso(
       user!,
@@ -3000,6 +3762,13 @@ export function transferirProdutosGrupo(params: {
         );
       }
     }
+
+    // Etapa 05 §4: Bloqueia transferência envolvendo grupo/subgrupo com sincronização pendente ou divergente até reconciliação
+    assertCatalogEntitiesNotPendingOrDivergent({
+      grupoIds: [grupoOrigemId, grupoDestinoId],
+      subgrupoIds: subgrupoDestinoId !== null ? [subgrupoDestinoId] : [],
+      operacaoLabel: 'transferência de produtos',
+    });
 
     // Validação estrita e obrigatória de expected_versions para TODOS os produtos selecionados (§5 / Etapa 03)
     const SIGNATURE_REGEX = /^(\d+):(null|\d+):(null|\d+)$/;
@@ -4299,6 +5068,8 @@ export function getCatalogDiagnostics(
   const offset = (page - 1) * pageSize;
   const pagedDivergencias = filteredDivergencias.slice(offset, offset + pageSize);
 
+  const pendingSyncState = getPendingCatalogSyncState(central);
+
   return {
     somente_leitura: true,
     total_divergencias: allDivergencias.length,
@@ -4307,6 +5078,7 @@ export function getCatalogDiagnostics(
     areas_analisadas: areasAnalisadas,
     areas_indisponiveis: areasIndisponiveis,
     areas_sem_permissao: areasSemPermissao,
+    pendencias_persistentes: pendingSyncState.items,
     resumo_por_tipo: resumoPorTipo,
     paginacao: {
       total: totalFiltered,
@@ -4318,10 +5090,53 @@ export function getCatalogDiagnostics(
   };
 }
 
+function isCatalogEntityConvergedAcrossAllAreas(
+  central: ReturnType<typeof getCentralDb>,
+  areas: ReturnType<typeof getAllActiveAreas>,
+  item: PendingCatalogSyncItem
+): boolean {
+  if (item.entidade === 'grupo') {
+    const cg = central.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos WHERE id = ?').get(item.id) as any;
+    if (!cg) return true;
+    for (const area of areas) {
+      if (!isAreaDbFileAvailable(area.arquivo_db)) return false;
+      const aDb = getAreaDb(area.sigla);
+      const ag = aDb.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos WHERE id = ?').get(item.id) as any;
+      if (
+        !ag ||
+        canonicalCompareKey(ag.codigo) !== canonicalCompareKey(cg.codigo) ||
+        canonicalCompareKey(ag.nome) !== canonicalCompareKey(cg.nome)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const csg = central.prepare('SELECT id, grupo_id, codigo, nome, ativo FROM subgrupos_produtos WHERE id = ?').get(item.id) as any;
+  if (!csg) return true;
+  const cParent = csg.grupo_id !== null && csg.grupo_id !== undefined ? Number(csg.grupo_id) : null;
+  for (const area of areas) {
+    if (!isAreaDbFileAvailable(area.arquivo_db)) return false;
+    const aDb = getAreaDb(area.sigla);
+    const asg = aDb.prepare('SELECT id, grupo_id, codigo, nome, ativo FROM subgrupos_produtos WHERE id = ?').get(item.id) as any;
+    const aParent = asg && asg.grupo_id !== null && asg.grupo_id !== undefined ? Number(asg.grupo_id) : null;
+    if (
+      !asg ||
+      aParent !== cParent ||
+      canonicalCompareKey(asg.codigo) !== canonicalCompareKey(csg.codigo) ||
+      canonicalCompareKey(asg.nome) !== canonicalCompareKey(csg.nome)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Reconcilia de forma idempotente e recuperável os espelhos de grupos e subgrupos das áreas
- * operacionais a partir do catálogo oficial no banco central (Etapa 04).
- * Nunca sobrescreve divergências não autorizadas e nunca retorna falso positivo de sucesso.
+ * Reconcilia de forma idempotente e recuperável EXCLUSIVAMENTE os espelhos de grupos e subgrupos
+ * das áreas operacionais a partir do catálogo oficial no banco central, em transação individual por área
+ * e sem gravar usuários, centros de custo ou outros cadastros (Etapa 05 §3 e §4).
  */
 export function reconciliarCatalogoComAreas(params: {
   user: UserSession | null;
@@ -4334,6 +5149,7 @@ export function reconciliarCatalogoComAreas(params: {
   assertCatalogEditorRole(user, activeAreaSigla);
 
   return runSerializedCatalogMutation(params.idempotency_key, 'reconciliar_catalogo', () => {
+    const central = getCentralDb();
     const areas = getAllActiveAreas();
     const unauthorizedAreas = areas
       .map((a) => a.sigla.toUpperCase())
@@ -4359,10 +5175,19 @@ export function reconciliarCatalogoComAreas(params: {
       );
     }
 
+    const pendingBefore = getPendingCatalogSyncState(central);
     const faultArea = getVerifiedFaultInjectionArea(params._simulate_sync_failure_area);
-    const syncRes = syncMirrorsToAllAreas({
+    const syncRes = syncGruposESubgruposToAllAreas({
       simulateFailureArea: faultArea || undefined,
     });
+
+    // Resolve apenas as pendências que efetivamente convergiram em todas as áreas ativas
+    const resolvedKeys: string[] = [];
+    for (const item of pendingBefore.items) {
+      if (isCatalogEntityConvergedAcrossAllAreas(central, areas, item)) {
+        resolvedKeys.push(`${item.entidade}:${item.id}`);
+      }
+    }
 
     const missingSynced = areas
       .map((a) => a.sigla.toUpperCase())
@@ -4374,6 +5199,13 @@ export function reconciliarCatalogoComAreas(params: {
       syncRes.skipped_unavailable.length > 0 ||
       missingSynced.length > 0
     ) {
+      if (resolvedKeys.length > 0) {
+        recordResolvedCatalogSync(central, user!, ip, activeAreaSigla, {
+          resolved_keys: resolvedKeys,
+          operacao: 'RECONCILIACAO_PARCIAL_CATALOGO',
+        });
+      }
+
       const hasConflicts = syncRes.conflicts.length > 0;
       const hasErrors = syncRes.errors.length > 0 || syncRes.skipped_unavailable.length > 0 || missingSynced.length > 0;
       const statusCode = hasConflicts && !hasErrors ? 409 : hasErrors ? 503 : 409;
@@ -4395,6 +5227,7 @@ export function reconciliarCatalogoComAreas(params: {
           areas_com_erro: syncRes.errors,
           areas_indisponiveis: syncRes.skipped_unavailable,
           conflitos: syncRes.conflicts,
+          pendencias_resolvidas: resolvedKeys,
         }),
         activeAreaSigla
       );
@@ -4413,22 +5246,32 @@ export function reconciliarCatalogoComAreas(params: {
       );
     }
 
+    recordResolvedCatalogSync(central, user!, ip, activeAreaSigla, {
+      resolved_all: true,
+      resolved_keys: resolvedKeys,
+      operacao: 'RECONCILIACAO_CATALOGO',
+    });
+
     registrarLogAcesso(
       user!,
       ip,
       'catalogo_reconciliacao_espelhos',
       JSON.stringify({
         operacao: 'RECONCILIACAO_CATALOGO',
+        somente_grupos_e_subgrupos: true,
         areas_sincronizadas: syncRes.synced_areas,
+        pendencias_resolvidas: resolvedKeys,
       }),
       activeAreaSigla
     );
 
     return {
       success: true,
+      somente_grupos_e_subgrupos: true,
       areas_sincronizadas: syncRes.synced_areas,
+      pendencias_resolvidas: resolvedKeys,
       timestamp: new Date().toISOString(),
-      message: `Catálogo oficial reconciliado com sucesso entre as áreas: ${syncRes.synced_areas.join(', ')}.`,
+      message: `Catálogo oficial de grupos e subgrupos reconciliado com sucesso entre as áreas: ${syncRes.synced_areas.join(', ')}.`,
     };
   });
 }

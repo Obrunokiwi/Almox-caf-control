@@ -1553,7 +1553,6 @@ export function getValidPriorNamesForCatalogEntity(
   const currentNomeKey = normalizeMirrorKey(currentNome);
   const currentCodKey = normalizeMirrorKey(currentCodigo);
   if (currentNomeKey) valid.add(currentNomeKey);
-  if (!currentCodKey) return valid;
 
   try {
     const actions =
@@ -1577,8 +1576,14 @@ export function getValidPriorNamesForCatalogEntity(
         const rowId = Number(entidade === 'grupo' ? (d.grupo_id ?? d.id) : (d.subgrupo_id ?? d.id));
         if (rowId !== id) continue;
 
-        const rowCodigo = normalizeMirrorKey(d.codigo ?? d.valores_novos?.codigo ?? d.valores_anteriores?.codigo);
-        if (rowCodigo && rowCodigo !== currentCodKey) continue;
+        const hasExplicitCodeInLog =
+          'codigo' in d ||
+          d.valores_novos?.codigo !== undefined ||
+          d.valores_anteriores?.codigo !== undefined;
+        if (hasExplicitCodeInLog) {
+          const rowCodigo = normalizeMirrorKey(d.codigo ?? d.valores_novos?.codigo ?? d.valores_anteriores?.codigo);
+          if (rowCodigo !== currentCodKey) continue;
+        }
 
         if (entidade === 'subgrupo' && d.grupo_id !== undefined) {
           const logGid = d.grupo_id !== null ? Number(d.grupo_id) : null;
@@ -1615,54 +1620,30 @@ export function getValidPriorNamesForCatalogEntity(
 }
 
 /**
- * Sincroniza os espelhos de usuários, centros de custo e empresas/unidades do banco central para um banco de área
+ * Sincroniza EXCLUSIVAMENTE os cadastros de grupos e subgrupos do banco central
+ * para um único banco de área, executando dentro de transação individual por área
+ * (ou SAVEPOINT quando invocada dentro de outra rotina).
+ * Nunca grava usuários, centros de custo, unidades, empresas ou fornecedores.
  */
-export function syncMirrorsToArea(
+export function syncGruposESubgruposToArea(
   areaDb: DatabaseSync,
   options?: {
     allowedGroupPreviousNames?: Map<number, Set<string>>;
     allowedSubgroupPreviousNames?: Map<number, Set<string>>;
+    useSavepoint?: boolean;
+    simulateFailureAfterWrite?: boolean;
   }
 ): MirrorSyncAreaResult {
   const conflicts: MirrorSyncConflict[] = [];
+  const useSavepoint = options?.useSavepoint === true;
+  const faultAfterWrite =
+    process.env.NODE_ENV === 'test' &&
+    process.env.ALMOX_ENABLE_TEST_FAULT_INJECTION === '1' &&
+    options?.simulateFailureAfterWrite === true;
+
   try {
     const central = getCentralDb();
 
-    // 1. Centros de custo
-    const ccs = central.prepare('SELECT id, codigo, nome, departamento, responsavel, ativo, criado_em FROM centros_custo').all() as any[];
-    const insCc = areaDb.prepare(`
-      INSERT OR REPLACE INTO centros_custo (id, codigo, nome, departamento, responsavel, ativo, criado_em)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const c of ccs) {
-      insCc.run(c.id, c.codigo, c.nome, c.departamento, c.responsavel, c.ativo ?? 1, c.criado_em || new Date().toISOString());
-    }
-
-    // 2. Usuários (espelho completo para consultas e integridade, sem senha_hash)
-    try {
-      const areaUserCols = new Set((areaDb.prepare("PRAGMA table_info('usuarios')").all() as Array<{ name: string }>).map((c) => c.name));
-      if (!areaUserCols.has('status_autorizacao')) {
-        areaDb.exec("ALTER TABLE usuarios ADD COLUMN status_autorizacao TEXT NOT NULL DEFAULT 'aprovado';");
-      }
-    } catch {}
-
-    const users = central.prepare(`
-      SELECT id, codigo, nome, login, cpf, email, perfil, cargo_nome, permissoes, centro_custo_id, ativo, status_autorizacao, criado_em, ultimo_acesso
-      FROM usuarios
-    `).all() as any[];
-    const insUser = areaDb.prepare(`
-      INSERT OR REPLACE INTO usuarios (id, codigo, nome, login, senha_hash, cpf, email, perfil, cargo_nome, permissoes, centro_custo_id, ativo, status_autorizacao, criado_em, ultimo_acesso)
-      VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const u of users) {
-      insUser.run(
-        u.id, u.codigo, u.nome, u.login, u.cpf, u.email,
-        u.perfil, u.cargo_nome, u.permissoes, u.centro_custo_id,
-        u.ativo ?? 1, u.status_autorizacao || 'aprovado', u.criado_em || new Date().toISOString(), u.ultimo_acesso
-      );
-    }
-
-    // 3. Grupos e Subgrupos de produtos (pré-validação estrita de identidade e vínculos; sem ON CONFLICT DO UPDATE)
     const grupos = central.prepare('SELECT id, codigo, nome, tipo_padrao, ativo FROM grupos_produtos').all() as any[];
     const subgrupos = central.prepare('SELECT id, grupo_id, codigo, nome, ativo, criado_em FROM subgrupos_produtos').all() as any[];
 
@@ -1704,7 +1685,6 @@ export function syncMirrorsToArea(
         }
 
         if (localNomeKey !== gNomeKey) {
-          // Verifica se o nome local corresponde a uma identidade anterior oficial válida deste grupo (recuperação idempotente de renomeação)
           const validPrior = getValidPriorNamesForCatalogEntity(central, 'grupo', gid, g.codigo, g.nome);
           const extraAllowed = options?.allowedGroupPreviousNames?.get(gid);
           if (extraAllowed) {
@@ -1715,7 +1695,7 @@ export function syncMirrorsToArea(
             (lg) => Number(lg.id) !== gid && normalizeMirrorKey(lg.nome) === gNomeKey
           );
 
-          if (!gCodKey || !validPrior.has(localNomeKey) || dupOtherNome) {
+          if (!validPrior.has(localNomeKey) || dupOtherNome) {
             conflictedGroupIds.add(gid);
             conflicts.push({
               entidade: 'grupo',
@@ -1774,7 +1754,6 @@ export function syncMirrorsToArea(
       const sgNomeKey = normalizeMirrorKey(sg.nome);
       const sgCodKey = normalizeMirrorKey(sg.codigo);
 
-      // Valida o vínculo com o grupo pai ANTES de gravar
       if (sgParentId !== null) {
         if (conflictedGroupIds.has(sgParentId)) {
           conflicts.push({
@@ -1816,7 +1795,6 @@ export function syncMirrorsToArea(
         }
       }
 
-      // Verifica se há produtos locais apontando para este subgrupo com grupo_id incompatível
       try {
         const incompatibleProd = areaDb
           .prepare(`
@@ -1880,7 +1858,7 @@ export function syncMirrorsToArea(
               normalizeMirrorKey(ls.nome) === sgNomeKey
           );
 
-          if (!sgCodKey || !validPriorSg.has(localSgNomeKey) || dupSgOtherNome) {
+          if (!validPriorSg.has(localSgNomeKey) || dupSgOtherNome) {
             conflicts.push({
               entidade: 'subgrupo',
               id: sgId,
@@ -1942,7 +1920,11 @@ export function syncMirrorsToArea(
       subgroupsToUpdateSafe.length > 0 ||
       subgroupsToRenameSafe.length > 0
     ) {
-      areaDb.exec('SAVEPOINT mirror_grupos_sync;');
+      if (useSavepoint) {
+        areaDb.exec('SAVEPOINT mirror_grupos_sync;');
+      } else {
+        areaDb.exec('BEGIN IMMEDIATE TRANSACTION;');
+      }
       try {
         const insG = areaDb.prepare(
           'INSERT INTO grupos_produtos (id, codigo, nome, tipo_padrao, ativo) VALUES (?, ?, ?, ?, ?)'
@@ -1976,7 +1958,7 @@ export function syncMirrorsToArea(
           renameGSafe.run(g.nome, g.tipo_padrao, g.ativo ?? 1, g.id);
         }
         for (const sg of subgroupsToInsert) {
-          insSg.run(sg.id, sg.grupo_id, sg.codigo, sg.nome, sg.ativo ?? 1, sg.criado_em || new Date().toISOString());
+          insSg.run(sg.id, sg.grupo_id, sg.codigo ?? null, sg.nome, sg.ativo ?? 1, sg.criado_em || new Date().toISOString());
         }
         for (const sg of subgroupsToUpdateSafe) {
           updSgSafe.run(sg.ativo ?? 1, sg.id);
@@ -1985,13 +1967,186 @@ export function syncMirrorsToArea(
           renameSgSafe.run(sg.nome, sg.ativo ?? 1, sg.id);
           syncProdSgName.run(sg.nome, sg.id, sg.grupo_id ?? null);
         }
-        areaDb.exec('RELEASE SAVEPOINT mirror_grupos_sync;');
+
+        if (faultAfterWrite) {
+          throw new Error('FALHA_SIMULADA_POS_ESCRITA_SYNC_AREA');
+        }
+
+        if (useSavepoint) {
+          areaDb.exec('RELEASE SAVEPOINT mirror_grupos_sync;');
+        } else {
+          areaDb.exec('COMMIT;');
+        }
       } catch (saveErr) {
         try {
-          areaDb.exec('ROLLBACK TO SAVEPOINT mirror_grupos_sync; RELEASE SAVEPOINT mirror_grupos_sync;');
+          if (useSavepoint) {
+            areaDb.exec('ROLLBACK TO SAVEPOINT mirror_grupos_sync; RELEASE SAVEPOINT mirror_grupos_sync;');
+          } else {
+            areaDb.exec('ROLLBACK;');
+          }
         } catch {}
         throw saveErr;
       }
+    }
+
+    return { success: true, conflicts };
+  } catch (err: any) {
+    const dbPath = (areaDb as any).__dbPath || 'area.db';
+    diagnoseDbWriteError('syncGruposESubgruposToArea', dbPath, err);
+    return {
+      success: false,
+      conflicts,
+      error: err?.message || 'Falha ao sincronizar grupos e subgrupos da área.',
+    };
+  }
+}
+
+/**
+ * Sincroniza EXCLUSIVAMENTE grupos e subgrupos do banco central para as áreas ativas disponíveis,
+ * executando uma transação individual por banco de área e sem tocar usuários, centros de custo ou outros cadastros.
+ */
+export function syncGruposESubgruposToAllAreas(options?: {
+  targetAreaSiglas?: string[];
+  allowedGroupPreviousNames?: Map<number, Set<string>>;
+  allowedSubgroupPreviousNames?: Map<number, Set<string>>;
+  simulateFailureArea?: string;
+}): MirrorSyncAllResult {
+  const areas = getAllActiveAreas();
+  const targetSet = options?.targetAreaSiglas
+    ? new Set(options.targetAreaSiglas.map((s) => s.toUpperCase().trim()))
+    : null;
+  const faultArea =
+    process.env.NODE_ENV === 'test' &&
+    process.env.ALMOX_ENABLE_TEST_FAULT_INJECTION === '1' &&
+    options?.simulateFailureArea
+      ? options.simulateFailureArea.toUpperCase().trim()
+      : null;
+
+  const syncedAreas: string[] = [];
+  const skippedUnavailable: Array<{ area_sigla: string; arquivo_db: string; motivo: string }> = [];
+  const allConflicts: Array<MirrorSyncConflict & { area_sigla: string }> = [];
+  const errors: Array<{ area_sigla: string; motivo: string }> = [];
+
+  for (const a of areas) {
+    const sigla = a.sigla.toUpperCase();
+    if (targetSet && !targetSet.has(sigla)) {
+      continue;
+    }
+
+    if (!isAreaDbFileAvailable(a.arquivo_db)) {
+      skippedUnavailable.push({
+        area_sigla: sigla,
+        arquivo_db: a.arquivo_db,
+        motivo: `Arquivo de banco da área ${sigla} (${a.arquivo_db}) indisponível no diretório configurado.`,
+      });
+      continue;
+    }
+
+    try {
+      if (faultArea === sigla) {
+        throw new Error(`FALHA_SIMULADA_SINCRONIZACAO_${sigla}`);
+      }
+
+      const areaDb = getAreaDb(a.sigla);
+      const res = syncGruposESubgruposToArea(areaDb, {
+        allowedGroupPreviousNames: options?.allowedGroupPreviousNames,
+        allowedSubgroupPreviousNames: options?.allowedSubgroupPreviousNames,
+        useSavepoint: false,
+      });
+
+      if (res?.conflicts?.length) {
+        for (const c of res.conflicts) {
+          allConflicts.push({ ...c, area_sigla: sigla });
+        }
+      }
+
+      if (!res.success) {
+        errors.push({
+          area_sigla: sigla,
+          motivo: res.error || `Falha ao gravar espelhos de grupos/subgrupos na área ${sigla}.`,
+        });
+      } else {
+        syncedAreas.push(sigla);
+      }
+    } catch (e: any) {
+      const msg = e?.message || `Falha inesperada ao sincronizar grupos e subgrupos para área ${sigla}.`;
+      console.error(`[DB Mirror Grupos] Falha na área ${sigla}:`, msg);
+      errors.push({ area_sigla: sigla, motivo: msg });
+    }
+  }
+
+  return {
+    success: errors.length === 0 && allConflicts.length === 0,
+    synced_areas: syncedAreas,
+    skipped_unavailable: skippedUnavailable,
+    conflicts: allConflicts,
+    errors,
+  };
+}
+
+/**
+ * Sincroniza os espelhos de usuários, centros de custo e empresas/unidades do banco central para um banco de área
+ */
+export function syncMirrorsToArea(
+  areaDb: DatabaseSync,
+  options?: {
+    allowedGroupPreviousNames?: Map<number, Set<string>>;
+    allowedSubgroupPreviousNames?: Map<number, Set<string>>;
+  }
+): MirrorSyncAreaResult {
+  const conflicts: MirrorSyncConflict[] = [];
+  try {
+    const central = getCentralDb();
+
+    // 1. Centros de custo
+    const ccs = central.prepare('SELECT id, codigo, nome, departamento, responsavel, ativo, criado_em FROM centros_custo').all() as any[];
+    const insCc = areaDb.prepare(`
+      INSERT OR REPLACE INTO centros_custo (id, codigo, nome, departamento, responsavel, ativo, criado_em)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const c of ccs) {
+      insCc.run(c.id, c.codigo, c.nome, c.departamento, c.responsavel, c.ativo ?? 1, c.criado_em || new Date().toISOString());
+    }
+
+    // 2. Usuários (espelho completo para consultas e integridade, sem senha_hash)
+    try {
+      const areaUserCols = new Set((areaDb.prepare("PRAGMA table_info('usuarios')").all() as Array<{ name: string }>).map((c) => c.name));
+      if (!areaUserCols.has('status_autorizacao')) {
+        areaDb.exec("ALTER TABLE usuarios ADD COLUMN status_autorizacao TEXT NOT NULL DEFAULT 'aprovado';");
+      }
+    } catch {}
+
+    const users = central.prepare(`
+      SELECT id, codigo, nome, login, cpf, email, perfil, cargo_nome, permissoes, centro_custo_id, ativo, status_autorizacao, criado_em, ultimo_acesso
+      FROM usuarios
+    `).all() as any[];
+    const insUser = areaDb.prepare(`
+      INSERT OR REPLACE INTO usuarios (id, codigo, nome, login, senha_hash, cpf, email, perfil, cargo_nome, permissoes, centro_custo_id, ativo, status_autorizacao, criado_em, ultimo_acesso)
+      VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const u of users) {
+      insUser.run(
+        u.id, u.codigo, u.nome, u.login, u.cpf, u.email,
+        u.perfil, u.cargo_nome, u.permissoes, u.centro_custo_id,
+        u.ativo ?? 1, u.status_autorizacao || 'aprovado', u.criado_em || new Date().toISOString(), u.ultimo_acesso
+      );
+    }
+
+    // 3. Grupos e Subgrupos de produtos (delegado para rotina dedicada segura)
+    const grpRes = syncGruposESubgruposToArea(areaDb, {
+      allowedGroupPreviousNames: options?.allowedGroupPreviousNames,
+      allowedSubgroupPreviousNames: options?.allowedSubgroupPreviousNames,
+      useSavepoint: true,
+    });
+    if (grpRes.conflicts.length > 0) {
+      conflicts.push(...grpRes.conflicts);
+    }
+    if (!grpRes.success) {
+      return {
+        success: false,
+        conflicts,
+        error: grpRes.error || 'Falha ao sincronizar espelhos de grupos e subgrupos.',
+      };
     }
 
     // 4.1 Unidades de Medida
@@ -2007,8 +2162,6 @@ export function syncMirrorsToArea(
       const umPlaceholders = unidades.map(() => '?').join(',');
       areaDb.prepare(`DELETE FROM unidades_medida WHERE id NOT IN (${umPlaceholders})`).run(...unidades.map((u) => u.id));
     }
-
-    // Preservação de registros existentes: nenhuma exclusão automática de grupos ou subgrupos no espelho.
 
     const userIds = users.map((u) => u.id);
     if (userIds.length > 0) {
@@ -2073,7 +2226,6 @@ export function syncMirrorsToArea(
         );
       }
 
-      // Sincroniza também a tabela espelho secundária 'fornecedores_entidades' se existir na área
       try {
         const insFornEnt = areaDb.prepare(`
           INSERT OR REPLACE INTO fornecedores_entidades (

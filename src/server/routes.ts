@@ -70,6 +70,7 @@ import {
   unificarGrupos,
   getCatalogDiagnostics,
   reconciliarCatalogoComAreas,
+  assertCatalogClassificationReadyForProduct,
 } from './gruposService.ts';
 
 export const apiRouter = Router();
@@ -4452,7 +4453,7 @@ apiRouter.post('/grupos-produtos', (req, res) => {
   try {
     const user = authenticateRequest(req);
     const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
-    const { codigo, nome, tipo_padrao, idempotency_key, _simulate_sync_failure_area } = req.body || {};
+    const { codigo, nome, tipo_padrao, idempotency_key, _simulate_sync_failure_area, _simulate_compensation_failure } = req.body || {};
 
     const novo = createGrupoProduto({
       user,
@@ -4463,6 +4464,7 @@ apiRouter.post('/grupos-produtos', (req, res) => {
       tipo_padrao,
       idempotency_key,
       _simulate_sync_failure_area,
+      _simulate_compensation_failure,
     });
     res.status(201).json(novo);
   } catch (err: any) {
@@ -4613,7 +4615,7 @@ apiRouter.post('/subgrupos-produtos', (req, res) => {
   try {
     const user = authenticateRequest(req);
     const activeAreaSigla = (req as any).areaSigla || user?.area_sigla || 'ALM';
-    const { grupo_id, codigo, nome, idempotency_key, _simulate_sync_failure_area } = req.body || {};
+    const { grupo_id, codigo, nome, idempotency_key, _simulate_sync_failure_area, _simulate_compensation_failure } = req.body || {};
 
     const novo = createSubgrupoProduto({
       user,
@@ -4624,6 +4626,7 @@ apiRouter.post('/subgrupos-produtos', (req, res) => {
       nome,
       idempotency_key,
       _simulate_sync_failure_area,
+      _simulate_compensation_failure,
     });
     res.status(201).json(novo);
   } catch (err: any) {
@@ -5029,6 +5032,7 @@ apiRouter.post('/produtos', (req, res) => {
   }
 
   try {
+    assertCatalogClassificationReadyForProduct(parsedGrupoId, finalSubgrupoId);
     const prodExcluidoMesmoCodigo = db
       .prepare('SELECT id, codigo FROM produtos WHERE UPPER(codigo) = UPPER(?) AND COALESCE(excluido, 0) = 1')
       .get(codigo) as { id: number; codigo: string } | undefined;
@@ -5072,6 +5076,13 @@ apiRouter.post('/produtos', (req, res) => {
     `).get(info.lastInsertRowid);
     res.status(201).json(novo);
   } catch (err: any) {
+    if (err instanceof CatalogDomainError) {
+      res.status(err.statusCode).json({
+        error: err.message,
+        ...(err.details ? { details: err.details } : {}),
+      });
+      return;
+    }
     if (err.message?.includes('UNIQUE constraint failed')) {
       res.status(409).json({ error: 'Já existe um produto com este código único de catálogo' });
       return;
@@ -5155,6 +5166,7 @@ apiRouter.put('/produtos/:id', (req, res) => {
   }
 
   try {
+    assertCatalogClassificationReadyForProduct(targetGrupoId, effectiveSubgrupoId);
     const codigoTrim = codigo ? String(codigo).trim() : '';
     if (codigoTrim) {
       const prodExcluidoMesmoCodigo = db
@@ -5207,6 +5219,13 @@ apiRouter.put('/produtos/:id', (req, res) => {
     `).get(id);
     res.json(atualizado);
   } catch (err: any) {
+    if (err instanceof CatalogDomainError) {
+      res.status(err.statusCode).json({
+        error: err.message,
+        ...(err.details ? { details: err.details } : {}),
+      });
+      return;
+    }
     res.status(500).json({ error: 'Erro ao atualizar produto: ' + err.message });
   }
 });
