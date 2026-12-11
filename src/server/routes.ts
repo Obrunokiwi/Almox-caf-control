@@ -5763,15 +5763,17 @@ const MOTIVOS_ENTRADA_NF_INATIVOS = new Set([
   'Entrada corrigida (item removido)',
 ]);
 
-const MOTIVOS_CHAIN_PROPRIO_ITEM = new Set([
-  'Entrada corrigida (estornada)',
-  'Estorno para correção de item na NF',
-  'Entrada corrigida (item removido)',
-  'Estorno por remoção de item na NF',
-]);
+interface PairLotExitsResult {
+  netSaidaById: Map<number, number>;
+  hasAmbiguousUnlinkedReversal: boolean;
+}
 
-function pairLotExitsWithReversals(movs: LotLedgerRow[]): Map<number, number> {
+function pairLotExitsWithReversals(
+  movs: LotLedgerRow[],
+  inicioRecebimentoMovId = 0
+): PairLotExitsResult {
   const netSaidaById = new Map<number, number>();
+  let hasAmbiguousUnlinkedReversal = false;
   const openExits: Array<{
     id: number;
     remaining: number;
@@ -5817,18 +5819,25 @@ function pairLotExitsWithReversals(movs: LotLedgerRow[]): Map<number, number> {
         }
       }
       if (rev > 0.0001) {
+        if (inicioRecebimentoMovId > 0 && m.id > inicioRecebimentoMovId) {
+          const hasOpenPre = openExits.some((e) => e.remaining > 0.0001 && e.id < inicioRecebimentoMovId);
+          const hasOpenPost = openExits.some((e) => e.remaining > 0.0001 && e.id > inicioRecebimentoMovId);
+          if (hasOpenPre && hasOpenPost) {
+            hasAmbiguousUnlinkedReversal = true;
+          }
+        }
         deductMatching(() => true);
       }
     }
   }
 
-  return netSaidaById;
+  return { netSaidaById, hasAmbiguousUnlinkedReversal };
 }
 
 /**
  * Avalia o consumo histórico do lote, o consumo atribuível especificamente a este
  * recebimento da Nota Fiscal, eventuais limitações de rastreabilidade por lote
- * compartilhado e os limites seguros para edição/remoção sem gerar estoque negativo.
+ * compartilhado ou estornos ambíguos e os limites seguros sem gerar estoque negativo.
  */
 export function avaliarConsumoEValidacaoItemNota(params: {
   notaFiscalId?: number | null;
@@ -5923,8 +5932,6 @@ export function avaliarConsumoEValidacaoItemNota(params: {
     };
   }
 
-  const netSaidaById = pairLotExitsWithReversals(movs);
-
   const otherActiveSameNfCount = notaFiscalId
     ? movs.filter(
         (m) =>
@@ -5935,31 +5942,72 @@ export function avaliarConsumoEValidacaoItemNota(params: {
       ).length
     : 0;
 
+  // Identifica a cadeia exata de revisões do próprio item (evita confundir múltiplas linhas do mesmo lote)
+  const selfChainIds = new Set<number>();
   let inicioRecebimentoMovId = movimentacaoId || 0;
-  if (movimentacaoId && notaFiscalId && otherActiveSameNfCount === 0) {
-    let cutoffRemovedId = 0;
-    for (const m of movs) {
-      if (
-        m.id < movimentacaoId &&
-        Number(m.nota_fiscal_id || 0) === notaFiscalId &&
-        (m.motivo_diverso === 'Entrada corrigida (item removido)' ||
-          m.motivo_diverso === 'Estorno por remoção de item na NF')
-      ) {
-        cutoffRemovedId = Math.max(cutoffRemovedId, m.id);
+  if (movimentacaoId) {
+    selfChainIds.add(movimentacaoId);
+    if (notaFiscalId && otherActiveSameNfCount === 0) {
+      let cursorId = movimentacaoId;
+      const claimedIds = new Set<number>([movimentacaoId]);
+      while (true) {
+        const cursorRow = movs.find((m) => m.id === cursorId);
+        if (!cursorRow) break;
+        if (
+          cursorRow.id === movimentacaoId &&
+          cursorRow.motivo_diverso !== 'Entrada por Nota Fiscal (Corrigida)'
+        ) {
+          break;
+        }
+        // Encontra o estorno de correção imediatamente anterior sem outra entrada da mesma NF entre eles
+        let estCorrecao: LotLedgerRow | undefined;
+        for (let i = movs.length - 1; i >= 0; i--) {
+          const cand = movs[i];
+          if (cand.id >= cursorId) continue;
+          if (Number(cand.nota_fiscal_id || 0) !== notaFiscalId) continue;
+          if (cand.tipo === 'entrada') break;
+          if (
+            cand.tipo === 'estorno_entrada' &&
+            cand.motivo_diverso === 'Estorno para correção de item na NF' &&
+            !claimedIds.has(cand.id)
+          ) {
+            estCorrecao = cand;
+            break;
+          }
+        }
+        if (!estCorrecao) break;
+
+        let prevEntrada: LotLedgerRow | undefined;
+        for (let i = movs.length - 1; i >= 0; i--) {
+          const cand = movs[i];
+          if (cand.id >= estCorrecao.id) continue;
+          if (Number(cand.nota_fiscal_id || 0) !== notaFiscalId) continue;
+          if (
+            cand.tipo === 'entrada' &&
+            cand.motivo_diverso === 'Entrada corrigida (estornada)' &&
+            !claimedIds.has(cand.id) &&
+            Math.abs(round4(Number(cand.quantidade || 0)) - round4(Number(estCorrecao.quantidade || 0))) <= 0.0001
+          ) {
+            prevEntrada = cand;
+            break;
+          }
+        }
+        if (!prevEntrada) break;
+
+        claimedIds.add(estCorrecao.id);
+        claimedIds.add(prevEntrada.id);
+        selfChainIds.add(estCorrecao.id);
+        selfChainIds.add(prevEntrada.id);
+        inicioRecebimentoMovId = prevEntrada.id;
+        cursorId = prevEntrada.id;
       }
     }
-    const earliestRevision = movs.find(
-      (m) =>
-        m.id > cutoffRemovedId &&
-        m.id <= movimentacaoId &&
-        Number(m.nota_fiscal_id || 0) === notaFiscalId &&
-        m.tipo === 'entrada' &&
-        (m.id === movimentacaoId || m.motivo_diverso === 'Entrada corrigida (estornada)')
-    );
-    if (earliestRevision) {
-      inicioRecebimentoMovId = earliestRevision.id;
-    }
   }
+
+  const { netSaidaById, hasAmbiguousUnlinkedReversal } = pairLotExitsWithReversals(
+    movs,
+    inicioRecebimentoMovId
+  );
 
   let entradasAntes = 0;
   let consumoAnteriorLote = 0;
@@ -5976,6 +6024,7 @@ export function avaliarConsumoEValidacaoItemNota(params: {
 
   const saldoPrevio = round4(Math.max(0, entradasAntes - consumoAnteriorLote));
 
+  let otherBalanceRunning = saldoPrevio;
   let otherNetAdditions = 0;
   let consumoPosteriorLote = 0;
   let consumoExclusivoNf = 0;
@@ -5986,23 +6035,22 @@ export function avaliarConsumoEValidacaoItemNota(params: {
   for (const m of movs) {
     if (inicioRecebimentoMovId > 0 && m.id <= inicioRecebimentoMovId) continue;
 
-    const isSameNf = notaFiscalId !== null && Number(m.nota_fiscal_id || 0) === notaFiscalId;
-    const isSelfChain =
-      isSameNf &&
-      (m.id === (movimentacaoId || 0) ||
-        MOTIVOS_CHAIN_PROPRIO_ITEM.has(m.motivo_diverso || '') ||
-        otherActiveSameNfCount === 0);
+    const isSelfChain = selfChainIds.has(m.id);
 
     if (m.tipo === 'entrada') {
       if (!isSelfChain) {
-        otherNetAdditions = round4(otherNetAdditions + Number(m.quantidade || 0));
+        const qEnt = Number(m.quantidade || 0);
+        otherNetAdditions = round4(otherNetAdditions + qEnt);
+        otherBalanceRunning = round4(otherBalanceRunning + qEnt);
       }
       continue;
     }
 
     if (m.tipo === 'estorno_entrada') {
       if (!isSelfChain) {
-        otherNetAdditions = round4(Math.max(0, otherNetAdditions - Number(m.quantidade || 0)));
+        const qEst = Number(m.quantidade || 0);
+        otherNetAdditions = round4(otherNetAdditions - qEst);
+        otherBalanceRunning = round4(Math.max(0, otherBalanceRunning - qEst));
       }
       continue;
     }
@@ -6012,9 +6060,9 @@ export function avaliarConsumoEValidacaoItemNota(params: {
       if (qNet <= 0.0001) continue;
 
       consumoPosteriorLote = round4(consumoPosteriorLote + qNet);
-      const maxOtherAvailableNow = round4(Math.max(0, saldoPrevio + otherNetAdditions));
+      const maxOtherAvailableNow = round4(Math.max(0, otherBalanceRunning));
 
-      if (maxOtherAvailableNow <= 0.0001 && !houveConsumoAmbiguo) {
+      if (maxOtherAvailableNow <= 0.0001 && !houveConsumoAmbiguo && !hasAmbiguousUnlinkedReversal) {
         consumoExclusivoNf = round4(consumoExclusivoNf + qNet);
       } else {
         houveConsumoAmbiguo = true;
@@ -6027,8 +6075,11 @@ export function avaliarConsumoEValidacaoItemNota(params: {
   }
 
   const consumoHistoricoLote = round4(consumoAnteriorLote + consumoPosteriorLote);
-  const consumidoLoteAtribuivel = round4(Math.min(qtdOriginal, consumoExclusivoNf));
-  const rastreabilidadeCompletaNf = !houveConsumoAmbiguo;
+  const limitacaoRastreabilidade = houveConsumoAmbiguo || hasAmbiguousUnlinkedReversal;
+  const consumidoLoteAtribuivel = hasAmbiguousUnlinkedReversal
+    ? 0
+    : round4(Math.min(qtdOriginal, consumoExclusivoNf));
+  const rastreabilidadeCompletaNf = !limitacaoRastreabilidade;
   const quantidadeMinimaPermitida = round4(
     Math.min(qtdOriginal, Math.max(consumidoLoteAtribuivel, pigeonholeMin, minimoPorSaldo))
   );
@@ -6036,7 +6087,9 @@ export function avaliarConsumoEValidacaoItemNota(params: {
     consumidoLoteAtribuivel <= 0.0001 && pigeonholeMin <= 0.0001 && minimoPorSaldo <= 0.0001;
 
   let motivoLimitacao: string | null = null;
-  if (houveConsumoAmbiguo) {
+  if (hasAmbiguousUnlinkedReversal) {
+    motivoLimitacao = `Foram identificados estornos de saída sem vínculo direto entre múltiplos lançamentos do lote (${consumoHistoricoLote} un. no histórico). Não é possível isolar o consumo por NF individual; a edição é validada pelo saldo disponível (${saldoDisponivelParaAbate} un.).`;
+  } else if (houveConsumoAmbiguo) {
     if (saldoPrevio > 0.0001 && otherNetAdditions > 0.0001) {
       motivoLimitacao = `O lote já possuía saldo anterior (${saldoPrevio} un.) e recebeu outras entradas concorrentes com saídas posteriores (${consumoPosteriorLote} un.). Não é possível isolar o consumo por NF individual; a edição é validada pelo saldo disponível (${saldoDisponivelParaAbate} un.) e histórico do lote.`;
     } else if (saldoPrevio > 0.0001) {
@@ -6084,144 +6137,174 @@ export function obterQuantidadeConsumidaLote(
   }).consumido_lote;
 }
 
+export interface AchadoInconsistenciaNota {
+  tipo:
+    | 'movimentacao_sem_vinculo_nf'
+    | 'nota_sem_itens_ativos'
+    | 'grupo_estornado_e_removido_sem_ativo'
+    | 'estorno_entrada_excedente';
+  produto_id?: number | null;
+  lote_id?: number | null;
+  movimentacoes_ids: number[];
+  quantidade_afetada: number;
+  detalhes: string;
+}
+
+export interface DiagnosticoInconsistenciaNota {
+  nota_fiscal_id: number;
+  numero_documento: string | null;
+  inconsistente: boolean;
+  somente_leitura: true;
+  achados: AchadoInconsistenciaNota[];
+}
+
 /**
- * Reconcilia de forma idempotente eventuais estornos de entrada gerados em duplicidade
- * ou itens marcados como inativos quando uma movimentação já estornada permanecia visível na tela de edição da NF.
+ * Diagnóstico estritamente SOMENTE LEITURA de possíveis inconsistências históricas em Notas Fiscais
+ * (nunca altera saldos, movimentações, lotes ou cadastros).
  */
-function reconciliarEstornosDuplicadosNota(notaFiscalId: number) {
-  try {
-    const nfRow = db.prepare('SELECT id, numero_documento FROM notas_fiscais WHERE id = ?').get(notaFiscalId) as
-      | { id: number; numero_documento: string }
-      | undefined;
+export function diagnosticarInconsistenciasNota(notaFiscalId: number): DiagnosticoInconsistenciaNota {
+  const nfRow = db.prepare('SELECT id, numero_documento FROM notas_fiscais WHERE id = ?').get(notaFiscalId) as
+    | { id: number; numero_documento: string }
+    | undefined;
 
-    if (nfRow?.numero_documento) {
-      db.prepare(`
-        UPDATE movimentacoes
-        SET nota_fiscal_id = ?
-        WHERE nota_fiscal_id IS NULL
-          AND tipo = 'entrada'
-          AND UPPER(TRIM(COALESCE(documento_referencia, ''))) = UPPER(TRIM(?))
-      `).run(notaFiscalId, nfRow.numero_documento);
-    }
+  const achados: AchadoInconsistenciaNota[] = [];
+  if (!nfRow) {
+    return {
+      nota_fiscal_id: notaFiscalId,
+      numero_documento: null,
+      inconsistente: false,
+      somente_leitura: true,
+      achados,
+    };
+  }
 
-    const movsNota = db.prepare(`
-      SELECT id, tipo, motivo_diverso, produto_id, lote_id, quantidade
+  if (nfRow.numero_documento) {
+    const semVinculo = db.prepare(`
+      SELECT id, produto_id, lote_id, quantidade
       FROM movimentacoes
-      WHERE nota_fiscal_id = ?
+      WHERE nota_fiscal_id IS NULL
+        AND tipo = 'entrada'
+        AND UPPER(TRIM(COALESCE(documento_referencia, ''))) = UPPER(TRIM(?))
       ORDER BY id ASC
-    `).all(notaFiscalId) as Array<{
+    `).all(nfRow.numero_documento) as Array<{
       id: number;
-      tipo: string;
-      motivo_diverso: string | null;
       produto_id: number;
       lote_id: number | null;
       quantidade: number;
     }>;
 
-    // Verifica se a Nota Fiscal ficou com 0 entradas ativas devido à remoção de linha duplicada na versão anterior
-    const entradasAtivasTotal = movsNota.filter(
-      (m) =>
-        m.tipo === 'entrada' &&
-        m.motivo_diverso !== 'Entrada corrigida (estornada)' &&
-        m.motivo_diverso !== 'Entrada corrigida (item removido)'
-    );
-
-    const grupos = new Map<string, {
-      produto_id: number;
-      lote_id: number | null;
-      ativas: Array<{ id: number; quantidade: number; motivo_diverso: string | null }>;
-      inativas: Array<{ id: number; quantidade: number; motivo_diverso: string | null }>;
-      inativasQtd: number;
-      estornos: Array<{ id: number; quantidade: number }>;
-    }>();
-
-    for (const m of movsNota) {
-      const key = `${m.produto_id}:${m.lote_id || 0}`;
-      if (!grupos.has(key)) {
-        grupos.set(key, {
-          produto_id: m.produto_id,
-          lote_id: m.lote_id || null,
-          ativas: [],
-          inativas: [],
-          inativasQtd: 0,
-          estornos: [],
-        });
-      }
-      const g = grupos.get(key)!;
-      if (m.tipo === 'entrada') {
-        if (
-          m.motivo_diverso === 'Entrada corrigida (estornada)' ||
-          m.motivo_diverso === 'Entrada corrigida (item removido)'
-        ) {
-          g.inativas.push({ id: m.id, quantidade: round4(Number(m.quantidade || 0)), motivo_diverso: m.motivo_diverso });
-          g.inativasQtd = round4(g.inativasQtd + Number(m.quantidade || 0));
-        } else {
-          g.ativas.push({ id: m.id, quantidade: round4(Number(m.quantidade || 0)), motivo_diverso: m.motivo_diverso });
-        }
-      } else if (m.tipo === 'estorno_entrada') {
-        g.estornos.push({ id: m.id, quantidade: round4(Number(m.quantidade || 0)) });
-      }
+    if (semVinculo.length > 0) {
+      const totalQtd = round4(semVinculo.reduce((acc, m) => acc + Number(m.quantidade || 0), 0));
+      achados.push({
+        tipo: 'movimentacao_sem_vinculo_nf',
+        movimentacoes_ids: semVinculo.map((m) => m.id),
+        quantidade_afetada: totalQtd,
+        detalhes: `${semVinculo.length} movimentação(ões) de entrada com documento "${nfRow.numero_documento}" sem nota_fiscal_id vinculado.`,
+      });
     }
-
-    // Se a nota inteira ficou sem nenhum item ativo (ou se um mesmo lote teve 'estornada' + 'item removido' sem ativo),
-    // restaura a última entrada do grupo como ativa antes de reconciliar os estornos.
-    for (const g of grupos.values()) {
-      const teveEstornadaERemovida =
-        g.inativas.some((i) => i.motivo_diverso === 'Entrada corrigida (estornada)') &&
-        g.inativas.some((i) => i.motivo_diverso === 'Entrada corrigida (item removido)');
-
-      if (g.ativas.length === 0 && g.inativas.length > 0 && (entradasAtivasTotal.length === 0 || teveEstornadaERemovida)) {
-        const ultimaInativa = g.inativas[g.inativas.length - 1];
-        runInTransaction(() => {
-          db.prepare("UPDATE movimentacoes SET motivo_diverso = 'Entrada por Nota Fiscal (Corrigida)' WHERE id = ?")
-            .run(ultimaInativa.id);
-        });
-        g.inativas.pop();
-        g.inativasQtd = round4(Math.max(0, g.inativasQtd - ultimaInativa.quantidade));
-        g.ativas.push({
-          id: ultimaInativa.id,
-          quantidade: ultimaInativa.quantidade,
-          motivo_diverso: 'Entrada por Nota Fiscal (Corrigida)',
-        });
-      }
-    }
-
-    for (const g of grupos.values()) {
-      const totalEstornos = round4(g.estornos.reduce((acc, e) => acc + e.quantidade, 0));
-      let excesso = round4(totalEstornos - g.inativasQtd);
-      if (excesso > 0.0001) {
-        runInTransaction(() => {
-          if (g.lote_id) {
-            db.prepare(`
-              UPDATE lotes_estoque
-              SET quantidade_atual = ROUND(quantidade_atual + ?, 4),
-                  quantidade_inicial = MAX(quantidade_inicial, ROUND(quantidade_atual + ?, 4))
-              WHERE id = ?
-            `).run(excesso, excesso, g.lote_id);
-          }
-          db.prepare('UPDATE produtos SET quantidade_atual = ROUND(quantidade_atual + ?, 4) WHERE id = ?')
-            .run(excesso, g.produto_id);
-
-          for (let i = g.estornos.length - 1; i >= 0 && excesso > 0.0001; i--) {
-            const est = g.estornos[i];
-            if (est.quantidade <= excesso + 0.0001) {
-              db.prepare('DELETE FROM movimentacoes WHERE id = ?').run(est.id);
-              excesso = round4(excesso - est.quantidade);
-            } else {
-              db.prepare('UPDATE movimentacoes SET quantidade = ROUND(quantidade - ?, 4) WHERE id = ?')
-                .run(excesso, est.id);
-              excesso = 0;
-            }
-          }
-        });
-      }
-    }
-  } catch (err) {
-    console.warn('[reconciliarEstornosDuplicadosNota] Aviso:', err);
   }
+
+  const movsNota = db.prepare(`
+    SELECT id, tipo, motivo_diverso, produto_id, lote_id, quantidade
+    FROM movimentacoes
+    WHERE nota_fiscal_id = ?
+    ORDER BY id ASC
+  `).all(notaFiscalId) as Array<{
+    id: number;
+    tipo: string;
+    motivo_diverso: string | null;
+    produto_id: number;
+    lote_id: number | null;
+    quantidade: number;
+  }>;
+
+  const entradasAtivasTotal = movsNota.filter(
+    (m) =>
+      m.tipo === 'entrada' &&
+      m.motivo_diverso !== 'Entrada corrigida (estornada)' &&
+      m.motivo_diverso !== 'Entrada corrigida (item removido)'
+  );
+
+  const grupos = new Map<string, {
+    produto_id: number;
+    lote_id: number | null;
+    ativas: Array<{ id: number; quantidade: number; motivo_diverso: string | null }>;
+    inativas: Array<{ id: number; quantidade: number; motivo_diverso: string | null }>;
+    inativasQtd: number;
+    estornos: Array<{ id: number; quantidade: number }>;
+  }>();
+
+  for (const m of movsNota) {
+    const key = `${m.produto_id}:${m.lote_id || 0}`;
+    if (!grupos.has(key)) {
+      grupos.set(key, {
+        produto_id: m.produto_id,
+        lote_id: m.lote_id || null,
+        ativas: [],
+        inativas: [],
+        inativasQtd: 0,
+        estornos: [],
+      });
+    }
+    const g = grupos.get(key)!;
+    if (m.tipo === 'entrada') {
+      if (
+        m.motivo_diverso === 'Entrada corrigida (estornada)' ||
+        m.motivo_diverso === 'Entrada corrigida (item removido)'
+      ) {
+        g.inativas.push({ id: m.id, quantidade: round4(Number(m.quantidade || 0)), motivo_diverso: m.motivo_diverso });
+        g.inativasQtd = round4(g.inativasQtd + Number(m.quantidade || 0));
+      } else {
+        g.ativas.push({ id: m.id, quantidade: round4(Number(m.quantidade || 0)), motivo_diverso: m.motivo_diverso });
+      }
+    } else if (m.tipo === 'estorno_entrada') {
+      g.estornos.push({ id: m.id, quantidade: round4(Number(m.quantidade || 0)) });
+    }
+  }
+
+  for (const g of grupos.values()) {
+    const teveEstornadaERemovida =
+      g.inativas.some((i) => i.motivo_diverso === 'Entrada corrigida (estornada)') &&
+      g.inativas.some((i) => i.motivo_diverso === 'Entrada corrigida (item removido)');
+
+    if (g.ativas.length === 0 && g.inativas.length > 0 && (entradasAtivasTotal.length === 0 || teveEstornadaERemovida)) {
+      achados.push({
+        tipo: entradasAtivasTotal.length === 0 ? 'nota_sem_itens_ativos' : 'grupo_estornado_e_removido_sem_ativo',
+        produto_id: g.produto_id,
+        lote_id: g.lote_id,
+        movimentacoes_ids: g.inativas.map((i) => i.id),
+        quantidade_afetada: round4(g.inativas[g.inativas.length - 1].quantidade),
+        detalhes:
+          entradasAtivasTotal.length === 0
+            ? `Nota Fiscal ${nfRow.numero_documento} possui entradas inativas (${g.inativas.length}) e nenhuma entrada ativa restante.`
+            : `Grupo produto #${g.produto_id} / lote #${g.lote_id || 0} possui entradas estornadas e removidas sem linha ativa substituta.`,
+      });
+    }
+
+    const totalEstornos = round4(g.estornos.reduce((acc, e) => acc + e.quantidade, 0));
+    const excesso = round4(totalEstornos - g.inativasQtd);
+    if (excesso > 0.0001) {
+      achados.push({
+        tipo: 'estorno_entrada_excedente',
+        produto_id: g.produto_id,
+        lote_id: g.lote_id,
+        movimentacoes_ids: g.estornos.map((e) => e.id),
+        quantidade_afetada: excesso,
+        detalhes: `Total de estorno_entrada (${totalEstornos}) excede entradas inativas (${g.inativasQtd}) em ${excesso} unidade(s).`,
+      });
+    }
+  }
+
+  return {
+    nota_fiscal_id: notaFiscalId,
+    numero_documento: nfRow.numero_documento,
+    inconsistente: achados.length > 0,
+    somente_leitura: true,
+    achados,
+  };
 }
 
-// Listagem agrupada por Nota Fiscal (A.1)
+// Listagem agrupada por Nota Fiscal (A.1) - estritamente somente leitura
 apiRouter.get('/notas-fiscais', (req, res) => {
   const user = authenticateRequest(req);
   if (!user || user.perfil === 'requisitante') {
@@ -6237,14 +6320,6 @@ apiRouter.get('/notas-fiscais', (req, res) => {
   const { busca, produto_id, produto_busca, situacao, limite } = req.query;
 
   try {
-    try {
-      const todasNfs = db.prepare('SELECT id FROM notas_fiscais ORDER BY id DESC LIMIT 100').all() as Array<{ id: number }>;
-      for (const row of todasNfs) {
-        if (row.id) {
-          reconciliarEstornosDuplicadosNota(Number(row.id));
-        }
-      }
-    } catch {}
 
     let query = `
       SELECT 
@@ -6346,7 +6421,65 @@ apiRouter.get('/notas-fiscais', (req, res) => {
   }
 });
 
-// Detalhes completos da Nota Fiscal (A.2)
+// Diagnóstico estritamente somente leitura de inconsistências em Notas Fiscais
+apiRouter.get('/notas-fiscais/diagnostico', (req, res) => {
+  const user = authenticateRequest(req);
+  if (!user || user.perfil === 'requisitante') {
+    res.status(403).json({ error: 'Acesso restrito. Requisitantes não possuem permissão para consultar diagnóstico de notas fiscais.' });
+    return;
+  }
+  const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+  if (!hasAreaAccess(user, areaSigla)) {
+    res.status(403).json({ error: `Acesso negado. Você não possui autorização para consultar diagnóstico de notas fiscais da área "${areaSigla}".` });
+    return;
+  }
+
+  try {
+    const notaIdParam = req.query.nota_id ? Number(req.query.nota_id) : null;
+    if (notaIdParam && (!Number.isInteger(notaIdParam) || notaIdParam <= 0)) {
+      res.status(400).json({ error: 'Parâmetro nota_id inválido.' });
+      return;
+    }
+
+    if (notaIdParam) {
+      const diag = diagnosticarInconsistenciasNota(notaIdParam);
+      if (!diag.numero_documento) {
+        res.status(404).json({ error: 'Nota fiscal não encontrada.' });
+        return;
+      }
+      res.json({
+        somente_leitura: true,
+        area_sigla: areaSigla,
+        total_analisadas: 1,
+        total_inconsistentes: diag.inconsistente ? 1 : 0,
+        notas: [diag],
+      });
+      return;
+    }
+
+    const limite = Math.min(Math.max(Number(req.query.limite) || 100, 1), 500);
+    const offset = Math.max(Number(req.query.offset) || 0, 0);
+    const apenasInconsistentes = String(req.query.apenas_inconsistentes || '') === '1' || req.query.apenas_inconsistentes === 'true';
+
+    const nfs = db.prepare('SELECT id FROM notas_fiscais ORDER BY id DESC LIMIT ? OFFSET ?').all(limite, offset) as Array<{ id: number }>;
+    const diagnosticos = nfs.map((r) => diagnosticarInconsistenciasNota(Number(r.id)));
+    const inconsistentes = diagnosticos.filter((d) => d.inconsistente);
+
+    res.json({
+      somente_leitura: true,
+      area_sigla: areaSigla,
+      limite,
+      offset,
+      total_analisadas: diagnosticos.length,
+      total_inconsistentes: inconsistentes.length,
+      notas: apenasInconsistentes ? inconsistentes : diagnosticos,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Erro ao diagnosticar notas fiscais: ' + err.message });
+  }
+});
+
+// Detalhes completos da Nota Fiscal (A.2) - estritamente somente leitura
 apiRouter.get('/notas-fiscais/:id', (req, res) => {
   const user = authenticateRequest(req);
   if (!user || user.perfil === 'requisitante') {
@@ -6362,7 +6495,6 @@ apiRouter.get('/notas-fiscais/:id', (req, res) => {
   const { id } = req.params;
 
   try {
-    reconciliarEstornosDuplicadosNota(Number(id));
 
     const nota = db.prepare(`
       SELECT 
@@ -6458,10 +6590,13 @@ apiRouter.get('/notas-fiscais/:id', (req, res) => {
       ORDER BY h.id DESC
     `).all(id);
 
+    const diagnosticoInconsistencias = diagnosticarInconsistenciasNota(Number(id));
+
     res.json({
       nota,
       itens: itensComConsumo,
       historico,
+      diagnostico_inconsistencias: diagnosticoInconsistencias,
     });
   } catch (err: any) {
     res.status(500).json({ error: 'Erro ao buscar nota fiscal: ' + err.message });
@@ -6488,6 +6623,7 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
     centro_custo_id,
     observacao,
     itens,
+    expected_movimentacao_ids,
   } = req.body;
 
   if (!numero_documento || !String(numero_documento).trim()) {
@@ -6510,8 +6646,6 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
   try {
     // Executa validação e gravação atomicamente em transação única
     runInTransaction(() => {
-      reconciliarEstornosDuplicadosNota(Number(id));
-
       const nota = db.prepare('SELECT * FROM notas_fiscais WHERE id = ?').get(id) as any;
       if (!nota) {
         const err: any = new Error('Nota fiscal não encontrada.');
@@ -6521,7 +6655,9 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
 
       // Regra A.4: rejeição estrita no backend caso a nota esteja FECHADA
       if (nota.situacao === 'FECHADA') {
-        throw new Error('Esta nota fiscal está FECHADA e não pode mais ser alterada. Reabra a nota fiscal antes de editar.');
+        const err: any = new Error('Esta nota fiscal está FECHADA e não pode mais ser alterada. Reabra a nota fiscal antes de editar.');
+        err.statusCode = 409;
+        throw err;
       }
 
       // Busca apenas os itens ATIVOS atuais da nota (exclui movimentações já estornadas/substituídas)
@@ -6556,25 +6692,70 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
 
       const idsAtivosSet = new Set(itensAtuais.map((a) => Number(a.movimentacao_id)));
 
-      // Valida quantidades não-positivas explicitamente
+      // Bloqueia IDs duplicados ou desatualizados/concorrentes explicitamente
+      const seenMovIds = new Set<number>();
       for (const n of rawNovosItens) {
-        if (!n.movimentacao_id || idsAtivosSet.has(Number(n.movimentacao_id))) {
-          const qParsed = Number(n.quantidade);
-          if (!Number.isFinite(qParsed) || qParsed <= 0) {
-            throw new Error('Todos os itens da nota fiscal devem possuir quantidade válida maior que zero.');
+        if (n.movimentacao_id !== undefined && n.movimentacao_id !== null && String(n.movimentacao_id).trim() !== '') {
+          const mId = Number(n.movimentacao_id);
+          if (!Number.isInteger(mId) || mId <= 0) {
+            const err: any = new Error('Identificador de movimentação inválido na lista de itens da nota fiscal.');
+            err.statusCode = 400;
+            throw err;
           }
+          if (seenMovIds.has(mId)) {
+            const err: any = new Error(`Operação bloqueada: movimentacao_id duplicado (${mId}) na lista de itens da nota fiscal.`);
+            err.statusCode = 400;
+            throw err;
+          }
+          seenMovIds.add(mId);
+          if (!idsAtivosSet.has(mId)) {
+            const err: any = new Error(
+              `Conflito de concorrência: o item #${mId} já foi corrigido, estornado ou removido por outra requisição. Recarregue a nota fiscal antes de tentar novamente.`
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+        }
+
+        const qParsed = Number(n.quantidade);
+        if (!Number.isFinite(qParsed) || qParsed <= 0) {
+          const err: any = new Error('Todos os itens da nota fiscal devem possuir quantidade válida maior que zero.');
+          err.statusCode = 400;
+          throw err;
+        }
+        const prodIdParsed = Number(n.produto_id);
+        if (!Number.isInteger(prodIdParsed) || prodIdParsed <= 0) {
+          const err: any = new Error('Todos os itens da nota fiscal devem possuir produto válido.');
+          err.statusCode = 400;
+          throw err;
         }
       }
 
-      // Filtra itens que referenciam movimentações já inativas/estornadas que estavam abertas na tela antiga
-      const novosItens = rawNovosItens.filter((n) => {
-        if (!n.movimentacao_id) return Number(n.quantidade) > 0;
-        if (idsAtivosSet.has(Number(n.movimentacao_id))) return Number(n.quantidade) > 0;
-        return false;
-      });
+      if (Array.isArray(expected_movimentacao_ids)) {
+        const expectedSet = new Set<number>();
+        for (const v of expected_movimentacao_ids) {
+          const parsed = Number(v);
+          if (Number.isInteger(parsed) && parsed > 0) {
+            expectedSet.add(parsed);
+          }
+        }
+        const sameSize = expectedSet.size === idsAtivosSet.size;
+        const allMatch = sameSize && [...idsAtivosSet].every((activeId) => expectedSet.has(activeId));
+        if (!allMatch) {
+          const err: any = new Error(
+            'Conflito de concorrência: os itens desta nota fiscal foram modificados por outra requisição após o carregamento. Recarregue a nota antes de confirmar a correção.'
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+
+      const novosItens = rawNovosItens;
 
       if (novosItens.length === 0) {
-        throw new Error('A nota fiscal deve conter ao menos um item válido com quantidade maior que zero.');
+        const err: any = new Error('A nota fiscal deve conter ao menos um item válido com quantidade maior que zero.');
+        err.statusCode = 400;
+        throw err;
       }
 
       // Validação estrita por item (consumo atribuível, saldo disponível e proteção contra estoque negativo)
@@ -7026,7 +7207,11 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
           const itemValidade = item.data_validade ? String(item.data_validade).trim().slice(0, 10) : null;
 
           const prod = db.prepare('SELECT id, codigo, nome, unidade_medida, quantidade_atual FROM produtos WHERE id = ?').get(prodId) as any;
-          if (!prod) continue;
+          if (!prod) {
+            const err: any = new Error(`Produto #${prodId} não encontrado para inclusão na nota fiscal.`);
+            err.statusCode = 400;
+            throw err;
+          }
 
           const loteReg = upsertLoteEstoque({
             produto_id: prodId,
@@ -7092,7 +7277,10 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
 
     res.json({ message: 'Nota fiscal corrigida com sucesso mantendo a imutabilidade por estorno.' });
   } catch (err: any) {
-    const status = err?.statusCode === 404 ? 404 : 400;
+    const status =
+      err?.statusCode && [400, 403, 404, 409].includes(Number(err.statusCode))
+        ? Number(err.statusCode)
+        : 400;
     res.status(status).json({ error: err.message || 'Erro ao corrigir nota fiscal.' });
   }
 });

@@ -731,6 +731,27 @@ export interface HistoricoNotaFiscal {
   data_registro: string;
 }
 
+export interface AchadoInconsistenciaNota {
+  tipo:
+    | 'movimentacao_sem_vinculo_nf'
+    | 'nota_sem_itens_ativos'
+    | 'grupo_estornado_e_removido_sem_ativo'
+    | 'estorno_entrada_excedente';
+  produto_id?: number | null;
+  lote_id?: number | null;
+  movimentacoes_ids: number[];
+  quantidade_afetada: number;
+  detalhes: string;
+}
+
+export interface DiagnosticoInconsistenciaNota {
+  nota_fiscal_id: number;
+  numero_documento: string | null;
+  inconsistente: boolean;
+  somente_leitura: true;
+  achados: AchadoInconsistenciaNota[];
+}
+
 export interface NotaFiscal {
   id: number;
   numero_documento: string;
@@ -753,6 +774,7 @@ export interface NotaFiscal {
   valor_total?: number;
   itens?: NotaFiscalItem[];
   historico?: HistoricoNotaFiscal[];
+  diagnostico_inconsistencias?: DiagnosticoInconsistenciaNota;
 }
 
 export interface BIComparacaoMetrica {

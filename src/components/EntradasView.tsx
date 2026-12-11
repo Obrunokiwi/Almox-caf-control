@@ -42,6 +42,7 @@ import type {
   NotaFiscal,
   NotaFiscalItem,
   HistoricoNotaFiscal,
+  DiagnosticoInconsistenciaNota,
 } from '../types/index.ts';
 import {
   generateComprovanteNotaFiscalPDF,
@@ -196,6 +197,7 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
   const [detalheItens, setDetalheItens] = useState<NotaFiscalItem[]>([]);
   const [detalheItensOriginais, setDetalheItensOriginais] = useState<NotaFiscalItem[]>([]);
   const [detalheHistorico, setDetalheHistorico] = useState<HistoricoNotaFiscal[]>([]);
+  const [detalheDiagnostico, setDetalheDiagnostico] = useState<DiagnosticoInconsistenciaNota | null>(null);
   const [isLoadingDetalhe, setIsLoadingDetalhe] = useState(false);
   const [isEditingNota, setIsEditingNota] = useState(false);
   const [isConfirmingImpacto, setIsConfirmingImpacto] = useState(false);
@@ -509,6 +511,7 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
       setDetalheItens(loadedItens);
       setDetalheItensOriginais(loadedItens.map((it: NotaFiscalItem) => ({ ...it })));
       setDetalheHistorico(data.historico || []);
+      setDetalheDiagnostico(data.diagnostico_inconsistencias || null);
       setSelectedNotaId(notaId);
       setIsEditingNota(data.nota?.situacao === 'ABERTA' && !autoPromptReopen);
       setIsConfirmingImpacto(false);
@@ -797,8 +800,17 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
       }
     }
 
-    // Validação de saldo negativo, consumo atribuível, troca de lote e múltiplas linhas no mesmo lote
+    // Validação de IDs duplicados, saldo negativo, consumo atribuível, troca de lote e múltiplas linhas no mesmo lote
+    const seenMovIds = new Set<number>();
     for (const it of detalheItens) {
+      if (it.movimentacao_id) {
+        const mId = Number(it.movimentacao_id);
+        if (seenMovIds.has(mId)) {
+          setValidationError(`Identificador de movimentação duplicado (#${mId}) nos itens da nota fiscal.`);
+          return;
+        }
+        seenMovIds.add(mId);
+      }
       if (!it.produto_id || Number(it.quantidade) <= 0) {
         setValidationError('Todos os itens devem ter produto válido e quantidade maior que zero.');
         return;
@@ -940,6 +952,10 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
     setIsProcessingAction(true);
     setValidationError(null);
 
+    const expectedMovimentacaoIds = detalheItensOriginais
+      .filter((it) => it.movimentacao_id && Number(it.movimentacao_id) > 0)
+      .map((it) => Number(it.movimentacao_id));
+
     try {
       const res = await fetch(`/api/notas-fiscais/${detalheNota.id}`, {
         method: 'PUT',
@@ -949,6 +965,7 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
           fornecedor_id: detalheNota.fornecedor_id || null,
           centro_custo_id: detalheNota.centro_custo_id || null,
           observacao: detalheNota.observacao || null,
+          expected_movimentacao_ids: expectedMovimentacaoIds,
           itens: detalheItens.map((it) => ({
             movimentacao_id: it.movimentacao_id,
             produto_id: it.produto_id,
@@ -964,6 +981,10 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
 
       const data = await res.json();
       if (!res.ok) {
+        if (res.status === 409) {
+          setIsConfirmingImpacto(false);
+          await carregarDetalheNota(detalheNota.id);
+        }
         throw new Error(data.error || 'Erro ao salvar correções da nota fiscal.');
       }
 
@@ -1728,6 +1749,20 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
                 <div className="p-3 bg-rose-50 border border-rose-300 rounded-lg text-rose-800 flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                   <div className="flex-1">{validationError}</div>
+                </div>
+              )}
+
+              {detalheDiagnostico?.inconsistente && detalheDiagnostico.achados.length > 0 && (
+                <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-amber-900 space-y-1.5 text-[11px]">
+                  <div className="flex items-center gap-2 font-bold">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>Diagnóstico somente leitura: divergência histórica detectada nesta Nota Fiscal</span>
+                  </div>
+                  <ul className="list-disc pl-5 space-y-0.5 text-amber-800">
+                    {detalheDiagnostico.achados.map((a, idx) => (
+                      <li key={idx}>{a.detalhes}</li>
+                    ))}
+                  </ul>
                 </div>
               )}
 
