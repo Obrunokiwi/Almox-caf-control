@@ -194,6 +194,7 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
   const [selectedNotaId, setSelectedNotaId] = useState<number | null>(null);
   const [detalheNota, setDetalheNota] = useState<NotaFiscal | null>(null);
   const [detalheItens, setDetalheItens] = useState<NotaFiscalItem[]>([]);
+  const [detalheItensOriginais, setDetalheItensOriginais] = useState<NotaFiscalItem[]>([]);
   const [detalheHistorico, setDetalheHistorico] = useState<HistoricoNotaFiscal[]>([]);
   const [isLoadingDetalhe, setIsLoadingDetalhe] = useState(false);
   const [isEditingNota, setIsEditingNota] = useState(false);
@@ -504,7 +505,9 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
       }
       const data = await res.json();
       setDetalheNota(data.nota);
-      setDetalheItens(data.itens || []);
+      const loadedItens = data.itens || [];
+      setDetalheItens(loadedItens);
+      setDetalheItensOriginais(loadedItens.map((it: NotaFiscalItem) => ({ ...it })));
       setDetalheHistorico(data.historico || []);
       setSelectedNotaId(notaId);
       setIsEditingNota(data.nota?.situacao === 'ABERTA' && !autoPromptReopen);
@@ -741,7 +744,16 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
         marca: '',
         nomenclatura_fornecedor: '',
         saldo_atual_lote: 0,
+        saldo_atual_produto: 0,
         consumido_lote: 0,
+        consumo_historico_lote: 0,
+        consumo_anterior_lote: 0,
+        consumo_posterior_lote: 0,
+        consumo_concorrente_lote: 0,
+        quantidade_minima_permitida: 0,
+        pode_remover_item: true,
+        rastreabilidade_completa_nf: true,
+        motivo_limitacao_rastreabilidade: null,
       },
     ]);
   };
@@ -753,11 +765,19 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
       return;
     }
 
-    // Regra estrita A.3: se o item já teve saídas/consumo, bloqueia a remoção
-    if (targetItem.consumido_lote && targetItem.consumido_lote > 0) {
-      const msg = `Correção bloqueada: O lote "${targetItem.numero_lote || '—'}" do produto "${targetItem.produto_codigo} - ${targetItem.produto_nome}" já teve ${targetItem.consumido_lote} unidades consumidas/dispensadas. Este item não pode ser removido da nota fiscal.`;
+    const minPermitida = round4(Number(targetItem.quantidade_minima_permitida ?? targetItem.consumido_lote ?? 0));
+    const podeRemover =
+      targetItem.pode_remover_item !== undefined ? targetItem.pode_remover_item : minPermitida <= 0.0001;
+
+    // Mesma regra do backend: bloqueia remoção se houver consumo atribuível ou risco de estoque negativo
+    if (!podeRemover) {
+      const consumido = round4(Number(targetItem.consumido_lote || 0));
+      const msg =
+        consumido > 0.0001
+          ? `Correção bloqueada: O lote "${targetItem.numero_lote || '—'}" do produto "${targetItem.produto_codigo} - ${targetItem.produto_nome}" já teve ${consumido} unidades efetivamente consumidas/dispensadas neste recebimento. Este item não pode ser removido da nota fiscal.`
+          : `Correção bloqueada: O item "${targetItem.produto_codigo} - ${targetItem.produto_nome}" (lote "${targetItem.numero_lote || '—'}") não pode ser removido pois o saldo disponível (${targetItem.saldo_atual_lote ?? 0} un.) é inferior à quantidade da nota, o que geraria estoque negativo.`;
       setValidationError(msg);
-      toast.error('Bloqueio por Consumo', msg);
+      toast.error('Bloqueio por Consumo / Saldo', msg);
       return;
     }
 
@@ -770,17 +790,117 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
     if (!detalheNota) return;
     setValidationError(null);
 
-    // Validação de saldo negativo e consumo já ocorrido
+    const originaisMap = new Map<number, NotaFiscalItem>();
+    for (const orig of detalheItensOriginais) {
+      if (orig.movimentacao_id) {
+        originaisMap.set(Number(orig.movimentacao_id), orig);
+      }
+    }
+
+    // Validação de saldo negativo, consumo atribuível, troca de lote e múltiplas linhas no mesmo lote
     for (const it of detalheItens) {
       if (!it.produto_id || Number(it.quantidade) <= 0) {
         setValidationError('Todos os itens devem ter produto válido e quantidade maior que zero.');
         return;
       }
-      if (it.consumido_lote && it.consumido_lote > 0 && Number(it.quantidade) < it.consumido_lote) {
-        const msg = `Correção bloqueada: O lote "${it.numero_lote || '—'}" do produto "${it.produto_codigo} - ${it.produto_nome}" já teve ${it.consumido_lote} unidades consumidas/dispensadas. A nova quantidade não pode ser menor que ${it.consumido_lote}.`;
-        setValidationError(msg);
-        toast.error('Bloqueio de Saldo Negativo', msg);
-        return;
+
+      if (it.movimentacao_id) {
+        const orig = originaisMap.get(Number(it.movimentacao_id));
+        const minPermitida = round4(Number(it.quantidade_minima_permitida ?? it.consumido_lote ?? 0));
+        const podeAlterarLote = it.pode_remover_item !== undefined ? it.pode_remover_item : minPermitida <= 0.0001;
+
+        if (orig) {
+          const origLoteNorm = orig.numero_lote ? String(orig.numero_lote).trim().toUpperCase() : null;
+          const novoLoteNorm = it.numero_lote ? String(it.numero_lote).trim().toUpperCase() : origLoteNorm;
+          if (novoLoteNorm !== origLoteNorm && !podeAlterarLote) {
+            const msg = `Correção bloqueada: Não é possível alterar o lote "${orig.numero_lote || '—'}" do produto "${it.produto_codigo} - ${it.produto_nome}" porque há consumo vinculado ou saldo insuficiente no lote original (mínimo exigido: ${minPermitida} un.).`;
+            setValidationError(msg);
+            toast.error('Bloqueio de Alteração de Lote', msg);
+            return;
+          }
+        }
+
+        if (Number(it.quantidade) < minPermitida - 0.0001) {
+          const consumido = round4(Number(it.consumido_lote || 0));
+          const msg =
+            consumido > 0.0001 && minPermitida <= consumido + 0.0001
+              ? `Correção bloqueada: O lote "${it.numero_lote || '—'}" do produto "${it.produto_codigo} - ${it.produto_nome}" já teve ${consumido} unidades consumidas/dispensadas neste recebimento. A nova quantidade não pode ser menor que ${minPermitida}.`
+              : `Correção bloqueada: A quantidade do produto "${it.produto_codigo} - ${it.produto_nome}" (lote "${it.numero_lote || '—'}") não pode ser menor que ${minPermitida}, considerando o saldo disponível e o histórico do lote.`;
+          setValidationError(msg);
+          toast.error('Bloqueio de Saldo Negativo', msg);
+          return;
+        }
+      }
+    }
+
+    // Simulação cumulativa por lote e produto (mesma regra do backend para múltiplos itens no mesmo lote)
+    const simLoteSaldo = new Map<number, number>();
+    const simProdSaldo = new Map<number, number>();
+    for (const orig of detalheItensOriginais) {
+      if (!orig.movimentacao_id) continue;
+      if (orig.lote_id && !simLoteSaldo.has(Number(orig.lote_id))) {
+        simLoteSaldo.set(Number(orig.lote_id), round4(Number(orig.saldo_atual_lote ?? 0)));
+      }
+      if (!simProdSaldo.has(Number(orig.produto_id))) {
+        const prodCatalog = produtos.find((p) => Number(p.id) === Number(orig.produto_id));
+        simProdSaldo.set(
+          Number(orig.produto_id),
+          round4(Number(orig.saldo_atual_produto ?? prodCatalog?.quantidade_atual ?? 0))
+        );
+      }
+    }
+
+    for (const orig of detalheItensOriginais) {
+      if (!orig.movimentacao_id) continue;
+      const atual = detalheItens.find(
+        (n) => n.movimentacao_id && Number(n.movimentacao_id) === Number(orig.movimentacao_id)
+      );
+      const qtdOrig = round4(Number(orig.quantidade || 0));
+
+      if (!atual) {
+        if (orig.lote_id) {
+          const nextLote = round4((simLoteSaldo.get(Number(orig.lote_id)) ?? 0) - qtdOrig);
+          if (nextLote < -0.0001) {
+            const msg = `Correção bloqueada: A remoção combinada dos itens do lote "${orig.numero_lote || '—'}" (${orig.produto_codigo} - ${orig.produto_nome}) deixaria o saldo do lote negativo.`;
+            setValidationError(msg);
+            toast.error('Bloqueio de Saldo Negativo', msg);
+            return;
+          }
+          simLoteSaldo.set(Number(orig.lote_id), Math.max(0, nextLote));
+        }
+        const nextProd = round4((simProdSaldo.get(Number(orig.produto_id)) ?? 0) - qtdOrig);
+        if (nextProd < -0.0001) {
+          const msg = `Correção bloqueada: A remoção combinada do produto "${orig.produto_codigo} - ${orig.produto_nome}" deixaria o saldo geral negativo.`;
+          setValidationError(msg);
+          toast.error('Bloqueio de Saldo Negativo', msg);
+          return;
+        }
+        simProdSaldo.set(Number(orig.produto_id), Math.max(0, nextProd));
+      } else {
+        const novaQtd = round4(Number(atual.quantidade || 0));
+        const origLoteNorm = orig.numero_lote ? String(orig.numero_lote).trim().toUpperCase() : null;
+        const novoLoteNorm = atual.numero_lote ? String(atual.numero_lote).trim().toUpperCase() : origLoteNorm;
+        const deltaQtd = novoLoteNorm === origLoteNorm ? round4(novaQtd - qtdOrig) : -qtdOrig;
+
+        if (orig.lote_id) {
+          const nextLote = round4((simLoteSaldo.get(Number(orig.lote_id)) ?? 0) + deltaQtd);
+          if (nextLote < -0.0001) {
+            const msg = `Correção bloqueada: A alteração combinada do lote "${orig.numero_lote || '—'}" (${orig.produto_codigo} - ${orig.produto_nome}) deixaria o saldo do lote negativo.`;
+            setValidationError(msg);
+            toast.error('Bloqueio de Saldo Negativo', msg);
+            return;
+          }
+          simLoteSaldo.set(Number(orig.lote_id), Math.max(0, nextLote));
+        }
+        const deltaProd = round4(novaQtd - qtdOrig);
+        const nextProd = round4((simProdSaldo.get(Number(orig.produto_id)) ?? 0) + deltaProd);
+        if (nextProd < -0.0001) {
+          const msg = `Correção bloqueada: A alteração combinada do produto "${orig.produto_codigo} - ${orig.produto_nome}" deixaria o saldo geral negativo.`;
+          setValidationError(msg);
+          toast.error('Bloqueio de Saldo Negativo', msg);
+          return;
+        }
+        simProdSaldo.set(Number(orig.produto_id), Math.max(0, nextProd));
       }
     }
 
@@ -792,9 +912,21 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
       if (!it.movimentacao_id) {
         summary.push(`+ Novo item: ${prodLabel} (+${it.quantidade} ${it.unidade_medida}, Lote: ${it.numero_lote || '—'})`);
       } else {
-        summary.push(
-          `• Item ${prodLabel}: lote "${it.numero_lote || '—'}" com ${it.quantidade} ${it.unidade_medida} (consumido até o momento: ${it.consumido_lote || 0} un.)`
-        );
+        const minPermitida = round4(Number(it.quantidade_minima_permitida ?? it.consumido_lote ?? 0));
+        const consumoAnt = round4(Number(it.consumo_anterior_lote || 0));
+        if (it.rastreabilidade_completa_nf === false) {
+          summary.push(
+            `• Item ${prodLabel}: lote "${it.numero_lote || '—'}" com ${it.quantidade} ${it.unidade_medida} (histórico total do lote: ${it.consumo_historico_lote || 0} un.; mínimo permitido: ${minPermitida} un. — lote compartilhado)`
+          );
+        } else if (consumoAnt > 0) {
+          summary.push(
+            `• Item ${prodLabel}: lote "${it.numero_lote || '—'}" com ${it.quantidade} ${it.unidade_medida} (consumido neste recebimento: ${it.consumido_lote || 0} un.; histórico anterior do lote: ${consumoAnt} un.)`
+          );
+        } else {
+          summary.push(
+            `• Item ${prodLabel}: lote "${it.numero_lote || '—'}" com ${it.quantidade} ${it.unidade_medida} (consumido neste recebimento: ${it.consumido_lote || 0} un.)`
+          );
+        }
       }
     }
 
@@ -1830,6 +1962,20 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
                   )}
                 </div>
 
+                {/* Alerta de rastreabilidade compartilhada entre múltiplas NFs no mesmo lote */}
+                {detalheItens.some((it) => it.rastreabilidade_completa_nf === false && it.motivo_limitacao_rastreabilidade) && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 flex items-start gap-2.5 text-[11px]">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <div className="font-bold">Rastreabilidade compartilhada em lote com múltiplos recebimentos</div>
+                      <p className="text-amber-800">
+                        Um ou mais itens desta nota compartilham o mesmo lote com outros recebimentos e possuem saídas posteriores.
+                        O sistema não atribui consumo individual artificial entre notas: a edição e a remoção são validadas pelo saldo disponível atual e pelo histórico líquido do lote para impedir estoque negativo.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
                 <div className="border border-slate-200 rounded-xl overflow-hidden">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-slate-100 text-slate-700 font-bold uppercase tracking-wider border-b border-slate-200">
@@ -1846,7 +1992,11 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
                     </thead>
                     <tbody className="divide-y divide-slate-200">
                       {detalheItens.map((it, idx) => {
-                        const jaConsumido = Number(it.consumido_lote || 0);
+                        const jaConsumido = round4(Number(it.consumido_lote || 0));
+                        const minPermitida = round4(Number(it.quantidade_minima_permitida ?? jaConsumido));
+                        const consumoAnterior = round4(Number(it.consumo_anterior_lote || 0));
+                        const podeRemover = it.pode_remover_item !== undefined ? it.pode_remover_item : minPermitida <= 0.0001;
+                        const loteBloqueadoPorConsumo = Boolean(it.movimentacao_id && minPermitida > 0.0001);
 
                         return (
                           <tr key={idx} className="hover:bg-slate-50 transition-colors">
@@ -1868,11 +2018,23 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
                                   placeholder="Selecione o produto..."
                                 />
                               ) : (
-                                <div>
-                                  <span className="font-mono font-semibold text-teal-800">
-                                    {it.produto_codigo}
-                                  </span>{' '}
-                                  - <span className="font-medium text-slate-800">{it.produto_nome}</span>
+                                <div className="space-y-0.5">
+                                  <div>
+                                    <span className="font-mono font-semibold text-teal-800">
+                                      {it.produto_codigo}
+                                    </span>{' '}
+                                    - <span className="font-medium text-slate-800">{it.produto_nome}</span>
+                                  </div>
+                                  {consumoAnterior > 0 && (
+                                    <div className="text-[10px] text-slate-500">
+                                      Histórico anterior do lote: {consumoAnterior} un. (não atribuído a esta NF)
+                                    </div>
+                                  )}
+                                  {it.rastreabilidade_completa_nf === false && it.motivo_limitacao_rastreabilidade && (
+                                    <div className="text-[10px] text-amber-700 font-medium">
+                                      Lote compartilhado: {it.motivo_limitacao_rastreabilidade}
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </td>
@@ -1882,13 +2044,23 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
                               {isEditingNota ? (
                                 <input
                                   type="text"
+                                  disabled={loteBloqueadoPorConsumo}
+                                  title={
+                                    loteBloqueadoPorConsumo
+                                      ? 'Lote bloqueado para alteração pois há consumo vinculado ou saldo insuficiente no lote original.'
+                                      : undefined
+                                  }
                                   value={it.numero_lote || ''}
                                   onChange={(e) => {
                                     const next = [...detalheItens];
                                     next[idx].numero_lote = e.target.value.toUpperCase();
                                     setDetalheItens(next);
                                   }}
-                                  className="w-24 px-2 py-1 border border-slate-300 rounded font-mono text-center text-xs"
+                                  className={`w-24 px-2 py-1 border rounded font-mono text-center text-xs ${
+                                    loteBloqueadoPorConsumo
+                                      ? 'border-slate-200 bg-slate-100 text-slate-500 cursor-not-allowed'
+                                      : 'border-slate-300'
+                                  }`}
                                 />
                               ) : (
                                 <span className="font-mono font-bold text-slate-700">
@@ -1928,7 +2100,7 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
                                 <div className="space-y-0.5">
                                   <input
                                     type="number"
-                                    min={jaConsumido}
+                                    min={minPermitida}
                                     step="any"
                                     value={it.quantidade}
                                     onChange={(e) => {
@@ -1937,14 +2109,16 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
                                       setDetalheItens(next);
                                     }}
                                     className={`w-20 px-2 py-1 border rounded text-right font-mono font-bold text-xs ${
-                                      Number(it.quantidade) < jaConsumido
+                                      Number(it.quantidade) < minPermitida - 0.0001
                                         ? 'border-rose-500 bg-rose-50 text-rose-700'
                                         : 'border-slate-300'
                                     }`}
                                   />
-                                  {jaConsumido > 0 && (
+                                  {minPermitida > 0 && (
                                     <div className="text-[10px] text-amber-700">
-                                      Mín: {jaConsumido} (já consumido)
+                                      {jaConsumido > 0 && minPermitida <= jaConsumido + 0.0001
+                                        ? `Mín: ${minPermitida} (consumido nesta NF)`
+                                        : `Mín: ${minPermitida} (limite de saldo/lote)`}
                                     </div>
                                   )}
                                 </div>
@@ -1954,8 +2128,13 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
                                     {it.quantidade}
                                   </span>
                                   {jaConsumido > 0 && (
-                                    <div className="text-[10px] text-slate-400">
-                                      Consumido: {jaConsumido} un.
+                                    <div className="text-[10px] text-slate-500">
+                                      Consumido nesta NF: {jaConsumido} un.
+                                    </div>
+                                  )}
+                                  {it.rastreabilidade_completa_nf === false && (it.consumo_posterior_lote || 0) > 0 && (
+                                    <div className="text-[10px] text-amber-700">
+                                      Saídas posteriores no lote: {it.consumo_posterior_lote} un. (compart.)
                                     </div>
                                   )}
                                 </div>
@@ -2011,8 +2190,16 @@ export const EntradasView: React.FC<EntradasViewProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => handleRemoveItemFromDetalhe(idx)}
-                                  className="p-1 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded cursor-pointer"
-                                  title="Remover item da nota"
+                                  className={`p-1 rounded cursor-pointer ${
+                                    podeRemover
+                                      ? 'text-rose-500 hover:text-rose-700 hover:bg-rose-50'
+                                      : 'text-slate-300 hover:text-rose-500 hover:bg-rose-50'
+                                  }`}
+                                  title={
+                                    podeRemover
+                                      ? 'Remover item da nota'
+                                      : `Remoção bloqueada (mínimo exigido: ${minPermitida} un.)`
+                                  }
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>

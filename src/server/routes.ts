@@ -5479,6 +5479,11 @@ apiRouter.post('/entradas', (req, res) => {
     res.status(403).json({ error: 'Apenas Almoxarifes e Administradores podem registrar entradas de estoque' });
     return;
   }
+  const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+  if (!hasAreaAccess(user, areaSigla)) {
+    res.status(403).json({ error: `Acesso negado. Você não possui autorização para registrar entradas na área "${areaSigla}".` });
+    return;
+  }
 
   const {
     produto_id,
@@ -5727,42 +5732,356 @@ apiRouter.post('/entradas', (req, res) => {
 // 7.1 GESTÃO DE NOTAS FISCAIS (LISTAGEM, DETALHES, CORREÇÃO E FECHAMENTO)
 // ============================================================================
 
+export interface AvaliacaoConsumoItemNota {
+  consumido_lote: number;
+  consumo_historico_lote: number;
+  consumo_anterior_lote: number;
+  consumo_posterior_lote: number;
+  consumo_concorrente_lote: number;
+  saldo_atual_lote: number;
+  saldo_atual_produto: number;
+  saldo_disponivel_para_abate: number;
+  quantidade_minima_permitida: number;
+  pode_remover_item: boolean;
+  rastreabilidade_completa_nf: boolean;
+  motivo_limitacao_rastreabilidade: string | null;
+}
+
+interface LotLedgerRow {
+  id: number;
+  tipo: string;
+  motivo_diverso: string | null;
+  quantidade: number;
+  nota_fiscal_id: number | null;
+  consumo_id: number | null;
+  requisicao_id: number | null;
+  documento_referencia: string | null;
+}
+
+const MOTIVOS_ENTRADA_NF_INATIVOS = new Set([
+  'Entrada corrigida (estornada)',
+  'Entrada corrigida (item removido)',
+]);
+
+const MOTIVOS_CHAIN_PROPRIO_ITEM = new Set([
+  'Entrada corrigida (estornada)',
+  'Estorno para correção de item na NF',
+  'Entrada corrigida (item removido)',
+  'Estorno por remoção de item na NF',
+]);
+
+function pairLotExitsWithReversals(movs: LotLedgerRow[]): Map<number, number> {
+  const netSaidaById = new Map<number, number>();
+  const openExits: Array<{
+    id: number;
+    remaining: number;
+    consumo_id: number | null;
+    requisicao_id: number | null;
+  }> = [];
+
+  for (const m of movs) {
+    if (m.tipo === 'saida') {
+      const q = round4(Math.max(0, Number(m.quantidade || 0)));
+      netSaidaById.set(m.id, q);
+      openExits.push({
+        id: m.id,
+        remaining: q,
+        consumo_id: m.consumo_id ? Number(m.consumo_id) : null,
+        requisicao_id: m.requisicao_id ? Number(m.requisicao_id) : null,
+      });
+    } else if (m.tipo === 'estorno_saida') {
+      let rev = round4(Math.max(0, Number(m.quantidade || 0)));
+      const deductMatching = (predicate: (e: (typeof openExits)[number]) => boolean) => {
+        for (let i = openExits.length - 1; i >= 0 && rev > 0.0001; i--) {
+          const e = openExits[i];
+          if (e.remaining > 0.0001 && predicate(e)) {
+            const take = round4(Math.min(rev, e.remaining));
+            e.remaining = round4(e.remaining - take);
+            rev = round4(rev - take);
+            netSaidaById.set(e.id, e.remaining);
+          }
+        }
+      };
+
+      if (m.consumo_id) {
+        deductMatching((e) => e.consumo_id === Number(m.consumo_id));
+      }
+      if (rev > 0.0001 && m.requisicao_id) {
+        deductMatching((e) => e.requisicao_id === Number(m.requisicao_id));
+      }
+      if (rev > 0.0001 && m.documento_referencia) {
+        const match = /^ESTORNO-LANC-(\d+)$/i.exec(String(m.documento_referencia).trim());
+        if (match) {
+          const targetMovId = Number(match[1]);
+          deductMatching((e) => e.id === targetMovId);
+        }
+      }
+      if (rev > 0.0001) {
+        deductMatching(() => true);
+      }
+    }
+  }
+
+  return netSaidaById;
+}
+
 /**
- * Calcula a quantidade efetivamente consumida/dispensada de um lote a partir
- * das movimentações reais de saída (excluindo estornos de entrada da própria NF).
+ * Avalia o consumo histórico do lote, o consumo atribuível especificamente a este
+ * recebimento da Nota Fiscal, eventuais limitações de rastreabilidade por lote
+ * compartilhado e os limites seguros para edição/remoção sem gerar estoque negativo.
  */
-function obterQuantidadeConsumidaLote(
+export function avaliarConsumoEValidacaoItemNota(params: {
+  notaFiscalId?: number | null;
+  movimentacaoId?: number | null;
+  produtoId: number;
+  loteId?: number | null;
+  numeroLote?: string | null;
+  qtdItemNota: number;
+  saldoAtualLote?: number | null;
+  saldoAtualProduto?: number | null;
+}): AvaliacaoConsumoItemNota {
+  const produtoId = Number(params.produtoId);
+  const loteId = params.loteId && Number(params.loteId) > 0 ? Number(params.loteId) : null;
+  const notaFiscalId = params.notaFiscalId && Number(params.notaFiscalId) > 0 ? Number(params.notaFiscalId) : null;
+  const movimentacaoId = params.movimentacaoId && Number(params.movimentacaoId) > 0 ? Number(params.movimentacaoId) : null;
+  const qtdOriginal = round4(Math.max(0, Number(params.qtdItemNota || 0)));
+  const loteNumNorm = params.numeroLote ? String(params.numeroLote).trim().toUpperCase() : '';
+
+  let saldoAtualProduto = params.saldoAtualProduto;
+  if (saldoAtualProduto === undefined || saldoAtualProduto === null) {
+    const prodRow = db.prepare('SELECT quantidade_atual FROM produtos WHERE id = ?').get(produtoId) as
+      | { quantidade_atual: number }
+      | undefined;
+    saldoAtualProduto = Number(prodRow?.quantidade_atual ?? 0);
+  }
+  saldoAtualProduto = round4(Math.max(0, Number(saldoAtualProduto || 0)));
+
+  let saldoAtualLote = params.saldoAtualLote;
+  if (loteId && (saldoAtualLote === undefined || saldoAtualLote === null)) {
+    const loteRow = db.prepare('SELECT quantidade_atual FROM lotes_estoque WHERE id = ? AND produto_id = ?').get(loteId, produtoId) as
+      | { quantidade_atual: number }
+      | undefined;
+    saldoAtualLote = Number(loteRow?.quantidade_atual ?? 0);
+  }
+  const saldoLoteNormalizado = loteId
+    ? round4(Math.max(0, Number(saldoAtualLote ?? 0)))
+    : saldoAtualProduto;
+
+  const saldoDisponivelParaAbate = loteId
+    ? round4(Math.min(saldoLoteNormalizado, saldoAtualProduto))
+    : saldoAtualProduto;
+  const minimoPorSaldo = round4(Math.max(0, qtdOriginal - saldoDisponivelParaAbate));
+
+  let movs: LotLedgerRow[] = [];
+  const isPlaceholder = !loteNumNorm || isPlaceholderLoteNumero(loteNumNorm);
+
+  if (loteId) {
+    if (isPlaceholder) {
+      movs = db.prepare(`
+        SELECT id, tipo, motivo_diverso, quantidade, nota_fiscal_id, consumo_id, requisicao_id, documento_referencia
+        FROM movimentacoes
+        WHERE produto_id = ?
+          AND (
+            lote_id = ?
+            OR (
+              lote_id IS NULL
+              AND UPPER(TRIM(COALESCE(numero_lote, ''))) IN ('', 'SEM LOTE', 'S/ LOTE', 'S/L', 'SEM VALIDADE', 'N/A', 'LOTE-PADRAO', 'PADRAO-SEM-VALIDADE')
+            )
+          )
+        ORDER BY id ASC
+      `).all(produtoId, loteId) as unknown as LotLedgerRow[];
+    } else {
+      movs = db.prepare(`
+        SELECT id, tipo, motivo_diverso, quantidade, nota_fiscal_id, consumo_id, requisicao_id, documento_referencia
+        FROM movimentacoes
+        WHERE produto_id = ? AND lote_id = ?
+        ORDER BY id ASC
+      `).all(produtoId, loteId) as unknown as LotLedgerRow[];
+    }
+  } else if (!isPlaceholder) {
+    movs = db.prepare(`
+      SELECT id, tipo, motivo_diverso, quantidade, nota_fiscal_id, consumo_id, requisicao_id, documento_referencia
+      FROM movimentacoes
+      WHERE produto_id = ? AND UPPER(TRIM(COALESCE(numero_lote, ''))) = ?
+      ORDER BY id ASC
+    `).all(produtoId, loteNumNorm) as unknown as LotLedgerRow[];
+  } else {
+    return {
+      consumido_lote: 0,
+      consumo_historico_lote: 0,
+      consumo_anterior_lote: 0,
+      consumo_posterior_lote: 0,
+      consumo_concorrente_lote: 0,
+      saldo_atual_lote: saldoLoteNormalizado,
+      saldo_atual_produto: saldoAtualProduto,
+      saldo_disponivel_para_abate: saldoDisponivelParaAbate,
+      quantidade_minima_permitida: round4(Math.min(qtdOriginal, minimoPorSaldo)),
+      pode_remover_item: minimoPorSaldo <= 0.0001,
+      rastreabilidade_completa_nf: false,
+      motivo_limitacao_rastreabilidade:
+        'Item sem lote específico vinculado; validação realizada pelo saldo físico disponível do produto.',
+    };
+  }
+
+  const netSaidaById = pairLotExitsWithReversals(movs);
+
+  const otherActiveSameNfCount = notaFiscalId
+    ? movs.filter(
+        (m) =>
+          m.tipo === 'entrada' &&
+          Number(m.nota_fiscal_id || 0) === notaFiscalId &&
+          m.id !== (movimentacaoId || 0) &&
+          !MOTIVOS_ENTRADA_NF_INATIVOS.has(m.motivo_diverso || '')
+      ).length
+    : 0;
+
+  let inicioRecebimentoMovId = movimentacaoId || 0;
+  if (movimentacaoId && notaFiscalId && otherActiveSameNfCount === 0) {
+    let cutoffRemovedId = 0;
+    for (const m of movs) {
+      if (
+        m.id < movimentacaoId &&
+        Number(m.nota_fiscal_id || 0) === notaFiscalId &&
+        (m.motivo_diverso === 'Entrada corrigida (item removido)' ||
+          m.motivo_diverso === 'Estorno por remoção de item na NF')
+      ) {
+        cutoffRemovedId = Math.max(cutoffRemovedId, m.id);
+      }
+    }
+    const earliestRevision = movs.find(
+      (m) =>
+        m.id > cutoffRemovedId &&
+        m.id <= movimentacaoId &&
+        Number(m.nota_fiscal_id || 0) === notaFiscalId &&
+        m.tipo === 'entrada' &&
+        (m.id === movimentacaoId || m.motivo_diverso === 'Entrada corrigida (estornada)')
+    );
+    if (earliestRevision) {
+      inicioRecebimentoMovId = earliestRevision.id;
+    }
+  }
+
+  let entradasAntes = 0;
+  let consumoAnteriorLote = 0;
+  for (const m of movs) {
+    if (inicioRecebimentoMovId > 0 && m.id >= inicioRecebimentoMovId) break;
+    if (m.tipo === 'entrada') {
+      entradasAntes = round4(entradasAntes + Number(m.quantidade || 0));
+    } else if (m.tipo === 'estorno_entrada') {
+      entradasAntes = round4(entradasAntes - Number(m.quantidade || 0));
+    } else if (m.tipo === 'saida') {
+      consumoAnteriorLote = round4(consumoAnteriorLote + (netSaidaById.get(m.id) || 0));
+    }
+  }
+
+  const saldoPrevio = round4(Math.max(0, entradasAntes - consumoAnteriorLote));
+
+  let otherNetAdditions = 0;
+  let consumoPosteriorLote = 0;
+  let consumoExclusivoNf = 0;
+  let consumoConcorrenteLote = 0;
+  let houveConsumoAmbiguo = false;
+  let pigeonholeMin = 0;
+
+  for (const m of movs) {
+    if (inicioRecebimentoMovId > 0 && m.id <= inicioRecebimentoMovId) continue;
+
+    const isSameNf = notaFiscalId !== null && Number(m.nota_fiscal_id || 0) === notaFiscalId;
+    const isSelfChain =
+      isSameNf &&
+      (m.id === (movimentacaoId || 0) ||
+        MOTIVOS_CHAIN_PROPRIO_ITEM.has(m.motivo_diverso || '') ||
+        otherActiveSameNfCount === 0);
+
+    if (m.tipo === 'entrada') {
+      if (!isSelfChain) {
+        otherNetAdditions = round4(otherNetAdditions + Number(m.quantidade || 0));
+      }
+      continue;
+    }
+
+    if (m.tipo === 'estorno_entrada') {
+      if (!isSelfChain) {
+        otherNetAdditions = round4(Math.max(0, otherNetAdditions - Number(m.quantidade || 0)));
+      }
+      continue;
+    }
+
+    if (m.tipo === 'saida') {
+      const qNet = round4(netSaidaById.get(m.id) || 0);
+      if (qNet <= 0.0001) continue;
+
+      consumoPosteriorLote = round4(consumoPosteriorLote + qNet);
+      const maxOtherAvailableNow = round4(Math.max(0, saldoPrevio + otherNetAdditions));
+
+      if (maxOtherAvailableNow <= 0.0001 && !houveConsumoAmbiguo) {
+        consumoExclusivoNf = round4(consumoExclusivoNf + qNet);
+      } else {
+        houveConsumoAmbiguo = true;
+        consumoConcorrenteLote = round4(consumoConcorrenteLote + qNet);
+      }
+
+      const excessOverOther = round4(Math.max(0, consumoPosteriorLote - maxOtherAvailableNow));
+      pigeonholeMin = round4(Math.max(pigeonholeMin, Math.min(qtdOriginal, excessOverOther)));
+    }
+  }
+
+  const consumoHistoricoLote = round4(consumoAnteriorLote + consumoPosteriorLote);
+  const consumidoLoteAtribuivel = round4(Math.min(qtdOriginal, consumoExclusivoNf));
+  const rastreabilidadeCompletaNf = !houveConsumoAmbiguo;
+  const quantidadeMinimaPermitida = round4(
+    Math.min(qtdOriginal, Math.max(consumidoLoteAtribuivel, pigeonholeMin, minimoPorSaldo))
+  );
+  const podeRemoverItem =
+    consumidoLoteAtribuivel <= 0.0001 && pigeonholeMin <= 0.0001 && minimoPorSaldo <= 0.0001;
+
+  let motivoLimitacao: string | null = null;
+  if (houveConsumoAmbiguo) {
+    if (saldoPrevio > 0.0001 && otherNetAdditions > 0.0001) {
+      motivoLimitacao = `O lote já possuía saldo anterior (${saldoPrevio} un.) e recebeu outras entradas concorrentes com saídas posteriores (${consumoPosteriorLote} un.). Não é possível isolar o consumo por NF individual; a edição é validada pelo saldo disponível (${saldoDisponivelParaAbate} un.) e histórico do lote.`;
+    } else if (saldoPrevio > 0.0001) {
+      motivoLimitacao = `O lote já possuía saldo anterior disponível (${saldoPrevio} un.) quando ocorreram saídas posteriores (${consumoPosteriorLote} un.). Não é possível isolar o consumo por NF individual; a edição é validada pelo saldo disponível (${saldoDisponivelParaAbate} un.) e histórico do lote.`;
+    } else {
+      motivoLimitacao = `Múltiplas entradas compartilham este lote com saídas posteriores (${consumoPosteriorLote} un.). Não é possível isolar o consumo por NF individual; a edição é validada pelo saldo disponível (${saldoDisponivelParaAbate} un.) e histórico do lote.`;
+    }
+  }
+
+  return {
+    consumido_lote: consumidoLoteAtribuivel,
+    consumo_historico_lote: consumoHistoricoLote,
+    consumo_anterior_lote: consumoAnteriorLote,
+    consumo_posterior_lote: consumoPosteriorLote,
+    consumo_concorrente_lote: consumoConcorrenteLote,
+    saldo_atual_lote: saldoLoteNormalizado,
+    saldo_atual_produto: saldoAtualProduto,
+    saldo_disponivel_para_abate: saldoDisponivelParaAbate,
+    quantidade_minima_permitida: quantidadeMinimaPermitida,
+    pode_remover_item: podeRemoverItem,
+    rastreabilidade_completa_nf: rastreabilidadeCompletaNf,
+    motivo_limitacao_rastreabilidade: motivoLimitacao,
+  };
+}
+
+/**
+ * Calcula a quantidade efetivamente consumida atribuível ao recebimento específico
+ * (compatível com chamadas simples ou com contexto completo de NF/movimentação).
+ */
+export function obterQuantidadeConsumidaLote(
   produtoId: number,
   loteId: number | null | undefined,
   numeroLote: string | null | undefined,
-  qtdItemNota: number
+  qtdItemNota: number,
+  notaFiscalId?: number | null,
+  movimentacaoId?: number | null
 ): number {
-  const loteNumNorm = numeroLote ? String(numeroLote).trim().toUpperCase() : '';
-  let row: any;
-  if (loteId && Number(loteId) > 0) {
-    row = db.prepare(`
-      SELECT
-        COALESCE(SUM(CASE WHEN tipo = 'saida' THEN quantidade ELSE 0 END), 0) -
-        COALESCE(SUM(CASE WHEN tipo = 'estorno_saida' THEN quantidade ELSE 0 END), 0) AS consumido_liquido
-      FROM movimentacoes
-      WHERE produto_id = ? AND lote_id = ?
-    `).get(produtoId, Number(loteId));
-  } else if (loteNumNorm && loteNumNorm !== 'SEM LOTE' && loteNumNorm !== 'LOTE-PADRAO') {
-    row = db.prepare(`
-      SELECT
-        COALESCE(SUM(CASE WHEN tipo = 'saida' THEN quantidade ELSE 0 END), 0) -
-        COALESCE(SUM(CASE WHEN tipo = 'estorno_saida' THEN quantidade ELSE 0 END), 0) AS consumido_liquido
-      FROM movimentacoes
-      WHERE produto_id = ? AND UPPER(TRIM(COALESCE(numero_lote, ''))) = ?
-    `).get(produtoId, loteNumNorm);
-  } else {
-    return 0;
-  }
-
-  const consumidoLiquido = round4(Math.max(0, Number(row?.consumido_liquido ?? 0)));
-  if (consumidoLiquido <= 0) return 0;
-
-  return round4(Math.min(Number(qtdItemNota || 0), consumidoLiquido));
+  return avaliarConsumoEValidacaoItemNota({
+    notaFiscalId,
+    movimentacaoId,
+    produtoId,
+    loteId,
+    numeroLote,
+    qtdItemNota,
+  }).consumido_lote;
 }
 
 /**
@@ -5909,6 +6228,11 @@ apiRouter.get('/notas-fiscais', (req, res) => {
     res.status(403).json({ error: 'Acesso restrito. Requisitantes não possuem permissão para consultar notas fiscais.' });
     return;
   }
+  const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+  if (!hasAreaAccess(user, areaSigla)) {
+    res.status(403).json({ error: `Acesso negado. Você não possui autorização para consultar notas fiscais da área "${areaSigla}".` });
+    return;
+  }
 
   const { busca, produto_id, produto_busca, situacao, limite } = req.query;
 
@@ -6029,6 +6353,11 @@ apiRouter.get('/notas-fiscais/:id', (req, res) => {
     res.status(403).json({ error: 'Acesso restrito. Requisitantes não possuem permissão para visualizar detalhes de notas fiscais.' });
     return;
   }
+  const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+  if (!hasAreaAccess(user, areaSigla)) {
+    res.status(403).json({ error: `Acesso negado. Você não possui autorização para visualizar notas fiscais da área "${areaSigla}".` });
+    return;
+  }
 
   const { id } = req.params;
 
@@ -6066,6 +6395,7 @@ apiRouter.get('/notas-fiscais/:id', (req, res) => {
         p.unidade_medida,
         p.tipo as produto_tipo,
         p.controla_validade,
+        p.quantidade_atual as saldo_atual_produto,
         m.lote_id,
         m.numero_lote,
         m.data_validade,
@@ -6083,20 +6413,32 @@ apiRouter.get('/notas-fiscais/:id', (req, res) => {
       ORDER BY m.id ASC
     `).all(id) as any[];
 
-    // Calcula quantidade efetivamente consumida em saídas reais de cada lote
+    // Avalia consumo atribuível ao recebimento, histórico do lote, limites e rastreabilidade
     const itensComConsumo = itens.map((it) => {
-      const saldoLote = round4(Number(it.saldo_atual_lote ?? 0));
       const qtdOriginal = round4(Number(it.quantidade));
-      const consumido = obterQuantidadeConsumidaLote(
-        it.produto_id,
-        it.lote_id,
-        it.numero_lote,
-        qtdOriginal
-      );
+      const avaliacao = avaliarConsumoEValidacaoItemNota({
+        notaFiscalId: Number(id),
+        movimentacaoId: it.movimentacao_id,
+        produtoId: it.produto_id,
+        loteId: it.lote_id,
+        numeroLote: it.numero_lote,
+        qtdItemNota: qtdOriginal,
+        saldoAtualLote: it.saldo_atual_lote,
+        saldoAtualProduto: it.saldo_atual_produto,
+      });
       return {
         ...it,
-        saldo_atual_lote: saldoLote,
-        consumido_lote: consumido,
+        saldo_atual_lote: avaliacao.saldo_atual_lote,
+        saldo_atual_produto: avaliacao.saldo_atual_produto,
+        consumido_lote: avaliacao.consumido_lote,
+        consumo_historico_lote: avaliacao.consumo_historico_lote,
+        consumo_anterior_lote: avaliacao.consumo_anterior_lote,
+        consumo_posterior_lote: avaliacao.consumo_posterior_lote,
+        consumo_concorrente_lote: avaliacao.consumo_concorrente_lote,
+        quantidade_minima_permitida: avaliacao.quantidade_minima_permitida,
+        pode_remover_item: avaliacao.pode_remover_item,
+        rastreabilidade_completa_nf: avaliacao.rastreabilidade_completa_nf,
+        motivo_limitacao_rastreabilidade: avaliacao.motivo_limitacao_rastreabilidade,
       };
     });
 
@@ -6133,6 +6475,11 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
     res.status(403).json({ error: 'Apenas Almoxarifes e Administradores podem corrigir notas fiscais.' });
     return;
   }
+  const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+  if (!hasAreaAccess(user, areaSigla)) {
+    res.status(403).json({ error: `Acesso negado. Você não possui autorização para corrigir notas fiscais da área "${areaSigla}".` });
+    return;
+  }
 
   const { id } = req.params;
   const {
@@ -6143,116 +6490,228 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
     itens,
   } = req.body;
 
+  if (!numero_documento || !String(numero_documento).trim()) {
+    res.status(400).json({ error: 'Número do documento/NF é obrigatório.' });
+    return;
+  }
+
+  const rawNovosItens: Array<{
+    movimentacao_id?: number;
+    produto_id: number;
+    quantidade: number;
+    numero_lote?: string | null;
+    data_validade?: string | null;
+    valor_unitario?: number | null;
+    marca?: string | null;
+    nomenclatura_fornecedor?: string | null;
+    codigo_referencia_fornecedor?: string | null;
+  }> = Array.isArray(itens) ? itens : [];
+
   try {
-    reconciliarEstornosDuplicadosNota(Number(id));
+    // Executa validação e gravação atomicamente em transação única
+    runInTransaction(() => {
+      reconciliarEstornosDuplicadosNota(Number(id));
 
-    const nota = db.prepare('SELECT * FROM notas_fiscais WHERE id = ?').get(id) as any;
-    if (!nota) {
-      res.status(404).json({ error: 'Nota fiscal não encontrada.' });
-      return;
-    }
+      const nota = db.prepare('SELECT * FROM notas_fiscais WHERE id = ?').get(id) as any;
+      if (!nota) {
+        const err: any = new Error('Nota fiscal não encontrada.');
+        err.statusCode = 404;
+        throw err;
+      }
 
-    // Regra A.4: rejeição estrita no backend caso a nota esteja FECHADA
-    if (nota.situacao === 'FECHADA') {
-      res.status(400).json({
-        error: 'Esta nota fiscal está FECHADA e não pode mais ser alterada. Reabra a nota fiscal antes de editar.',
-      });
-      return;
-    }
+      // Regra A.4: rejeição estrita no backend caso a nota esteja FECHADA
+      if (nota.situacao === 'FECHADA') {
+        throw new Error('Esta nota fiscal está FECHADA e não pode mais ser alterada. Reabra a nota fiscal antes de editar.');
+      }
 
-    if (!numero_documento || !String(numero_documento).trim()) {
-      res.status(400).json({ error: 'Número do documento/NF é obrigatório.' });
-      return;
-    }
+      // Busca apenas os itens ATIVOS atuais da nota (exclui movimentações já estornadas/substituídas)
+      const itensAtuais = db.prepare(`
+        SELECT 
+          m.id as movimentacao_id,
+          m.produto_id,
+          p.codigo as produto_codigo,
+          p.nome as produto_nome,
+          p.unidade_medida,
+          p.tipo as produto_tipo,
+          p.controla_validade,
+          p.quantidade_atual as saldo_atual_produto,
+          m.lote_id,
+          m.numero_lote,
+          m.data_validade,
+          m.quantidade,
+          m.valor_unitario,
+          m.marca,
+          m.nomenclatura_fornecedor,
+          m.centro_custo_id,
+          m.fornecedor_id,
+          le.quantidade_atual as saldo_atual_lote
+        FROM movimentacoes m
+        JOIN produtos p ON m.produto_id = p.id
+        LEFT JOIN lotes_estoque le ON m.lote_id = le.id
+        WHERE m.nota_fiscal_id = ?
+          AND m.tipo = 'entrada'
+          AND COALESCE(m.motivo_diverso, '') NOT IN ('Entrada corrigida (estornada)', 'Entrada corrigida (item removido)')
+        ORDER BY m.id ASC
+      `).all(id) as any[];
 
-    const rawNovosItens: Array<{
-      movimentacao_id?: number;
-      produto_id: number;
-      quantidade: number;
-      numero_lote?: string | null;
-      data_validade?: string | null;
-      valor_unitario?: number | null;
-      marca?: string | null;
-      nomenclatura_fornecedor?: string | null;
-      codigo_referencia_fornecedor?: string | null;
-    }> = Array.isArray(itens) ? itens : [];
+      const idsAtivosSet = new Set(itensAtuais.map((a) => Number(a.movimentacao_id)));
 
-    // Busca apenas os itens ATIVOS atuais da nota (exclui movimentações já estornadas/substituídas)
-    const itensAtuais = db.prepare(`
-      SELECT 
-        m.id as movimentacao_id,
-        m.produto_id,
-        p.codigo as produto_codigo,
-        p.nome as produto_nome,
-        p.unidade_medida,
-        p.tipo as produto_tipo,
-        p.controla_validade,
-        m.lote_id,
-        m.numero_lote,
-        m.data_validade,
-        m.quantidade,
-        m.valor_unitario,
-        m.marca,
-        m.nomenclatura_fornecedor,
-        le.quantidade_atual as saldo_atual_lote
-      FROM movimentacoes m
-      JOIN produtos p ON m.produto_id = p.id
-      LEFT JOIN lotes_estoque le ON m.lote_id = le.id
-      WHERE m.nota_fiscal_id = ?
-        AND m.tipo = 'entrada'
-        AND COALESCE(m.motivo_diverso, '') NOT IN ('Entrada corrigida (estornada)', 'Entrada corrigida (item removido)')
-    `).all(id) as any[];
-
-    const idsAtivosSet = new Set(itensAtuais.map((a) => Number(a.movimentacao_id)));
-
-    // Filtra itens que referenciam movimentações já inativas/estornadas que estavam abertas na tela antiga
-    const novosItens = rawNovosItens.filter((n) => {
-      if (!n.movimentacao_id) return Number(n.quantidade) > 0;
-      if (idsAtivosSet.has(Number(n.movimentacao_id))) return Number(n.quantidade) > 0;
-      return false;
-    });
-
-    if (novosItens.length === 0) {
-      res.status(400).json({ error: 'A nota fiscal deve conter ao menos um item válido com quantidade maior que zero.' });
-      return;
-    }
-
-    // Validação estrita de consumo real já realizado (A.3)
-    for (const atual of itensAtuais) {
-      const qtdOriginal = round4(Number(atual.quantidade));
-      const consumido = obterQuantidadeConsumidaLote(
-        atual.produto_id,
-        atual.lote_id,
-        atual.numero_lote,
-        qtdOriginal
-      );
-
-      const novoCorresp = novosItens.find(
-        (n) => n.movimentacao_id && Number(n.movimentacao_id) === atual.movimentacao_id
-      );
-
-      if (!novoCorresp) {
-        // Tentativa de remover o item da nota
-        if (consumido > 0) {
-          res.status(400).json({
-            error: `Correção bloqueada: O lote "${atual.numero_lote || '—'}" do produto "${atual.produto_codigo} - ${atual.produto_nome}" já teve ${consumido} unidades consumidas/dispensadas. Este item não pode ser removido da nota fiscal.`,
-          });
-          return;
-        }
-      } else {
-        // Tentativa de reduzir a quantidade abaixo do que já foi consumido
-        const novaQtd = round4(Number(novoCorresp.quantidade));
-        if (novaQtd < consumido) {
-          res.status(400).json({
-            error: `Correção bloqueada: O lote "${atual.numero_lote || '—'}" do produto "${atual.produto_codigo} - ${atual.produto_nome}" já teve ${consumido} unidades consumidas/dispensadas. A nova quantidade não pode ser menor que ${consumido}.`,
-          });
-          return;
+      // Valida quantidades não-positivas explicitamente
+      for (const n of rawNovosItens) {
+        if (!n.movimentacao_id || idsAtivosSet.has(Number(n.movimentacao_id))) {
+          const qParsed = Number(n.quantidade);
+          if (!Number.isFinite(qParsed) || qParsed <= 0) {
+            throw new Error('Todos os itens da nota fiscal devem possuir quantidade válida maior que zero.');
+          }
         }
       }
-    }
 
-    // Executa em transação única
-    runInTransaction(() => {
+      // Filtra itens que referenciam movimentações já inativas/estornadas que estavam abertas na tela antiga
+      const novosItens = rawNovosItens.filter((n) => {
+        if (!n.movimentacao_id) return Number(n.quantidade) > 0;
+        if (idsAtivosSet.has(Number(n.movimentacao_id))) return Number(n.quantidade) > 0;
+        return false;
+      });
+
+      if (novosItens.length === 0) {
+        throw new Error('A nota fiscal deve conter ao menos um item válido com quantidade maior que zero.');
+      }
+
+      // Validação estrita por item (consumo atribuível, saldo disponível e proteção contra estoque negativo)
+      const simLoteSaldo = new Map<number, number>();
+      const simProdSaldo = new Map<number, number>();
+
+      const getSimLote = (loteId: number): number => {
+        if (!simLoteSaldo.has(loteId)) {
+          const row = db.prepare('SELECT quantidade_atual FROM lotes_estoque WHERE id = ?').get(loteId) as
+            | { quantidade_atual: number }
+            | undefined;
+          simLoteSaldo.set(loteId, round4(Number(row?.quantidade_atual ?? 0)));
+        }
+        return simLoteSaldo.get(loteId)!;
+      };
+
+      const getSimProd = (prodId: number): number => {
+        if (!simProdSaldo.has(prodId)) {
+          const row = db.prepare('SELECT quantidade_atual FROM produtos WHERE id = ?').get(prodId) as
+            | { quantidade_atual: number }
+            | undefined;
+          simProdSaldo.set(prodId, round4(Number(row?.quantidade_atual ?? 0)));
+        }
+        return simProdSaldo.get(prodId)!;
+      };
+
+      for (const atual of itensAtuais) {
+        const qtdOriginal = round4(Number(atual.quantidade));
+        const avaliacao = avaliarConsumoEValidacaoItemNota({
+          notaFiscalId: Number(id),
+          movimentacaoId: atual.movimentacao_id,
+          produtoId: atual.produto_id,
+          loteId: atual.lote_id,
+          numeroLote: atual.numero_lote,
+          qtdItemNota: qtdOriginal,
+          saldoAtualLote: atual.saldo_atual_lote,
+          saldoAtualProduto: atual.saldo_atual_produto,
+        });
+
+        const novoCorresp = novosItens.find(
+          (n) => n.movimentacao_id && Number(n.movimentacao_id) === Number(atual.movimentacao_id)
+        );
+
+        if (!novoCorresp) {
+          // Tentativa de remover o item da nota
+          if (!avaliacao.pode_remover_item) {
+            if (avaliacao.consumido_lote > 0.0001) {
+              throw new Error(
+                `Correção bloqueada: O lote "${atual.numero_lote || '—'}" do produto "${atual.produto_codigo} - ${atual.produto_nome}" já teve ${avaliacao.consumido_lote} unidades efetivamente consumidas/dispensadas neste recebimento. Este item não pode ser removido da nota fiscal.`
+              );
+            }
+            throw new Error(
+              `Correção bloqueada: O item "${atual.produto_codigo} - ${atual.produto_nome}" (lote "${atual.numero_lote || '—'}") não pode ser removido pois o saldo atual disponível (${avaliacao.saldo_disponivel_para_abate} un.) é inferior à quantidade da nota (${qtdOriginal} un.), o que geraria estoque negativo.`
+            );
+          }
+
+          if (atual.lote_id) {
+            const nextLote = round4(getSimLote(Number(atual.lote_id)) - qtdOriginal);
+            if (nextLote < -0.0001) {
+              throw new Error(
+                `Correção bloqueada: A remoção combinada dos itens do lote "${atual.numero_lote || '—'}" (${atual.produto_codigo} - ${atual.produto_nome}) deixaria o saldo do lote negativo.`
+              );
+            }
+            simLoteSaldo.set(Number(atual.lote_id), Math.max(0, nextLote));
+          }
+          const nextProd = round4(getSimProd(Number(atual.produto_id)) - qtdOriginal);
+          if (nextProd < -0.0001) {
+            throw new Error(
+              `Correção bloqueada: A remoção combinada do produto "${atual.produto_codigo} - ${atual.produto_nome}" deixaria o saldo geral do produto negativo.`
+            );
+          }
+          simProdSaldo.set(Number(atual.produto_id), Math.max(0, nextProd));
+        } else {
+          const novaQtd = round4(Number(novoCorresp.quantidade));
+          const atualLoteNorm = atual.numero_lote ? String(atual.numero_lote).trim().toUpperCase() : null;
+          const novoLoteNorm = novoCorresp.numero_lote ? String(novoCorresp.numero_lote).trim().toUpperCase() : atualLoteNorm;
+          const loteFoiAlterado = novoLoteNorm !== atualLoteNorm;
+
+          if (loteFoiAlterado && !avaliacao.pode_remover_item) {
+            throw new Error(
+              `Correção bloqueada: Não é possível alterar o lote "${atual.numero_lote || '—'}" do produto "${atual.produto_codigo} - ${atual.produto_nome}" porque há consumo vinculado ou saldo insuficiente no lote original (mínimo exigido: ${avaliacao.quantidade_minima_permitida} un.).`
+            );
+          }
+
+          if (novaQtd < avaliacao.quantidade_minima_permitida - 0.0001) {
+            if (
+              avaliacao.consumido_lote > 0.0001 &&
+              avaliacao.quantidade_minima_permitida <= avaliacao.consumido_lote + 0.0001
+            ) {
+              throw new Error(
+                `Correção bloqueada: O lote "${atual.numero_lote || '—'}" do produto "${atual.produto_codigo} - ${atual.produto_nome}" já teve ${avaliacao.consumido_lote} unidades consumidas/dispensadas neste recebimento. A nova quantidade não pode ser menor que ${avaliacao.quantidade_minima_permitida}.`
+              );
+            }
+            throw new Error(
+              `Correção bloqueada: A quantidade do produto "${atual.produto_codigo} - ${atual.produto_nome}" (lote "${atual.numero_lote || '—'}") não pode ser reduzida para ${novaQtd}. Considerando o saldo disponível (${avaliacao.saldo_disponivel_para_abate} un.) e o histórico de consumo do lote, a quantidade mínima permitida é ${avaliacao.quantidade_minima_permitida}.`
+            );
+          }
+
+          if (loteFoiAlterado) {
+            if (atual.lote_id) {
+              const nextLote = round4(getSimLote(Number(atual.lote_id)) - qtdOriginal);
+              if (nextLote < -0.0001) {
+                throw new Error(
+                  `Correção bloqueada: Alterar o lote "${atual.numero_lote || '—'}" (${atual.produto_codigo} - ${atual.produto_nome}) deixaria o saldo do lote original negativo.`
+                );
+              }
+              simLoteSaldo.set(Number(atual.lote_id), Math.max(0, nextLote));
+            }
+            const nextProd = round4(getSimProd(Number(atual.produto_id)) - qtdOriginal + novaQtd);
+            if (nextProd < -0.0001) {
+              throw new Error(
+                `Correção bloqueada: A alteração combinada do produto "${atual.produto_codigo} - ${atual.produto_nome}" deixaria o saldo geral negativo.`
+              );
+            }
+            simProdSaldo.set(Number(atual.produto_id), Math.max(0, nextProd));
+          } else {
+            const deltaQtd = round4(novaQtd - qtdOriginal);
+            if (atual.lote_id) {
+              const nextLote = round4(getSimLote(Number(atual.lote_id)) + deltaQtd);
+              if (nextLote < -0.0001) {
+                throw new Error(
+                  `Correção bloqueada: A redução combinada do lote "${atual.numero_lote || '—'}" (${atual.produto_codigo} - ${atual.produto_nome}) deixaria o saldo do lote negativo.`
+                );
+              }
+              simLoteSaldo.set(Number(atual.lote_id), Math.max(0, nextLote));
+            }
+            const nextProd = round4(getSimProd(Number(atual.produto_id)) + deltaQtd);
+            if (nextProd < -0.0001) {
+              throw new Error(
+                `Correção bloqueada: A redução combinada do produto "${atual.produto_codigo} - ${atual.produto_nome}" deixaria o saldo geral negativo.`
+              );
+            }
+            simProdSaldo.set(Number(atual.produto_id), Math.max(0, nextProd));
+          }
+        }
+      }
+
       const logsAuditoria: string[] = [];
       const docRefNorm = String(numero_documento).trim().toUpperCase();
 
@@ -6299,11 +6758,39 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
       // 3. Processa cada item atual
       for (const atual of itensAtuais) {
         const novoCorresp = novosItens.find(
-          (n) => n.movimentacao_id && Number(n.movimentacao_id) === atual.movimentacao_id
+          (n) => n.movimentacao_id && Number(n.movimentacao_id) === Number(atual.movimentacao_id)
         );
 
         if (!novoCorresp) {
-          // ITEM REMOVIDO: gera estorno e abate saldo
+          // ITEM REMOVIDO: valida saldo atual e gera estorno sem estoque negativo
+          const prodAtualDb = db.prepare('SELECT quantidade_atual FROM produtos WHERE id = ?').get(atual.produto_id) as
+            | { quantidade_atual: number }
+            | undefined;
+          if (!prodAtualDb || round4(prodAtualDb.quantidade_atual) < round4(atual.quantidade) - 0.0001) {
+            throw new Error(
+              `Correção bloqueada: Saldo insuficiente no produto "${atual.produto_codigo} - ${atual.produto_nome}" para remover o item.`
+            );
+          }
+
+          if (atual.lote_id) {
+            const loteAtualDb = db.prepare('SELECT quantidade_atual, quantidade_inicial FROM lotes_estoque WHERE id = ?').get(atual.lote_id) as
+              | { quantidade_atual: number; quantidade_inicial: number }
+              | undefined;
+            if (!loteAtualDb || round4(loteAtualDb.quantidade_atual) < round4(atual.quantidade) - 0.0001) {
+              throw new Error(
+                `Correção bloqueada: Saldo insuficiente no lote "${atual.numero_lote || '—'}" do produto "${atual.produto_codigo} - ${atual.produto_nome}" para remover o item.`
+              );
+            }
+            const novoSaldoLote = safeSubtractStock(loteAtualDb.quantidade_atual, atual.quantidade);
+            const novaQtdInicialLote = round4(Math.max(novoSaldoLote, round4(loteAtualDb.quantidade_inicial - atual.quantidade)));
+            db.prepare('UPDATE lotes_estoque SET quantidade_atual = ?, quantidade_inicial = ? WHERE id = ?')
+              .run(novoSaldoLote, novaQtdInicialLote, atual.lote_id);
+          }
+
+          const novoSaldoProd = safeSubtractStock(prodAtualDb.quantidade_atual, atual.quantidade);
+          db.prepare('UPDATE produtos SET quantidade_atual = ? WHERE id = ?')
+            .run(novoSaldoProd, atual.produto_id);
+
           db.prepare(`
             INSERT INTO movimentacoes (
               tipo, motivo_diverso, produto_id, lote_id, quantidade, centro_custo_id, fornecedor_id, usuario_id,
@@ -6332,14 +6819,6 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
             id
           );
 
-          // Abate do lote e do produto
-          if (atual.lote_id) {
-            db.prepare('UPDATE lotes_estoque SET quantidade_atual = MAX(0, ROUND(quantidade_atual - ?, 4)), quantidade_inicial = MAX(0, ROUND(quantidade_inicial - ?, 4)) WHERE id = ?')
-              .run(atual.quantidade, atual.quantidade, atual.lote_id);
-          }
-          db.prepare('UPDATE produtos SET quantidade_atual = MAX(0, ROUND(quantidade_atual - ?, 4)) WHERE id = ?')
-            .run(atual.quantidade, atual.produto_id);
-
           // Invalida a movimentação original alterando motivo para histórico preservado
           db.prepare("UPDATE movimentacoes SET motivo_diverso = 'Entrada corrigida (item removido)' WHERE id = ?")
             .run(atual.movimentacao_id);
@@ -6356,9 +6835,13 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
           const novaMarca = novoCorresp.marca ? String(novoCorresp.marca).trim() : atual.marca;
           const novaNomenclatura = novoCorresp.nomenclatura_fornecedor ? String(novoCorresp.nomenclatura_fornecedor).trim() : atual.nomenclatura_fornecedor;
 
+          const atualLoteNorm = atual.numero_lote ? String(atual.numero_lote).trim().toUpperCase() : null;
+          const novoLoteNorm = novoLote ? String(novoLote).trim().toUpperCase() : null;
+          const mesmoLote = atual.lote_id && novoLoteNorm === atualLoteNorm;
+
           const houveMudanca =
             novaQtd !== round4(Number(atual.quantidade)) ||
-            novoLote !== atual.numero_lote ||
+            novoLoteNorm !== atualLoteNorm ||
             novaValidade !== atual.data_validade ||
             round4(Number(novoValor || 0)) !== round4(Number(atual.valor_unitario || 0)) ||
             novaMarca !== atual.marca ||
@@ -6394,34 +6877,102 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
               id
             );
 
-            // Abate quantidade anterior
-            if (atual.lote_id) {
-              db.prepare('UPDATE lotes_estoque SET quantidade_atual = MAX(0, ROUND(quantidade_atual - ?, 4)), quantidade_inicial = MAX(0, ROUND(quantidade_inicial - ?, 4)) WHERE id = ?')
-                .run(atual.quantidade, atual.quantidade, atual.lote_id);
-            }
-            db.prepare('UPDATE produtos SET quantidade_atual = MAX(0, ROUND(quantidade_atual - ?, 4)) WHERE id = ?')
-              .run(atual.quantidade, atual.produto_id);
-
             // Marca movimentação anterior
             db.prepare("UPDATE movimentacoes SET motivo_diverso = 'Entrada corrigida (estornada)' WHERE id = ?")
               .run(atual.movimentacao_id);
 
-            // Registra/atualiza lote corrigido
-            const loteAtualizado = upsertLoteEstoque({
-              produto_id: atual.produto_id,
-              numero_lote: novoLote || `LT-${docRefNorm}`,
-              data_validade: novaValidade,
-              quantidade: novaQtd,
-              fornecedor_id: fornecedor_id ? Number(fornecedor_id) : null,
-              documento_referencia: docRefNorm,
-              marca: novaMarca,
-              nomenclatura_fornecedor: novaNomenclatura,
-              centro_custo_id: centro_custo_id ? Number(centro_custo_id) : null,
-            });
+            let loteResult: { id: number; numero_lote: string; data_validade: string | null };
 
-            // Adiciona nova quantidade corrigida ao produto
-            db.prepare('UPDATE produtos SET quantidade_atual = ROUND(quantidade_atual + ?, 4) WHERE id = ?')
-              .run(novaQtd, atual.produto_id);
+            if (mesmoLote) {
+              // Atualiza lote e produto pelo delta líquido para nunca truncar saldo positivo nem violar CHECK (>= 0)
+              const deltaQtd = round4(novaQtd - Number(atual.quantidade));
+              const loteAtualDb = db.prepare('SELECT id, numero_lote, data_validade, quantidade_atual, quantidade_inicial FROM lotes_estoque WHERE id = ?').get(atual.lote_id) as any;
+              const prodAtualDb = db.prepare('SELECT quantidade_atual FROM produtos WHERE id = ?').get(atual.produto_id) as any;
+
+              const novoSaldoLote = round4(Number(loteAtualDb.quantidade_atual) + deltaQtd);
+              const novoSaldoProd = round4(Number(prodAtualDb.quantidade_atual) + deltaQtd);
+              if (novoSaldoLote < -0.0001 || novoSaldoProd < -0.0001) {
+                throw new Error(
+                  `Correção bloqueada: A redução de quantidade do produto "${atual.produto_codigo} - ${atual.produto_nome}" (lote "${atual.numero_lote || '—'}") geraria estoque negativo.`
+                );
+              }
+
+              const novaQtdInicialLote = round4(
+                Math.max(Math.max(0, novoSaldoLote), Number(loteAtualDb.quantidade_inicial) + deltaQtd)
+              );
+
+              db.prepare(`
+                UPDATE lotes_estoque
+                SET quantidade_atual = ?,
+                    quantidade_inicial = ?,
+                    data_validade = COALESCE(?, data_validade),
+                    fornecedor_id = COALESCE(?, fornecedor_id),
+                    documento_referencia = COALESCE(?, documento_referencia),
+                    marca = COALESCE(?, marca),
+                    nomenclatura_fornecedor = COALESCE(?, nomenclatura_fornecedor),
+                    centro_custo_id = COALESCE(?, centro_custo_id)
+                WHERE id = ?
+              `).run(
+                Math.max(0, novoSaldoLote),
+                novaQtdInicialLote,
+                novaValidade || null,
+                fornecedor_id ? Number(fornecedor_id) : null,
+                docRefNorm,
+                novaMarca || null,
+                novaNomenclatura || null,
+                centro_custo_id ? Number(centro_custo_id) : null,
+                atual.lote_id
+              );
+
+              db.prepare('UPDATE produtos SET quantidade_atual = ? WHERE id = ?')
+                .run(Math.max(0, novoSaldoProd), atual.produto_id);
+
+              loteResult = {
+                id: loteAtualDb.id,
+                numero_lote: loteAtualDb.numero_lote,
+                data_validade: novaValidade || loteAtualDb.data_validade,
+              };
+            } else {
+              // Troca de lote: valida que a retirada integral do lote antigo não gera negativo
+              const prodAtualDb = db.prepare('SELECT quantidade_atual FROM produtos WHERE id = ?').get(atual.produto_id) as any;
+              if (!prodAtualDb || round4(prodAtualDb.quantidade_atual) < round4(atual.quantidade) - 0.0001) {
+                throw new Error(
+                  `Correção bloqueada: Saldo insuficiente no produto "${atual.produto_codigo} - ${atual.produto_nome}" para alterar o lote.`
+                );
+              }
+              if (atual.lote_id) {
+                const loteAntigoDb = db.prepare('SELECT quantidade_atual, quantidade_inicial FROM lotes_estoque WHERE id = ?').get(atual.lote_id) as any;
+                if (!loteAntigoDb || round4(loteAntigoDb.quantidade_atual) < round4(atual.quantidade) - 0.0001) {
+                  throw new Error(
+                    `Correção bloqueada: Saldo insuficiente no lote "${atual.numero_lote || '—'}" para alterar o lote sem gerar estoque negativo.`
+                  );
+                }
+                const saldoLoteAntigo = safeSubtractStock(loteAntigoDb.quantidade_atual, atual.quantidade);
+                const inicialLoteAntigo = round4(Math.max(saldoLoteAntigo, Number(loteAntigoDb.quantidade_inicial) - Number(atual.quantidade)));
+                db.prepare('UPDATE lotes_estoque SET quantidade_atual = ?, quantidade_inicial = ? WHERE id = ?')
+                  .run(saldoLoteAntigo, inicialLoteAntigo, atual.lote_id);
+              }
+
+              const prodAposEstorno = safeSubtractStock(prodAtualDb.quantidade_atual, atual.quantidade);
+              db.prepare('UPDATE produtos SET quantidade_atual = ? WHERE id = ?')
+                .run(prodAposEstorno, atual.produto_id);
+
+              loteResult = upsertLoteEstoque({
+                produto_id: atual.produto_id,
+                numero_lote: novoLote || `LT-${docRefNorm}`,
+                data_validade: novaValidade,
+                quantidade: novaQtd,
+                fornecedor_id: fornecedor_id ? Number(fornecedor_id) : null,
+                documento_referencia: docRefNorm,
+                marca: novaMarca,
+                nomenclatura_fornecedor: novaNomenclatura,
+                centro_custo_id: centro_custo_id ? Number(centro_custo_id) : null,
+              });
+
+              const novoSaldoProd = safeAddStock(prodAposEstorno, novaQtd);
+              db.prepare('UPDATE produtos SET quantidade_atual = ? WHERE id = ?')
+                .run(novoSaldoProd, atual.produto_id);
+            }
 
             if (novoValor && novoValor > 0) {
               db.prepare('UPDATE produtos SET valor_unitario = ?, custo_unitario = ? WHERE id = ?').run(novoValor, novoValor, atual.produto_id);
@@ -6440,15 +6991,15 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
               )
             `).run(
               atual.produto_id,
-              loteAtualizado.id,
+              loteResult.id,
               novaQtd,
               centro_custo_id ? Number(centro_custo_id) : null,
               fornecedor_id ? Number(fornecedor_id) : null,
               user.id,
               user.nome,
               docRefNorm,
-              loteAtualizado.numero_lote,
-              loteAtualizado.data_validade,
+              loteResult.numero_lote,
+              loteResult.data_validade,
               novoValor,
               novaMarca,
               novaNomenclatura,
@@ -6467,14 +7018,14 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
       for (const item of novosItens) {
         if (!item.movimentacao_id) {
           const prodId = Number(item.produto_id);
-          const qtd = Number(item.quantidade);
+          const qtd = round4(Number(item.quantidade));
           const valUnit = item.valor_unitario !== undefined && item.valor_unitario !== null ? Number(item.valor_unitario) : null;
           const itemMarca = item.marca ? String(item.marca).trim() : null;
           const itemNomenclatura = item.nomenclatura_fornecedor ? String(item.nomenclatura_fornecedor).trim() : null;
           const itemLote = item.numero_lote ? String(item.numero_lote).trim().toUpperCase() : `LT-${docRefNorm}`;
           const itemValidade = item.data_validade ? String(item.data_validade).trim().slice(0, 10) : null;
 
-          const prod = db.prepare('SELECT id, codigo, nome, unidade_medida FROM produtos WHERE id = ?').get(prodId) as any;
+          const prod = db.prepare('SELECT id, codigo, nome, unidade_medida, quantidade_atual FROM produtos WHERE id = ?').get(prodId) as any;
           if (!prod) continue;
 
           const loteReg = upsertLoteEstoque({
@@ -6489,7 +7040,8 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
             centro_custo_id: centro_custo_id ? Number(centro_custo_id) : null,
           });
 
-          db.prepare('UPDATE produtos SET quantidade_atual = quantidade_atual + ? WHERE id = ?').run(qtd, prodId);
+          const novoSaldoProdInc = safeAddStock(prod.quantidade_atual, qtd);
+          db.prepare('UPDATE produtos SET quantidade_atual = ? WHERE id = ?').run(novoSaldoProdInc, prodId);
           if (valUnit && valUnit > 0) {
             db.prepare('UPDATE produtos SET valor_unitario = ? WHERE id = ?').run(valUnit, prodId);
           }
@@ -6540,7 +7092,8 @@ apiRouter.put('/notas-fiscais/:id', (req, res) => {
 
     res.json({ message: 'Nota fiscal corrigida com sucesso mantendo a imutabilidade por estorno.' });
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Erro ao corrigir nota fiscal.' });
+    const status = err?.statusCode === 404 ? 404 : 400;
+    res.status(status).json({ error: err.message || 'Erro ao corrigir nota fiscal.' });
   }
 });
 
@@ -6549,6 +7102,11 @@ apiRouter.post('/notas-fiscais/:id/fechar', (req, res) => {
   const user = authenticateRequest(req);
   if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
     res.status(403).json({ error: 'Apenas Almoxarifes e Administradores podem fechar notas fiscais.' });
+    return;
+  }
+  const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+  if (!hasAreaAccess(user, areaSigla)) {
+    res.status(403).json({ error: `Acesso negado. Você não possui autorização para fechar notas fiscais da área "${areaSigla}".` });
     return;
   }
 
@@ -6598,6 +7156,11 @@ apiRouter.post('/notas-fiscais/:id/reabrir', (req, res) => {
   const user = authenticateRequest(req);
   if (!user || (user.perfil !== 'admin' && user.perfil !== 'almoxarife')) {
     res.status(403).json({ error: 'Apenas Almoxarifes e Administradores podem reabrir notas fiscais.' });
+    return;
+  }
+  const areaSigla = ((req as any).areaSigla || user.area_sigla || 'ALM').toUpperCase();
+  if (!hasAreaAccess(user, areaSigla)) {
+    res.status(403).json({ error: `Acesso negado. Você não possui autorização para reabrir notas fiscais da área "${areaSigla}".` });
     return;
   }
 

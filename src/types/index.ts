@@ -709,7 +709,16 @@ export interface NotaFiscalItem {
   valor_unitario?: number | null;
   lote_id?: number | null;
   saldo_atual_lote?: number;
+  saldo_atual_produto?: number;
   consumido_lote?: number;
+  consumo_historico_lote?: number;
+  consumo_anterior_lote?: number;
+  consumo_posterior_lote?: number;
+  consumo_concorrente_lote?: number;
+  quantidade_minima_permitida?: number;
+  pode_remover_item?: boolean;
+  rastreabilidade_completa_nf?: boolean;
+  motivo_limitacao_rastreabilidade?: string | null;
 }
 
 export interface HistoricoNotaFiscal {
